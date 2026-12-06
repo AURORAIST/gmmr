@@ -30,6 +30,7 @@ nav:
       - VABP Step 4: implementation/VABP_Step4_Adapter_SPI.md
       - VABP Step 5: implementation/VABP_Step5_AccessPlan_Preflight.md
       - VABP Step 6: implementation/VABP_Step6_AccessPlan_LRU_Cost_Model.md
+      - VABP Step 7: implementation/VABP_Step7_Interleaved_Workload_Evidence.md
 markdown_extensions:
   - admonition
   - tables
