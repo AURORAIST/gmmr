@@ -324,11 +324,11 @@ class VABPExecutor:
         with self.runtime._execution_lock:
             with BatchBindings(self.runtime, batch) as bindings:
                 self._validate_in_place_modes(batch)
+                admissions = self._preflight(batch, bindings)
                 planner = self.planner or VABPPlanner(
-                    cost=VersionAwareCostModel(bindings)
+                    cost=VersionAwareCostModel(bindings, admissions=admissions)
                 )
                 plan = planner.plan(batch)
-                admissions = self._preflight(batch, bindings)
                 tasks = batch.by_id()
 
                 for task_id in plan.order:
