@@ -41,50 +41,57 @@ class ObjectReadFootprint:
     snapshot: object
     descriptor: object
     segment_id: str
-    page_entries: tuple
+    page_map: object
 
     @property
     def object_id(self) -> str:
         return self.handle.object_id
 
-    def iter_pages(self) -> Iterator[PageVersionFootprint]:
-        """Resolve PageVersion metadata on demand; do not copy the PageMap."""
+    def _page_footprint(self, key: PageKey, page_version_id: str):
         if self.snapshot.closed:
             raise RuntimeError("the Snapshot backing this footprint has been released")
-        dtype = np.dtype(self.descriptor.dtype)
-        for key, page_version_id in self.page_entries:
-            if (
-                not isinstance(key, PageKey)
-                or key.object_id != self.object_id
-                or key.segment_id != self.segment_id
-            ):
-                raise DataCorruption("PageMap contains a key outside its bound object/segment")
-            page_version = self.runtime.page_version_store.get(page_version_id)
-            if page_version.page_key != key:
-                raise DataCorruption(
-                    f"PageMap key does not match PageVersion {page_version_id}"
-                )
-            if page_version.dtype != self.descriptor.dtype:
-                raise DataCorruption(
-                    f"PageVersion dtype {page_version.dtype} != descriptor dtype "
-                    f"{self.descriptor.dtype}"
-                )
-            expected_region = self.descriptor.page_valid_region(key.coordinate)
-            if page_version.valid_region != expected_region:
-                raise DataCorruption(
-                    f"PageVersion valid region mismatch for {page_version_id}"
-                )
-            shape = tuple(page_version.valid_region.shape)
-            yield PageVersionFootprint(
-                runtime_id=self.runtime.runtime_id,
-                page_version_id=page_version.page_version_id,
-                object_id=self.object_id,
-                coordinate=tuple(key.coordinate),
-                content_generation=page_version.content_generation,
-                dtype=page_version.dtype,
-                shape=shape,
-                nbytes=int(prod(shape) * dtype.itemsize),
+        if key.object_id != self.object_id or key.segment_id != self.segment_id:
+            raise DataCorruption("PageMap contains a key outside its bound object/segment")
+        page_version = self.runtime.page_version_store.get(page_version_id)
+        if page_version.page_key != key:
+            raise DataCorruption(
+                f"PageMap key does not match PageVersion {page_version_id}"
             )
+        if page_version.dtype != self.descriptor.dtype:
+            raise DataCorruption(
+                f"PageVersion dtype {page_version.dtype} != descriptor dtype "
+                f"{self.descriptor.dtype}"
+            )
+        expected_region = self.descriptor.page_valid_region(key.coordinate)
+        if page_version.valid_region != expected_region:
+            raise DataCorruption(
+                f"PageVersion valid region mismatch for {page_version_id}"
+            )
+        shape = tuple(page_version.valid_region.shape)
+        dtype = np.dtype(self.descriptor.dtype)
+        return PageVersionFootprint(
+            runtime_id=self.runtime.runtime_id,
+            page_version_id=page_version.page_version_id,
+            object_id=self.object_id,
+            coordinate=tuple(key.coordinate),
+            content_generation=page_version.content_generation,
+            dtype=page_version.dtype,
+            shape=shape,
+            nbytes=int(prod(shape) * dtype.itemsize),
+        )
+
+    def page_at(self, coordinate) -> PageVersionFootprint:
+        """Resolve one logical Page coordinate to its immutable PageVersion."""
+        key = PageKey(self.object_id, self.segment_id, tuple(coordinate))
+        page_version_id = self.page_map.get(key)
+        if page_version_id is None:
+            raise DataCorruption(f"PageMap has no entry for coordinate {tuple(coordinate)}")
+        return self._page_footprint(key, page_version_id)
+
+    def iter_pages(self) -> Iterator[PageVersionFootprint]:
+        """Resolve PageVersion metadata on demand; do not copy the PageMap."""
+        for key, page_version_id in self.page_map.entries:
+            yield self._page_footprint(key, page_version_id)
 
 
 @dataclass(frozen=True)
@@ -223,7 +230,7 @@ class BatchBindings:
                                 snapshot=snapshot,
                                 descriptor=descriptor,
                                 segment_id=segment.segment_id,
-                                page_entries=segment.page_map.entries,
+                                page_map=segment.page_map,
                             )
                             object_cache[cache_key] = read
                         reads.append(read)
