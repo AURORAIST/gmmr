@@ -8,7 +8,7 @@ from memt_sglang.models.qwen.layer import QwenMemoryBlock
 from memt_sglang.models.qwen35.config import parse_memory_config
 
 
-def load_memory_blocks(checkpoint):
+def load_memory_blocks(checkpoint, *, layer_count=2):
     config = parse_memory_config(json.loads((checkpoint / "config.json").read_text()))
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())[
         "weight_map"
@@ -17,7 +17,7 @@ def load_memory_blocks(checkpoint):
     weights = {}
     for filename in sorted(files):
         weights.update(load_file(str(checkpoint / filename)))
-    layers = config.layers[:2]
+    layers = config.layers if layer_count is None else config.layers[:layer_count]
     blocks = {}
     for layer in layers:
         prefix = f"model.language_model.layers.{layer}.self_attn.memt."

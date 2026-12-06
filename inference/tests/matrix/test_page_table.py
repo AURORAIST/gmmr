@@ -29,9 +29,7 @@ class PageTableBridgeTests(unittest.TestCase):
         self.runtime = MatrixRuntime(self.pages)
         self.segments = self.runtime.segments
         self.adapter = DynamicMatrixAdapter((4, 4))
-        self.segments.create(
-            "x", self.adapter.contract, {"matrix": torch.zeros(4, 4)}
-        )
+        self.segments.create("x", self.adapter.contract, {"matrix": torch.zeros(4, 4)})
         self.addCleanup(self.cleanup)
 
     def cleanup(self):
@@ -50,7 +48,9 @@ class PageTableBridgeTests(unittest.TestCase):
             bindings = MatrixBindings(self.segments, snap, AccessPlan())
             table = bindings.read_page_table(keys, "cpu")
             for key, address in zip(keys, table.tolist()):
-                self.assertEqual(address, self.pages._view(snap.table.get(key)).data_ptr())
+                self.assertEqual(
+                    address, self.pages._view(snap.table.get(key)).data_ptr()
+                )
             # An open pin keeps the physical page alive after the object is dropped.
             self.segments.drop("x")
             self.assertTrue(self.pages.records)
@@ -70,7 +70,9 @@ class PageTableBridgeTests(unittest.TestCase):
                 table = bindings.write_page_table(keys, "cpu")
                 for key, address in zip(keys, table.tolist()):
                     self.assertNotEqual(address, base[key])
-                    self.assertEqual(address, self.pages._view(tx.owned[key]).data_ptr())
+                    self.assertEqual(
+                        address, self.pages._view(tx.owned[key]).data_ptr()
+                    )
                     # Simulate a kernel writing through the candidate pointers.
                     self.pages._view(tx.owned[key]).fill_(float(key.row + key.column))
                 bindings.close()
@@ -146,7 +148,9 @@ class PageTableBridgeCudaTests(unittest.TestCase):
         source = torch.arange(16, dtype=torch.float32).view(4, 4)
         descriptor = self.adapter.contract.matrices[0]
         for index, (key, tile) in enumerate(descriptor.tiles()):
-            block = source[tile.row_start : tile.row_stop, tile.column_start : tile.column_stop]
+            block = source[
+                tile.row_start : tile.row_stop, tile.column_start : tile.column_stop
+            ]
             torch.testing.assert_close(gathered[index].cpu(), block, rtol=0, atol=0)
 
         full = descriptor.region
@@ -157,7 +161,9 @@ class PageTableBridgeCudaTests(unittest.TestCase):
                 )
                 bindings.write_page_table(keys, "cuda")
                 for key in keys:
-                    self.pages._view(tx.owned[key]).fill_(float(key.row * 10 + key.column))
+                    self.pages._view(tx.owned[key]).fill_(
+                        float(key.row * 10 + key.column)
+                    )
                 bindings.close()
                 tx.mark_written(full)
                 tx.commit()
@@ -178,3 +184,56 @@ class PageTableBridgeCudaTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_large_matrix_update_copies_only_radix_path_and_retains_one_page():
+    from unittest.mock import patch
+
+    from memt_sglang.runtime.matrix.descriptor import TileKey
+    from memt_sglang.runtime.matrix.page_table import Node, PageTable, _route
+
+    keys = [TileKey("large", 0, i // 128, i % 128) for i in range(16384)]
+    table = PageTable().updated(dict.fromkeys(keys, "old"))
+
+    def nodes(root):
+        result, stack = set(), [root]
+        while stack:
+            current = stack.pop()
+            result.add(current)
+            stack.extend(
+                child for child in current.children.values() if isinstance(child, Node)
+            )
+        return result
+
+    before = nodes(table.root)
+    updated = table.updated({keys[721]: "new"})
+    fresh = nodes(updated.root) - before
+    assert len(fresh) == len(_route(keys[721])) + 1
+    assert table.get(keys[721]) == "old" and updated.get(keys[721]) == "new"
+    assert len(list(updated.items())) == len(keys)
+    # Reference accounting must also walk only fresh nodes, rather than scan
+    # every unchanged tile when a new root is published.
+    pages = PageManager({(1, 1): 1025}, max_bytes=1_000_000)
+    from memt_sglang.runtime.matrix.compatibility import CompatibilityDescriptor
+    from memt_sglang.runtime.matrix.contract import MemoryContract
+    from memt_sglang.runtime.matrix.descriptor import MatrixDescriptor
+    from memt_sglang.runtime.matrix.segments import SegmentManager
+
+    segments = SegmentManager(pages)
+    contract = MemoryContract(
+        (MatrixDescriptor("large", (32, 32), (1, 1)),),
+        CompatibilityDescriptor("m", "s", "f", (("w", "1"),)),
+    )
+    segments.create("x", contract)
+    base = segments.active["x"]
+    changed = next(iter(base.table.items()))[0]
+    new = pages.allocate((1, 1))
+    with segments.snapshot("x"):
+        with patch.object(pages, "retain_many", wraps=pages.retain_many) as retain:
+            segments.publish(
+                "x", base, base.descriptors, base.table.updated({changed: new})
+            )
+        assert sum(len(call.args[0]) for call in retain.call_args_list) == 1
+    pages.release(new)
+    segments.drop("x")
+    assert not pages.records and segments.index_nodes == 0

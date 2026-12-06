@@ -8,6 +8,11 @@ an injected failure leaves the previous, complete roots readable.
 
 from dataclasses import dataclass
 from enum import StrEnum
+from uuid import uuid4
+
+import torch
+
+from memt_sglang.runtime.matrix.conversion import convert
 
 
 class InvalidationScope(StrEnum):
@@ -32,7 +37,9 @@ class InvalidationResult:
 class InvalidationCoordinator:
     def __init__(self, segments, *, ledger=None):
         self.segments = segments
-        self.ledger = ledger if ledger is not None else getattr(segments, "_ledger", None)
+        self.ledger = (
+            ledger if ledger is not None else getattr(segments, "_ledger", None)
+        )
         self._parents = {}
         self._sources = {}
 
@@ -84,18 +91,81 @@ class InvalidationCoordinator:
                     self.require_rebuild_source(name)
             if hook is not None:
                 hook(affected)
+            self.segments.drop_many(affected)
             for name in affected:
-                self.segments.drop(name)
                 self.forget(name)
                 if self.ledger is not None:
                     self.ledger.record_invalidation(name, f"{scope.value}: {reason}")
         return InvalidationResult(scope, affected, reason)
 
+    def rebuild(self, object_id, contract, *, source=None, hook=None):
+        """Build outside the active root, then atomically publish validated data.
+
+        The registered source is a callable returning a complete matrix mapping.
+        It must produce the target semantics; no dependency reuse is inferred.
+        """
+        origin = self.require_rebuild_source(object_id, source=source)
+        with self.segments.snapshot(object_id) as base:
+            values = origin(contract)
+            return self._publish_prepared(object_id, base, contract, values, hook)
+
+    def convert_and_publish(self, object_id, contract, *, expected, hook=None):
+        """Conversion requires an independent numerical oracle for every matrix."""
+        with self.segments.snapshot(object_id) as base:
+            if set(expected) != set(contract.descriptors):
+                raise ValueError(
+                    "Conversion requires a complete expected matrix mapping"
+                )
+            values = {}
+            for descriptor in contract.matrices:
+                original = base.descriptors[descriptor.matrix_id]
+                value = torch.empty(
+                    original.shape,
+                    dtype=torch.float32,
+                    device=self.segments.pages.device,
+                )
+                self.segments.read_into(base, original.region, value)
+                produced = convert(
+                    self.segments.policy,
+                    base.compatibility,
+                    contract.compatibility,
+                    value,
+                    expected=expected[descriptor.matrix_id],
+                )
+                if base.compatibility == contract.compatibility:
+                    torch.testing.assert_close(
+                        produced, expected[descriptor.matrix_id], rtol=0, atol=0
+                    )
+                values[descriptor.matrix_id] = produced
+            return self._publish_prepared(object_id, base, contract, values, hook)
+
+    def _publish_prepared(self, object_id, base, contract, values, hook):
+        if set(values) != set(contract.descriptors):
+            raise ValueError("Rebuild must produce all target matrices")
+        if any(not torch.isfinite(value).all() for value in values.values()):
+            raise ValueError("Rebuild produced non-finite state")
+        prepared = f"__rebuild__{uuid4().hex}"
+        self.segments.create(prepared, contract, values)
+        try:
+            if hook is not None:
+                hook()
+            root = self.segments.replace_root(object_id, base, prepared)
+        finally:
+            if prepared in self.segments.active:
+                self.segments.drop(prepared)
+        if self.ledger is not None:
+            self.ledger.record_invalidation(
+                object_id, "Atomic rebuild/conversion published"
+            )
+        return root
+
     def require_rebuild_source(self, object_id, *, source=None):
         origin = source if source is not None else self._sources.get(object_id)
         if origin is None:
             if self.ledger is not None:
-                self.ledger.record_invalidation(object_id, "No rebuild source available")
+                self.ledger.record_invalidation(
+                    object_id, "No rebuild source available"
+                )
             raise RebuildUnavailable(object_id)
         return origin
 

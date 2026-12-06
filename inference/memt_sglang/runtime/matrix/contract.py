@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Mapping, Protocol, TypeVar
+from typing import Any, Mapping, Protocol, TypeVar, runtime_checkable
 
 from memt_sglang.runtime.matrix.compatibility import CompatibilityDescriptor
 from memt_sglang.runtime.matrix.descriptor import MatrixDescriptor
@@ -54,3 +54,57 @@ class ExecutionAdapter(Protocol[Request, Bindings, Result]):
         not need it.
         """
         ...
+
+
+@runtime_checkable
+class MemoryStep(Protocol):
+    """Lifecycle of one execution graph's pinned readers and candidate writers."""
+
+    def add_reader(self, object_id, *, consumer=None, tenant_id=None) -> None: ...
+
+    def add_writer(
+        self, source, target, plan, *, consumer=None, owner=None, tenant_id=None
+    ) -> None: ...
+
+    def bindings(self, reads, writes=None) -> Any: ...
+
+    def run_tiled(self, adapter, read_id, write_id, request) -> None: ...
+
+    def commit(self, completion=None, *, fenced: bool = False) -> None: ...
+
+    def close(self, completion=None) -> None: ...
+
+
+@runtime_checkable
+class MemoryStatePool(Protocol):
+    """Minimal algorithm-agnostic contract for a versioned, bounded memory pool.
+
+    This is the only kernel contract SGLang upstream integration depends on.
+    The reference implementation is ``MatrixPoolBridge``
+    (``runtime.matrix.pool``), which wraps ``MatrixRuntime`` over a physical
+    ``PageManager``; physical backends (HBM paged pool, Host residency pool)
+    plug in underneath. This module imports no tensor backend and no algorithm
+    modules, so importing the contract never loads ``torch`` or ``sglang``.
+    """
+
+    @property
+    def pages(self) -> Any: ...
+
+    @property
+    def contract(self) -> MemoryContract: ...
+
+    def create(self, object_id) -> None: ...
+
+    def drop(self, object_id) -> None: ...
+
+    def collect(self) -> None: ...
+
+    def set_version(self, object_id, version) -> None: ...
+
+    def write(self, object_id, group, value, *, owner=None) -> None: ...
+
+    def copy(self, source, destination, *, owner=None) -> None: ...
+
+    def bundle(self, object_id) -> Mapping: ...
+
+    def step(self, access, *, request_id=None) -> MemoryStep: ...

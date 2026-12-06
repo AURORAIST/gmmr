@@ -1,9 +1,12 @@
 """A/B/C use the same page, segment and transaction implementation."""
 
 import ast
+import subprocess
+import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -13,11 +16,16 @@ from memt_sglang.runtime.matrix.compatibility import (
     CompatibilityDescriptor,
     ExactCompatibility,
 )
-from memt_sglang.runtime.matrix.contract import MemoryContract
+from memt_sglang.runtime.matrix.contract import (
+    MemoryContract,
+    MemoryStatePool,
+    MemoryStep,
+)
 from memt_sglang.runtime.matrix.descriptor import MatrixDescriptor, Region
 from memt_sglang.runtime.matrix.execution import MatrixRuntime, MatrixStep
 from memt_sglang.runtime.matrix.pages import PageManager
 from memt_sglang.runtime.matrix.plans import AccessPlan, ExecutionStage, UpdatePlan
+from memt_sglang.runtime.matrix.pool import MatrixPoolBridge
 from tests.matrix.adapters import (
     Append,
     DynamicMatrixAdapter,
@@ -469,3 +477,64 @@ class MatrixContractTests(unittest.TestCase):
             Compatibility.INVALID,
         )
         MemoryContract((MatrixDescriptor("x", (2, 3), (2, 2)),), known)
+
+
+class _FakePageBackend:
+    def __init__(self, shape, capacity):
+        self.capacity = capacity
+        page_bytes = ((shape[0] * shape[1] * 4 + 255) // 256) * 256 + 8
+        self.nbytes = capacity * page_bytes
+        self.device = torch.device("cpu")
+
+
+def _fake_pool():
+    return SimpleNamespace(
+        page_pools={(2, 2): _FakePageBackend((2, 2), 8)},
+        matrix_hbm_bytes=0,
+        host_backed=False,
+        nbytes=4096,
+        device="cpu",
+        matrix_host_bytes=None,
+        matrix_window_bytes=0,
+        matrix_buffers=1,
+    )
+
+
+class MemoryStatePoolContractTests(unittest.TestCase):
+    def test_bridge_and_step_satisfy_the_contract_protocols(self):
+        contract = MemoryContract(
+            (MatrixDescriptor("m", (2, 2), (2, 2)),),
+            CompatibilityDescriptor("t", "v1", "math-v1"),
+        )
+        bridge = MatrixPoolBridge(_fake_pool(), contract, {"g": ("m",)})
+        self.assertIsInstance(bridge, MemoryStatePool)
+        step = bridge.step(AccessPlan())
+        try:
+            self.assertIsInstance(step, MemoryStep)
+        finally:
+            step.close()
+        bridge.collect()
+
+    def test_contract_import_loads_no_tensor_backend(self):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import memt_sglang.runtime.matrix.contract as c\n"
+                "assert hasattr(c, 'MemoryStatePool')\n"
+                "assert hasattr(c, 'MemoryStep')\n"
+                "import sys\n"
+                "assert 'torch' not in sys.modules\n"
+                "assert 'sglang' not in sys.modules\n",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_default_runtime_is_single_tenant_and_admission_is_noop(self):
+        pages = PageManager({(2, 2): 4}, max_bytes=1056)
+        runtime = MatrixRuntime(pages)
+        self.assertIsNone(runtime.tenancy)
+        self.assertIsNone(runtime.admission(AccessPlan(), "req"))
+        pages.collect()

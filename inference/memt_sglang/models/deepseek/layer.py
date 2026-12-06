@@ -55,6 +55,8 @@ class DeepSeekMemoryBlock(nn.Module):
     publication and reset of that state.
     """
 
+    supports_tiled_window = True
+
     def __init__(
         self, config: DeepSeekMemoryConfig, *, device=None, dtype=torch.bfloat16
     ):

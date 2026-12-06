@@ -227,6 +227,11 @@ class TenantPool:
         with self._lock:
             if not self._open:
                 self._require_tenant(tenant_id)
+            for name, nbytes in values.items():
+                budget = self._budgets.get(name)
+                live = sum(usage.get(name, 0) for usage in self._usage.values())
+                if budget is not None and live + nbytes > budget:
+                    raise TenantQuotaError(tenant_id, f"shared {name} pool exhausted (total budget)", name)
             usage = self._usage.setdefault(
                 tenant_id, {name: 0 for name in self._budgets}
             )
@@ -321,6 +326,8 @@ class TenantPool:
 
     def release(self, ticket):
         with self._lock:
+            if ticket._pool is not self:
+                raise RuntimeError("Resource ticket belongs to another pool")
             if ticket.released:
                 raise RuntimeError("Resource ticket was already released")
             ticket.released = True

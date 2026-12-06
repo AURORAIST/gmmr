@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
+from memt_sglang.runtime.matrix.page_table import metadata_budget_bytes
 from memt_sglang.runtime.state.device import StatePool
 from memt_sglang.runtime.state.page_pool import PagePool
 
@@ -38,11 +39,33 @@ class PagedStatePool(StatePool):
     state_layout = "paged"
 
     def __init__(
-        self, *args, page_slab_bytes=2 << 20, backend_layout="paged", **kwargs
+        self,
+        *args,
+        page_slab_bytes=2 << 20,
+        backend_layout="paged",
+        matrix_hbm_bytes=0,
+        matrix_host_bytes=0,
+        matrix_window_bytes=0,
+        matrix_buffers=1,
+        **kwargs,
     ):
         if backend_layout not in ("paged", "contiguous"):
             raise ValueError("Unknown physical page backend layout")
         self.backend_layout = backend_layout
+        self.matrix_hbm_bytes = matrix_hbm_bytes
+        self.matrix_host_bytes = matrix_host_bytes
+        self.matrix_window_bytes = matrix_window_bytes
+        self.matrix_buffers = matrix_buffers
+        self.host_backed = matrix_hbm_bytes > 0
+        if self.host_backed and (matrix_host_bytes <= 0 or matrix_window_bytes <= 0):
+            raise ValueError("Bounded HBM requires explicit Host and window budgets")
+        if (
+            self.host_backed
+            and matrix_hbm_bytes < (matrix_buffers + 8) * matrix_window_bytes
+        ):
+            raise ValueError(
+                "HBM budget must cover physical windows and declared execution scratch"
+            )
         self.page_slab_bytes = page_slab_bytes
         self.page_pools = {}
         self.matrix_delegate = None
@@ -56,6 +79,26 @@ class PagedStatePool(StatePool):
     def _allocate_storage(self):
         counts = {}
         tensors = {}
+        page_device = "cpu" if self.host_backed else self.device
+        if self.host_backed:
+            required = 2 * self.matrix_buffers * self.matrix_window_bytes
+            count = sum(
+                (self.capacity + self.max_commits) * shape[1]
+                for shape in self.geometry.layer_shapes.values()
+            )
+            required += metadata_budget_bytes(count)
+            for shape in self.geometry.layer_shapes.values():
+                payload = shape[-1] * shape[-2] * 4
+                stride = (
+                    ((payload + 255) // 256) * 256
+                    if self.backend_layout == "paged"
+                    else payload
+                )
+                required += (self.capacity + self.max_commits) * shape[1] * (stride + 8)
+            if required > self.matrix_host_bytes:
+                raise MemoryError(
+                    "Pageable pages, metadata and pinned staging exceed Host budget"
+                )
         for shape in self.geometry.layer_shapes.values():
             if len(shape) != 4 or shape[0] != 1:
                 raise ValueError("Paged state expects local layer shape [1,H,K,V]")
@@ -69,7 +112,7 @@ class PagedStatePool(StatePool):
                 tensors.setdefault(key, []).append(
                     torch.zeros(
                         (self.capacity + self.max_commits, *shape),
-                        device=self.device,
+                        device=page_device,
                         dtype=torch.float32,
                     )
                 )
@@ -77,7 +120,7 @@ class PagedStatePool(StatePool):
             key: PagePool(
                 key,
                 count,
-                self.device,
+                page_device,
                 slab_bytes=self.page_slab_bytes,
                 tensors=tensors.get(key),
             )
@@ -90,7 +133,17 @@ class PagedStatePool(StatePool):
 
     @property
     def nbytes(self):
+        if self.host_backed:
+            return self.matrix_buffers * self.matrix_window_bytes
         return sum(pool.nbytes for pool in self.page_pools.values())
+
+    @property
+    def host_nbytes(self):
+        return (
+            sum(pool.nbytes for pool in self.page_pools.values())
+            if self.host_backed
+            else 0
+        )
 
     def install_matrix_delegate(self, delegate):
         if self._slots._allocated or (

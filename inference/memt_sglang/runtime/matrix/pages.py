@@ -21,6 +21,7 @@ class _Record:
     lease: object
     references: int = 1
     sealed: bool = False
+    revision: int = 0
 
 
 class PageManager:
@@ -33,6 +34,9 @@ class PageManager:
         scratch_bytes=0,
         pools=None,
         ledger=None,
+        host_budget_bytes=None,
+        window_bytes=0,
+        buffers=1,
     ):
         if not capacities or any(
             len(shape) != 2
@@ -52,7 +56,27 @@ class PageManager:
                 for shape, count in capacities.items()
             )
         )
-        if type(max_bytes) is not int or required + scratch_bytes > max_bytes:
+        self.host_backed = (
+            bool(pools)
+            and torch.device(device).type == "cuda"
+            and all(pool.device.type == "cpu" for pool in pools.values())
+        )
+        resident = 0 if self.host_backed else required
+        from memt_sglang.runtime.matrix.page_table import metadata_budget_bytes
+
+        self.metadata_budget_bytes = (
+            metadata_budget_bytes(sum(capacities.values())) if self.host_backed else 0
+        )
+        if self.host_backed and (
+            host_budget_bytes is None
+            or required + self.metadata_budget_bytes + 2 * buffers * window_bytes
+            > host_budget_bytes
+        ):
+            raise MemoryError("Host pages exceed the declared pageable Host budget")
+        if (
+            type(max_bytes) is not int
+            or resident + scratch_bytes + buffers * window_bytes > max_bytes
+        ):
             raise MemoryError(
                 "Physical pools and scratch exceed the declared byte budget"
             )
@@ -79,6 +103,13 @@ class PageManager:
         self.counters = dict(copied_bytes=0, written_bytes=0, h2d_bytes=0, d2h_bytes=0)
         self.scratch_live = self.scratch_peak = 0
         self._ledger = ledger
+        self.replicas = None
+        if self.host_backed:
+            from memt_sglang.runtime.matrix.replicas import PageReplicaManager
+
+            self.replicas = PageReplicaManager(
+                self, window_bytes, buffers=buffers, device=self.device
+            )
 
     def _attr(self, attribution):
         return attribution if attribution is not None else (None, None)
@@ -88,7 +119,11 @@ class PageManager:
             return
         object_id, request_id = self._attr(attribution)
         self._ledger.record_reservation(
-            object_id, request_id, ref, "hbm", self.nbytes_of(ref)
+            object_id,
+            request_id,
+            ref,
+            "host" if self.host_backed else "hbm",
+            self.nbytes_of(ref),
         )
 
     def _release_reservation(self, ref, attribution):
@@ -99,7 +134,15 @@ class PageManager:
 
     @property
     def nbytes(self):
+        if self.host_backed:
+            return self.replicas.nbytes
         return sum(pool.nbytes for pool in self.pools.values())
+
+    @property
+    def host_nbytes(self):
+        return (
+            sum(pool.nbytes for pool in self.pools.values()) if self.host_backed else 0
+        )
 
     def nbytes_of(self, ref):
         """Byte size of a live page (FP32), for window budgets and ledgers."""
@@ -276,6 +319,7 @@ class PageManager:
             read = self._view(source, owner=owner)
             write = self._view(target, write=True, owner=owner)
             write[:rows, :columns].copy_(read[:rows, :columns])
+            self._record(target).revision += 1
             count = rows * columns * 4
             self.counters["copied_bytes"] += count
             if self._ledger is not None:
@@ -290,6 +334,7 @@ class PageManager:
             target[row : row + value.shape[0], column : column + value.shape[1]].copy_(
                 value
             )
+            self._record(ref).revision += 1
             count = value.numel() * 4
             self.counters["written_bytes"] += count
             if self._ledger is not None:
@@ -309,10 +354,19 @@ class PageManager:
                 if self._ledger is not None:
                     object_id, request_id = self._attr(attribution)
                     self._ledger.record_transfer(object_id, request_id, "d2h", count)
+            elif source.device.type == "cpu" and output.is_cuda:
+                count = output.numel() * 4
+                self.counters["h2d_bytes"] += count
+                if self._ledger is not None:
+                    self._ledger.record_transfer(*self._attr(attribution), "h2d", count)
 
     @contextmanager
     def pinned_addresses(self, refs, *, completion=None, attribution=None):
         """Pin a batch and expose its data pointers from one validated pass."""
+        if self.host_backed:
+            raise MemoryError(
+                "Host-backed pages require a bounded TILED plan; FULL execution was not admitted"
+            )
         owner = object()
         pinned, addresses = [], []
         try:
@@ -357,7 +411,9 @@ class PageManager:
                 # Record the concurrent scratch high-water mark, not the single
                 # allocation size: a TILED stage holds several read buffers at
                 # once, so the window's true residency peak is the live sum.
-                self._ledger.record_scratch_peak(object_id, request_id, self.scratch_live)
+                self._ledger.record_scratch_peak(
+                    object_id, request_id, self.scratch_live
+                )
         tensor = None
         try:
             tensor = torch.empty(shape, dtype=torch.float32, device=self.device)
@@ -405,6 +461,8 @@ class PageManager:
     def collect(self):
         """Explicit recovery after a previously unconfirmed backend fence."""
         with self._lock:
+            if self.replicas is not None:
+                self.replicas.drain()
             self.fence()
             self.poll()
             for ref, record in tuple(self.records.items()):
@@ -431,7 +489,9 @@ class PageManager:
             result = {}
             for ref, record in self.records.items():
                 if record.references == 0:
-                    result[None] = result.get(None, 0) + self.nbytes_of(ref)
+                    result[None] = (
+                        result.get(None, 0) + record.shape[0] * record.shape[1] * 4
+                    )
             for _tensor, count, attribution in self._scratch_quarantine:
                 object_id = None if attribution is None else attribution[0]
                 result[object_id] = result.get(object_id, 0) + count
@@ -441,7 +501,10 @@ class PageManager:
         return dict(
             self.counters,
             pool_bytes=self.nbytes,
-            host_bytes=self.nbytes if self.device.type == "cpu" else 0,
+            metadata_budget_bytes=self.metadata_budget_bytes,
+            host_bytes=self.host_nbytes
+            if self.host_backed
+            else (self.nbytes if self.device.type == "cpu" else 0),
             gpu_bytes=self.nbytes if self.device.type == "cuda" else 0,
             scratch_live_bytes=self.scratch_live,
             scratch_peak_bytes=self.scratch_peak,
@@ -449,4 +512,5 @@ class PageManager:
             pages_free=sum(p.slots.free_slots for p in self.pools.values()),
             pending_uses=len(self._pending),
             quarantined_pages=sum(r.references == 0 for r in self.records.values()),
+            replicas=None if self.replicas is None else self.replicas.metrics(),
         )

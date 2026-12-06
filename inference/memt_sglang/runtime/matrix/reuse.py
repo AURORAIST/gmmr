@@ -213,3 +213,13 @@ class ReusingSegmentManager(SegmentManager):
                     refs = [ref for refs in recycled.values() for ref in refs]
                     if refs:
                         self.pages.release_many(refs)
+
+    def drop_many(self, object_ids):
+        names = tuple(object_ids)
+        with self._lock:
+            super().drop_many(names)
+            for name in names:
+                recycled = self._recycled.pop(name, {})
+                refs = [ref for group in recycled.values() for ref in group]
+                if refs:
+                    self.pages.release_many(refs, fence=False)

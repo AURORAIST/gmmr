@@ -72,6 +72,19 @@ def packed_plan(lengths, device, *, chunk_tokens):
     )
 
 
+def prepare_writer(k, v, log_decay, write, plan):
+    """Preserve full-head writer specialization before windowed state scans."""
+    k, v, log_decay, write = [tensor.contiguous() for tensor in (k, v, log_decay, write)]
+    cumulative_decay = chunk_local_cumsum(
+        g=log_decay, scale=RCP_LN2, chunk_size=WY_TILE_TOKENS,
+        cu_seqlens=plan.event_slice, chunk_indices=plan.chunk_indices,
+    )
+    write_transform, value_transform, scaled_key, _ = write_only_intra(
+        k, v, cumulative_decay, None, write, plan
+    )
+    return write_transform, value_transform, scaled_key, cumulative_decay
+
+
 def token_memory_packed(
     q,
     k,
@@ -89,18 +102,8 @@ def token_memory_packed(
     paged=False,
 ):
     plan = writer_plan(packed_plan, lengths, q.device, chunk_tokens=chunk_tokens)
-    k, v, log_decay, write = [
-        tensor.contiguous() for tensor in (k, v, log_decay, write)
-    ]
-    cumulative_decay = chunk_local_cumsum(
-        g=log_decay,
-        scale=RCP_LN2,
-        chunk_size=WY_TILE_TOKENS,
-        cu_seqlens=plan.event_slice,
-        chunk_indices=plan.chunk_indices,
-    )
-    write_transform, value_transform, scaled_key, _ = write_only_intra(
-        k, v, cumulative_decay, None, write, plan
+    write_transform, value_transform, scaled_key, cumulative_decay = prepare_writer(
+        k, v, log_decay, write, plan
     )
     if paged:
         read_states = gather_pages(read_slots, q.shape[-1], v.shape[-1])

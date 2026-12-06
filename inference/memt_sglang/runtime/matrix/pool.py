@@ -28,11 +28,14 @@ class MatrixPoolBridge:
             {shape: backend.capacity for shape, backend in pool.page_pools.items()},
             # The managed byte budget covers resident pages plus the scratch
             # pool used by windowed (TILED) stage reads.
-            max_bytes=pool.nbytes + scratch_bytes,
+            max_bytes=pool.matrix_hbm_bytes if pool.host_backed else pool.nbytes + scratch_bytes,
             device=pool.device,
             pools=pool.page_pools,
             ledger=ledger,
             scratch_bytes=scratch_bytes,
+            host_budget_bytes=pool.matrix_host_bytes if pool.host_backed else None,
+            window_bytes=pool.matrix_window_bytes if pool.host_backed else 0,
+            buffers=pool.matrix_buffers,
         )
         self.runtime = MatrixRuntime(self.pages, ledger=ledger, tenancy=tenancy)
         self.segments = self.runtime.segments
@@ -44,6 +47,7 @@ class MatrixPoolBridge:
     def drop(self, object_id):
         self._bundles.pop(object_id, None)
         self.segments.drop(object_id)
+        self.runtime.release_resident(object_id)
 
     def bundle(self, object_id):
         segment = self.segments.active[object_id]
@@ -128,6 +132,8 @@ class MatrixPoolBridge:
             self.pages.pools[lease.geometry].versions[lease.physical.slot_id] = version
 
     def collect(self):
+        if self.pages.replicas is not None:
+            self.pages.replicas.drain()
         self.pages.poll()
         if (
             self.pages.cleanup_errors
@@ -136,3 +142,6 @@ class MatrixPoolBridge:
         ):
             self.segments.collect()
         self.runtime.sync_quarantine()
+        for object_id in tuple(self.runtime._resident_tickets):
+            if object_id not in self.segments.active:
+                self.runtime.release_resident(object_id)

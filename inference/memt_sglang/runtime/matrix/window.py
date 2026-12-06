@@ -5,9 +5,8 @@ checks their total byte size against the access ``window_bytes`` budget *before*
 pinning anything, and keeps the pinned pages alive until :meth:`close` (which
 releases them, gated on an optional completion event).
 
-Stages run serially and each window closes before the next opens, so the peak
-concurrently-pinned byte size is ``max(stage.nbytes)`` and never exceeds the
-declared window budget.
+One or two admitted lanes hold stages; a lane is reused only after its consumer
+and output DMA complete. Each individual stage fits the declared window.
 """
 
 from contextlib import ExitStack
@@ -21,8 +20,16 @@ class WindowBindings:
     """Scoped, budget-checked bindings for a single TILED stage."""
 
     def __init__(
-        self, segments, snapshot, access, stage, transaction=None, *, completion=None,
-        object_id=None, request_id=None,
+        self,
+        segments,
+        snapshot,
+        access,
+        stage,
+        transaction=None,
+        *,
+        completion=None,
+        object_id=None,
+        request_id=None,
     ):
         self.segments = segments
         self.snapshot = snapshot
@@ -33,6 +40,8 @@ class WindowBindings:
         self._attribution = (object_id, request_id)
         self._stack = ExitStack()
         self._allocated = 0
+        self.replica_ticket = None
+        self._replicas = getattr(segments.pages, "replicas", None)
         target_descriptors = (
             transaction.descriptors if transaction is not None else snapshot.descriptors
         )
@@ -72,9 +81,7 @@ class WindowBindings:
         for region in regions:
             descriptor = descriptors.get(region.matrix_id)
             if descriptor is None:
-                raise ValueError(
-                    f"Unknown matrix {region.matrix_id!r} in stage access"
-                )
+                raise ValueError(f"Unknown matrix {region.matrix_id!r} in stage access")
             for key, _ in descriptor.tiles(region):
                 keys.append(key)
         return tuple(dict.fromkeys(keys))
@@ -94,9 +101,19 @@ class WindowBindings:
             if ref is None:
                 raise ValueError(f"No page is mapped for read tile {key}")
             refs.append(ref)
+        if self.replica_ticket is not None:
+            return torch.tensor(
+                [self.replica_ticket.views[ref].data_ptr() for ref in refs],
+                dtype=torch.int64,
+                device=device,
+            )
         return torch.tensor(self._pin(refs), dtype=torch.int64, device=device)
 
     def write_page_table(self, keys, device):
+        if self._replicas is not None:
+            raise ValueError(
+                "Host-backed stages submit writes through bounded output DMA"
+            )
         if self.transaction is None:
             raise RuntimeError("Read-only execution cannot provide write pages")
         self._check_keys(keys, self._write_keys)
@@ -128,6 +145,22 @@ class WindowBindings:
         stage_reads = self.access.stage_reads(self.stage)
         if not covers(self.access.reads, region) and not covers(stage_reads, region):
             raise ValueError("Adapter read exceeds its declared set")
+        if not covers(stage_reads, region):
+            raise ValueError("Adapter read exceeds this stage's declared window")
+        if self.replica_ticket is not None and source is self.snapshot:
+            descriptor = source.descriptors[region.matrix_id]
+            tiles = tuple(descriptor.tiles(region))
+            if len(tiles) == 1:
+                key, tile = tiles[0]
+                ref = source.table.get(key)
+                view = self.replica_ticket.views.get(ref)
+                if view is not None:
+                    return view[
+                        region.row_start - tile.row_start : region.row_stop
+                        - tile.row_start,
+                        region.column_start - tile.column_start : region.column_stop
+                        - tile.column_start,
+                    ]
         count = region.shape[0] * region.shape[1] * 4
         if self._allocated + count > self.access.scratch_bytes:
             raise MemoryError("Adapter exceeded its declared scratch requirement")
@@ -135,9 +168,7 @@ class WindowBindings:
             self.segments.pages.scratch(region.shape, attribution=self._attribution)
         )
         self._allocated += count
-        self.segments.read_into(
-            source, region, output, attribution=self._attribution
-        )
+        self.segments.read_into(source, region, output, attribution=self._attribution)
         # A windowed dense read loads this stage's tiles from resident pages
         # into scratch; record that window-load byte count under the request.
         ledger = getattr(self.segments.pages, "_ledger", None)
@@ -148,7 +179,14 @@ class WindowBindings:
     def write(self, region, value):
         if self.transaction is None:
             raise RuntimeError("Read-only execution cannot write")
-        self.transaction.write(region, value)
+        if not covers(self.access.stage_writes(self.stage), region):
+            raise ValueError("Adapter write exceeds this stage's declared window")
+        if self.replica_ticket is not None:
+            self._replicas.stage_write(
+                self.replica_ticket, self.transaction, region, value
+            )
+        else:
+            self.transaction.write(region, value)
 
     def write_sparse(self, matrix_id, coordinates, values):
         if self.transaction is None:
@@ -162,5 +200,20 @@ class WindowBindings:
             )
         )
 
-    def close(self):
-        self._stack.close()
+    def prefetch(self, lane):
+        if self._replicas is not None:
+            refs = tuple(self.snapshot.table.get(key) for key in self._read_keys)
+            self.replica_ticket = self._replicas.prefetch(
+                refs, lane=lane, attribution=self._attribution
+            )
+
+    def ready(self):
+        if self.replica_ticket is not None:
+            self._replicas.wait(self.replica_ticket)
+
+    def close(self, *, discard=False):
+        try:
+            if self.replica_ticket is not None:
+                self._replicas.finish(self.replica_ticket, discard=discard)
+        finally:
+            self._stack.close()

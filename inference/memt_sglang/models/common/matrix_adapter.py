@@ -20,6 +20,7 @@ class NativeRequest:
     hidden: object
     lengths: tuple[int, ...]
     commit: bool
+    projection: object = None
 
 
 @dataclass(frozen=True)
@@ -181,17 +182,42 @@ class MemTMatrixAdapter:
         return id(self.block), repr(getattr(self.block, "config", None)), tuple(values)
 
     def plan(self, descriptors, request):
+        self._verify_parameters()
         if self._tiled_enabled:
             # Project once per request; execute_stage reuses the cached q/k/v/gate
             # across all head-subset stages so each stage only re-reads state.
-            self._tiled_proj = self._project_tiled(request.hidden)
+            context = request.projection or self.project_context(
+                request.hidden, request.commit, request.lengths
+            )
+            self._tiled_proj, self._tiled_gates, self._flash_qk, self._flash_writer = (
+                context
+            )
             self._tiled_read = None
         return self._plans[bool(request.commit)]
 
-    def _project_tiled(self, hidden):
+    def project_context(self, hidden, commit, lengths=None):
         import torch.nn.functional as F
 
         block = self.block
+        if hasattr(block, "kv_groups"):
+            q, k, v, gate, erase, write, decay = block._project(hidden)
+            query, key = block._prepare_qk(q, k, erase)
+            writer = None
+            if commit:
+                from memt_sglang.models.common.plan_cache import writer_plan
+                from memt_sglang.models.deepseek.ops.packed import (
+                    packed_plan,
+                    prepare_writer,
+                )
+
+                plan = writer_plan(
+                    packed_plan,
+                    lengths or (len(hidden),),
+                    hidden.device,
+                    chunk_tokens=block.chunk_tokens,
+                )
+                writer = prepare_writer(key, v, decay, write, plan)
+            return (q, k, v, gate), (erase, write, decay), (query, key), writer
         hidden_batch = hidden.unsqueeze(0)
         weight, dim = block.in_proj.weight, block.head_dim
         q, k, v = F.linear(hidden_batch, weight[: block.qkv_width]).split(
@@ -202,7 +228,21 @@ class MemTMatrixAdapter:
             for projection in (q, k, v)
         ]
         gate = block.g_down(F.linear(hidden_batch, weight[-block.gate_rank :]))
-        return q, k, v, gate
+        gates = (
+            block._write_gates(
+                F.linear(hidden_batch, weight[block._write_gate_slice]), 1, len(hidden)
+            )
+            if commit
+            else None
+        )
+        return (q, k, v, gate), gates, None, None
+
+    @staticmethod
+    def slice_context(context, start, stop):
+        return tuple(
+            None if group is None else tuple(value[:, start:stop] for value in group)
+            for group in context
+        )
 
     def execute_stage(self, bindings, request, stage):
         """Run one head-subset window through the real kernels, accumulating read.
@@ -240,14 +280,40 @@ class MemTMatrixAdapter:
             bindings.mark_written()
 
     def _stage_triton(self, block, q, k, v, state, request, h0, h1):
-        import torch.nn.functional as F
-
         from memt_sglang.models.qwen.ops.normalization import l2norm
         from memt_sglang.models.qwen.ops.packed import token_memory_packed
         from memt_sglang.models.qwen.ops.query_plan import query_plan
         from memt_sglang.models.qwen.ops.read import memt_gdn2_read_fwd
 
         lengths = list(request.lengths)
+        if self._flash_qk is not None:
+            from memt_sglang.models.common.plan_cache import writer_plan
+            from memt_sglang.models.deepseek.ops._triton.state import memt_gdn2_fwd_h
+            from memt_sglang.models.deepseek.ops.packed import packed_plan
+            from memt_sglang.models.deepseek.ops.read import (
+                packed_snapshot_read,
+                snapshot_read,
+            )
+
+            query, key = self._flash_qk
+            query, key = (value[:, :, h0:h1].contiguous() for value in (query, key))
+            if not request.commit:
+                return packed_snapshot_read(
+                    query, state, lengths, block.read_scale
+                ), None
+            w, u, kg, decay = (
+                value[:, :, h0:h1].contiguous() for value in self._flash_writer
+            )
+            plan = writer_plan(
+                packed_plan, lengths, state.device, chunk_tokens=block.chunk_tokens
+            )
+            read = snapshot_read(
+                query, state, lengths, block.read_scale, bf16_accumulator_output=True
+            )
+            _, final = memt_gdn2_fwd_h(
+                kg, w, u, decay, plan, initial_state=state, output_final_state=True
+            )
+            return read, final
         if not request.commit:
             qn = l2norm(q[:, :, h0:h1, :].contiguous())
             plan = query_plan(lengths, state.device)
@@ -255,14 +321,7 @@ class MemTMatrixAdapter:
                 qn, state.contiguous(), plan, block.read_scale, out_dtype=v.dtype
             )
             return rb, None
-        hidden = request.hidden
-        erase, write, log_decay = block._write_gates(
-            F.linear(
-                hidden.unsqueeze(0), block.in_proj.weight[block._write_gate_slice]
-            ),
-            1,
-            len(hidden),
-        )
+        erase, write, log_decay = self._tiled_gates
         qs, ks, erases = block._symmetric_inputs(q, k, erase)
         rb, nb = token_memory_packed(
             qs[:, :, h0:h1, :].contiguous(),
@@ -281,8 +340,6 @@ class MemTMatrixAdapter:
         return rb, nb
 
     def _stage_reference(self, block, q, k, v, state, request, h0, h1):
-        import torch.nn.functional as F
-
         from memt_sglang.models.qwen.ops.reference import (
             commit_scan as reference_commit_scan,
         )
@@ -296,14 +353,7 @@ class MemTMatrixAdapter:
             qn = reference_l2norm(q).squeeze(0)[:, h0:h1, :]
             rb = snapshot_read(qn, state, lengths, block.read_scale)
             return rb, None
-        hidden = request.hidden
-        erase, write, log_decay = block._write_gates(
-            F.linear(
-                hidden.unsqueeze(0), block.in_proj.weight[block._write_gate_slice]
-            ),
-            1,
-            len(hidden),
-        )
+        erase, write, log_decay = self._tiled_gates
         key = (reference_l2norm(k).float() * erase.float()).to(k.dtype)
         rb, nb = reference_commit_scan(
             reference_l2norm(q).squeeze(0)[:, h0:h1, :],
@@ -325,12 +375,25 @@ class MemTMatrixAdapter:
         if self._tiled_read is None:
             raise RuntimeError("No TILED output was produced")
         read = self._tiled_read  # [1, L, H, V]
+        # Adapters live across layers/requests; only the caller owns the output.
+        self._tiled_read = self._tiled_proj = self._tiled_gates = None
+        flash = self._flash_qk is not None
+        self._flash_qk = None
+        self._flash_writer = None
         if read.device.type == "cpu":
             return block._reference_output(read.squeeze(0), gate), None
+        if flash:
+            return block.o_norm(read, gate).reshape(
+                read.shape[1], block.value_dim
+            ), None
         out = block.o_norm(
             read.reshape(-1, block.head_dim), gate.reshape(-1, block.head_dim)
         )
         return out.view(read.shape[1], block.value_dim), None
+
+    def discard_tiled_output(self):
+        self._tiled_read = self._tiled_proj = self._tiled_gates = None
+        self._flash_qk = self._flash_writer = None
 
     def execute(self, bindings, request):
         self._verify_parameters()

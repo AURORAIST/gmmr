@@ -19,7 +19,7 @@ from transformers import AutoTokenizer
 from memt_sglang.client import MemTSession, NativeClient, load_chat_format
 
 
-def run(url, checkpoint, state_directory):
+def run(url, checkpoint, state_directory, *, session_prefix=None):
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     formatting, parser = load_chat_format(
         checkpoint,
@@ -27,7 +27,7 @@ def run(url, checkpoint, state_directory):
         chat_template_kwargs={"enable_thinking": False},
     )
     client = NativeClient(url)
-    prefix = "runtime-regression-" + uuid4().hex[:12]
+    prefix = session_prefix or "runtime-regression-" + uuid4().hex[:12]
     created = []
     observations = {"queries": {}, "snapshots": {}}
 

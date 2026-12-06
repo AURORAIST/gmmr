@@ -9,7 +9,7 @@ from memt_sglang.runtime.matrix.compatibility import (
     DependencyClosureCompatibility,
     require_compatible,
 )
-from memt_sglang.runtime.matrix.page_table import PageTable
+from memt_sglang.runtime.matrix.page_table import Node, PageTable
 
 
 @dataclass(frozen=True)
@@ -39,24 +39,22 @@ class SegmentManager:
             self._ledger.record_manifest_nodes(object_id, None, delta)
 
     def _retain(self, node):
-        """Count a root's fresh groups and retain their pages in one batch."""
-        fresh, shared, leaves = [], [], []
-        count = self._nodes.get(node)
-        if count is None:
-            self._nodes[node] = 1
-            fresh.append(node)
-            for group in node.children.values():
-                seen = self._nodes.get(group)
-                if seen is None:
-                    self._nodes[group] = 1
-                    fresh.append(group)
-                    leaves.extend(leaf[1] for leaf in group.tiles.values())
+        """Retain fresh paths only; unchanged subtrees cost one reference."""
+        fresh, shared, leaves, pending = [], [], [], [node]
+        while pending:
+            current = pending.pop()
+            count = self._nodes.get(current)
+            if count is not None:
+                self._nodes[current] = count + 1
+                shared.append(current)
+                continue
+            self._nodes[current] = 1
+            fresh.append(current)
+            for child in current.children.values():
+                if isinstance(child, Node):
+                    pending.append(child)
                 else:
-                    self._nodes[group] = seen + 1
-                    shared.append(group)
-        else:
-            self._nodes[node] = count + 1
-            shared.append(node)
+                    leaves.append(child[1])
         if leaves:
             try:
                 self.pages.retain_many(leaves, seal=True)
@@ -74,18 +72,19 @@ class SegmentManager:
             self.pages.release_many(leaves, fence=fence)
 
     def _drop(self, node, leaves):
-        count = self._nodes[node] - 1
-        if count:
-            self._nodes[node] = count
-            return
-        del self._nodes[node]
-        for group in node.children.values():
-            remaining = self._nodes[group] - 1
-            if remaining:
-                self._nodes[group] = remaining
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            count = self._nodes[current] - 1
+            if count:
+                self._nodes[current] = count
                 continue
-            del self._nodes[group]
-            leaves.extend(leaf[1] for leaf in group.tiles.values())
+            del self._nodes[current]
+            for child in current.children.values():
+                if isinstance(child, Node):
+                    pending.append(child)
+                else:
+                    leaves.append(child[1])
 
     def create(self, object_id, contract, values=None):
         with self._lock:
@@ -186,10 +185,47 @@ class SegmentManager:
             return new
 
     def drop(self, object_id):
+        self.drop_many((object_id,))
+
+    def drop_many(self, object_ids):
+        """Invalidate a set of roots with one visible publication.
+
+        Drain before changing the active set. Physical reclamation failures are
+        retained by PageManager; they cannot leave a partially invalidated set.
+        """
         with self._lock:
-            if object_id in self.writers:
+            names = tuple(dict.fromkeys(object_ids))
+            if any(name in self.writers for name in names):
                 raise RuntimeError("Object has an active writer")
-            self._release(self.active.pop(object_id).table.root)
+            previous = [self.active[name] for name in names]
+            self.pages.fence()
+            self.active = {
+                name: root for name, root in self.active.items() if name not in names
+            }
+            for root in previous:
+                self._release(root.table.root, fence=False)
+
+    def replace_root(self, object_id, expected, prepared_id):
+        """Publish a fully prepared schema/model root after checking identity."""
+        with self._lock:
+            if object_id in self.writers or prepared_id in self.writers:
+                raise RuntimeError("Object has an active writer")
+            if self.active.get(object_id) is not expected:
+                raise RuntimeError("Base root changed before replacement")
+            prepared = self.active[prepared_id]
+            self.pages.fence()
+            replacement = Segment(
+                expected.generation + 1,
+                prepared.descriptors,
+                prepared.table,
+                prepared.compatibility,
+            )
+            active = dict(self.active)
+            active[object_id] = replacement
+            del active[prepared_id]
+            self.active = active
+            self._release(expected.table.root, fence=False)
+            return replacement
 
     def read_into(self, segment, region, output, *, owner=None, attribution=None):
         descriptor = segment.descriptors[region.matrix_id]
@@ -213,7 +249,11 @@ class SegmentManager:
                 - region.column_start,
             ]
             self.pages.read_into(
-                segment.table.get(key), source, target, owner=owner, attribution=attribution
+                segment.table.get(key),
+                source,
+                target,
+                owner=owner,
+                attribution=attribution,
             )
 
     @property

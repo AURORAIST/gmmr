@@ -424,9 +424,12 @@ class LiveStepAdmissionTests(unittest.TestCase):
             self.assertIn("service", ledger.snapshot()["by_tenant"])
         finally:
             step.close()
-        self.assertEqual(set(pool.snapshot()["totals"].values()), {0})
+        # Resident pages stay charged after request staging is returned.
+        self.assertGreater(pool.snapshot()["totals"][Resource.HBM], 0)
         runtime.segments.drop("src")
         runtime.segments.drop("dst")
+        runtime.collect()
+        self.assertEqual(set(pool.snapshot()["totals"].values()), {0})
         pages.collect()
         self.assertFalse(pages.records)
 

@@ -28,6 +28,7 @@ from memt_sglang.runtime.config import (
     RETIRE_TIMEOUT_SECONDS,
     RuntimeConfig,
 )
+from memt_sglang.runtime.server.fairness import FairAdmission
 
 
 @dataclass
@@ -70,12 +71,29 @@ class SessionService:
         self.epoch = uuid4().hex
         self.snapshot_identity = identity.get("snapshot_identity")
         self.memory_encoding = identity.get("memory_encoding")
+        self.fairness = FairAdmission() if config.tenants else None
+        self._tenant_sessions = dict(config.tenant_sessions)
+        self._default_tenant = config.tenant_default_id
+        self._admission_permits = {}
 
     async def metrics(self):
         """Collect one runtime snapshot per data-parallel rank."""
-        return [
+        snapshots = [
             await self.channel().call(rank, "metrics") for rank in range(self.dp_size)
         ]
+        if self.fairness is not None and snapshots:
+            state = self.fairness.snapshot()
+            snapshots[0]["fair_admission"] = state
+            snapshots[0]["gauges"].update(
+                memt_fair_queued=state["queued"], memt_fair_active=state["active"]
+            )
+            snapshots[0]["counters"]["memt_fair_served_total"] = sum(
+                state["served"].values()
+            )
+            snapshots[0]["counters"]["memt_fair_timeout_total"] = sum(
+                state["timeouts"].values()
+            )
+        return snapshots
 
     def capabilities(self):
         return {
@@ -483,11 +501,23 @@ class SessionService:
                 raise SessionError(
                     "KV continuation requires the exact acknowledged token prefix"
                 )
+        permit = None
+        if self.fairness is not None:
+            permit = await self.fairness.acquire(
+                self._tenant_sessions.get(request.session, self._default_tenant)
+            )
+            try:
+                state = self._owned(request.session, payload.get("memt_lease"))
+            except BaseException:
+                self.fairness.release(permit)
+                raise
         state.busy = True
         # Never let reused public RIDs authorize an old, still-retiring request.
         internal = MemoryRequest(
             request.session, request.operation, uuid4().hex, length=request.length
         )
+        if permit is not None:
+            self._admission_permits[internal.rid] = permit
         if request.operation == "query":
             state.active_query = request.rid
             state.active_internal = internal.rid
@@ -504,6 +534,8 @@ class SessionService:
         except BaseException:
             state.busy = False
             state.active_query = state.active_internal = None
+            if permit is not None:
+                self.fairness.release(self._admission_permits.pop(internal.rid))
             raise
         forwarded = dict(payload)
         forwarded.pop("memt_lease", None)
@@ -565,3 +597,6 @@ class SessionService:
         finally:
             state.active_query = state.active_internal = None
             state.busy = False
+            permit = self._admission_permits.pop(internal.rid, None)
+            if permit is not None:
+                self.fairness.release(permit)

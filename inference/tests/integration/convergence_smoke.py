@@ -52,7 +52,18 @@ def stop(process):
             process.wait(timeout=10)
 
 
-def run(checkpoint, output, port, timeout, *, profiles, state_layout, compare=None):
+def run(
+    checkpoint,
+    output,
+    port,
+    timeout,
+    *,
+    profiles,
+    state_layout,
+    compare=None,
+    matrix_buffers=0,
+    tenants=False,
+):
     output.mkdir(parents=True, exist_ok=True)
     common = [
         "--tp-size",
@@ -96,7 +107,41 @@ def run(checkpoint, output, port, timeout, *, profiles, state_layout, compare=No
         "--state-layout",
         state_layout,
     ]
+    if matrix_buffers:
+        common.extend(
+            [
+                "--matrix-hbm-bytes",
+                str(256 << 20),
+                "--matrix-host-bytes",
+                str(128 << 20),
+                "--matrix-window-bytes",
+                "524288",
+                "--matrix-buffers",
+                str(matrix_buffers),
+                "--matrix-max-tokens",
+                "2048",
+            ]
+        )
     reference = None if compare is None else json.loads(compare.read_text())
+    if tenants:
+        common.extend(
+            [
+                "--json-model-override-args",
+                json.dumps(
+                    {
+                        "memt_runtime": {
+                            "tenants": [
+                                ["big", 256 << 20, 512 << 20, None],
+                                ["small", 256 << 20, 64 << 20, None],
+                            ],
+                            "tenant_budget_bytes": 1 << 30,
+                            "tenant_default_id": "big",
+                            "tenant_sessions": [["tenant-validation-b", "small"]],
+                        }
+                    }
+                ),
+            ]
+        )
     results = {}
     for profile in profiles:
         states = output / f"{profile}-states"
@@ -125,7 +170,17 @@ def run(checkpoint, output, port, timeout, *, profiles, state_layout, compare=No
             try:
                 url = f"http://127.0.0.1:{port}"
                 wait_ready(process, url, timeout)
-                observed = run_lifecycle(url, checkpoint, states)
+                observed = run_lifecycle(
+                    url,
+                    checkpoint,
+                    states,
+                    session_prefix="tenant-validation-" if tenants else None,
+                )
+                if tenants:
+                    with urlopen(url + "/memt/metrics", timeout=10) as response:
+                        metrics = response.read().decode()
+                    assert "memt_fair_served_total" in metrics
+                    (output / f"{profile}-metrics.txt").write_text(metrics)
                 if reference is None:
                     reference = observed
                 if observed != reference:
@@ -163,6 +218,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--port", type=int, default=31342)
     parser.add_argument("--startup-timeout", type=float, default=300)
+    parser.add_argument("--matrix-buffers", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument("--tenants", action="store_true")
     parser.add_argument(
         "--profiles",
         nargs="+",
@@ -186,6 +243,8 @@ def main():
                 profiles=args.profiles,
                 state_layout=args.state_layout,
                 compare=args.compare,
+                matrix_buffers=args.matrix_buffers,
+                tenants=args.tenants,
             ),
             indent=2,
         )

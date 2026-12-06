@@ -68,6 +68,17 @@ def max_resident_requests(config):
 def validate_residency_server(args, config):
     from memt_sglang.runtime.features import enabled
 
+    if config.matrix_hbm_bytes:
+        if any(getattr(args, name, 1) != 1 for name in ("tp_size", "ep_size", "dp_size", "pp_size", "nnodes")):
+            raise ValueError("Page streaming currently requires one GPU rank")
+        if not args.disable_overlap_schedule or enabled("MEMORY_DECODE_GRAPH"):
+            raise ValueError("Page streaming requires serialized eager Memory execution")
+        for name in ("prefill", "decode"):
+            graph = args.cuda_graph_config
+            phase = graph[name] if isinstance(graph, dict) else getattr(graph, name)
+            backend = phase["backend"] if isinstance(phase, dict) else phase.backend
+            if backend != "disabled":
+                raise ValueError("Page streaming requires prefill and decode graph backends disabled")
     if not config.host_state_capacity:
         return
 

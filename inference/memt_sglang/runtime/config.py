@@ -59,6 +59,13 @@ class RuntimeConfig:
     # Physical allocation only; both layouts execute through MatrixStep.
     state_layout: str = "paged"
     decision_log_directory: str = ""
+    # Resource budgets, not an alternative execution path. A nonzero HBM
+    # limit keeps authoritative pages in Host and reuses bounded GPU windows.
+    matrix_hbm_bytes: int = 0
+    matrix_host_bytes: int = 0
+    matrix_window_bytes: int = 0
+    matrix_buffers: int = 1
+    matrix_max_tokens: int = 256
     # Per-tenant resource profile. Empty ``tenants`` keeps the single-tenant
     # default: no admission gate and no accounting change.
     tenant_budget_bytes: int = 0
@@ -80,6 +87,22 @@ class RuntimeConfig:
             if type(value) is not int or value < 1:
                 raise ValueError(f"memt_runtime.{name} must be a positive integer")
         self._validate_tenants()
+        for name in ("matrix_hbm_bytes", "matrix_host_bytes", "matrix_window_bytes"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be a nonnegative byte budget")
+        if self.matrix_buffers not in (1, 2) or type(self.matrix_buffers) is not int:
+            raise ValueError("matrix_buffers must be one or two")
+        if type(self.matrix_max_tokens) is not int or self.matrix_max_tokens < 1:
+            raise ValueError("matrix_max_tokens must be positive")
+        if self.matrix_window_bytes % 4:
+            raise ValueError("Matrix windows must align to FP32 elements")
+        if self.matrix_hbm_bytes and (
+            not self.matrix_host_bytes or not self.matrix_window_bytes
+            or self.matrix_hbm_bytes < (self.matrix_buffers + 8) * self.matrix_window_bytes
+        ):
+            raise ValueError("Streaming budgets must cover Host, GPU windows and execution scratch")
+        if self.matrix_hbm_bytes and self.host_state_capacity:
+            raise ValueError("Page streaming owns its Host tier; whole-state Host caching is a separate budget policy")
         from memt_sglang.runtime.residency.config import validate_residency_config
 
         validate_residency_config(self)

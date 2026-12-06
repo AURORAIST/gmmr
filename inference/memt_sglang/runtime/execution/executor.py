@@ -78,6 +78,12 @@ class MemoryRuntime:
         self._tiled_window_bytes = int(
             os.environ.get("MEMT_TILED_WINDOW_BYTES", "0") or 0
         )
+        if pool.host_backed:
+            self._tiled_window_bytes = pool.matrix_window_bytes
+            if enabled("MEMORY_DECODE_GRAPH"):
+                raise ValueError(
+                    "Streaming Host pages use eager Memory; TILED graph capture is unsupported"
+                )
         self._matrix_bridge = None
         self._matrix_contract = None
         self._matrix_step = None
@@ -116,7 +122,11 @@ class MemoryRuntime:
             ledger=self._matrix_ledger,
             # TILED windows read stage tiles through the shared scratch pool;
             # size it to the configured window budget (0 when TILED is off).
-            scratch_bytes=self._tiled_window_bytes * 16,
+            scratch_bytes=(
+                pool.matrix_hbm_bytes - pool.nbytes
+                if pool.host_backed
+                else self._tiled_window_bytes * 8
+            ),
             tenancy=self.tenancy,
         )
         pool.install_matrix_delegate(self._matrix_bridge)
@@ -158,6 +168,12 @@ class MemoryRuntime:
             for rid in (forward_batch.rids or [])
         ]
         plan = StepPlan.from_batch(batch)
+        if self.pool.host_backed and plan.token_count > getattr(
+            self.pool, "matrix_max_tokens", 256
+        ):
+            raise ValueError(
+                "Streaming request exceeds its declared token workspace limit"
+            )
         # Validate every prepared binding before any admission or metadata change.
         for sample in plan.samples:
             request = self.worker_sessions.requests[sample.request.rid]
@@ -324,6 +340,16 @@ class MemoryRuntime:
             )
         matrix_ledger_snapshot = None
         if self._matrix_bridge is not None and self._matrix_ledger is not None:
+            pages = self._matrix_bridge.pages
+            if pages.replicas is not None:
+                gauges.update(
+                    memt_matrix_host_bytes=pages.host_nbytes,
+                    memt_matrix_gpu_window_bytes=pages.replicas.nbytes,
+                    memt_matrix_pinned_staging_bytes=pages.replicas.staging_bytes,
+                    memt_matrix_workspace_peak_bytes=getattr(
+                        pages, "workspace_peak", 0
+                    ),
+                )
             matrix_ledger_snapshot = self._matrix_ledger.snapshot()
             totals = matrix_ledger_snapshot["totals"]
             gauges["memt_ledger_hbm_byte_seconds"] = totals["logical_hbm_byte_seconds"]
@@ -452,6 +478,8 @@ class MemoryRuntime:
         from memt_sglang.runtime.matrix.contract import MemoryContract
 
         adapter = self._matrix_adapters.get(layer)
+        if adapter is not None and adapter.block is not compute and adapter._parameters:
+            raise RuntimeError("A live memory layer cannot change its bound model")
         if adapter is None or adapter.block is not compute:
             matrix_ids = {
                 f"layer.{layer}.head.{head}"
@@ -481,16 +509,47 @@ class MemoryRuntime:
         from memt_sglang.models.common.matrix_adapter import NativeRequest
 
         adapter = self.matrix_adapter(layer, compute)
+        if self.pool.host_backed:
+            # Full packed projections/gates/output and per-head writer operands.
+            # Check before projecting any payload; never materialize full state.
+            workspace = (
+                len(rows) * compute.num_heads * compute.head_dim * 32
+                + 4 * self._tiled_window_bytes
+            )
+            pages = self._matrix_bridge.pages
+            if workspace > pages.scratch_capacity:
+                raise MemoryError(
+                    "Packed projection and writer workspace exceed the HBM ticket"
+                )
+            pages.workspace_peak = max(getattr(pages, "workspace_peak", 0), workspace)
+            self._matrix_ledger.record_scratch_peak(
+                None, self._matrix_step.request_id, workspace
+            )
         request = NativeRequest(rows, tuple(lengths), write_slots is not None)
-        if (
-            adapter._tiled_enabled
-            and len(read_slots) == 1
-            and isinstance(read_slots[0], int)
-            and read_slots[0] >= 0
-        ):
-            write_id = write_slots[0] if write_slots is not None else None
-            self._matrix_step.run_tiled(adapter, read_slots[0], write_id, request)
-            return adapter.take_tiled_output()
+        if adapter._tiled_enabled:
+            context = adapter.project_context(rows, write_slots is not None, lengths)
+            outputs, offset = [], 0
+            for index, (read_id, length) in enumerate(
+                zip(read_slots, lengths, strict=True)
+            ):
+                if read_id < 0:
+                    outputs.append(rows.new_zeros((length, compute.value_dim)))
+                else:
+                    write_id = None if write_slots is None else write_slots[index]
+                    item = NativeRequest(
+                        rows[offset : offset + length],
+                        (length,),
+                        write_id is not None,
+                        adapter.slice_context(context, offset, offset + length),
+                    )
+                    self._matrix_step.run_tiled(adapter, read_id, write_id, item)
+                    outputs.append(adapter.take_tiled_output()[0])
+                offset += length
+            return torch.cat(outputs), None
+        if self.pool.host_backed:
+            raise ValueError(
+                "Host-backed execution requires a TILED-capable model adapter"
+            )
         bindings = self._matrix_step.bindings(read_slots, write_slots)
         return adapter.execute(bindings, request)
 
@@ -669,6 +728,8 @@ class MemoryRuntime:
         self._matrix_step = None
         if matrix_step is not None:
             matrix_step.close(completion)
+        for adapter in self._matrix_adapters.values():
+            adapter.discard_tiled_output()
         self.plan = None
         self._execution_stream = None
         self._layers.clear()

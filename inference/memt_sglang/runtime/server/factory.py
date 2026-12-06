@@ -2,11 +2,13 @@
 
 import atexit
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 import torch
 
 from memt_sglang.runtime.execution.executor import MemoryRuntime
+from memt_sglang.runtime.matrix.page_table import metadata_budget_bytes
 from memt_sglang.runtime.residency.config import (
     gpu_slot_capacity,
     materialized_state_capacity,
@@ -34,6 +36,7 @@ def _tenant_pool(config):
 
     categories = (
         Resource.HBM,
+        Resource.HOST,
         Resource.STAGING,
         Resource.CANDIDATE,
         Resource.DOUBLE_BUFFER,
@@ -91,6 +94,14 @@ def create_state_runtime(shapes, config, device):
         gpu_budget_bytes=_device_budget(device),
         host_budget_bytes=config.host_state_max_bytes if host is not None else None,
     )
+    if config.matrix_hbm_bytes:
+        report = replace(
+            report,
+            gpu_bytes=config.matrix_hbm_bytes,
+            host_bytes=report.gpu_bytes + metadata_budget_bytes(report.gpu_pages),
+            staging_bytes=2 * config.matrix_buffers * config.matrix_window_bytes,
+            host_budget_bytes=config.matrix_host_bytes,
+        )
     logger.info("MemT capacity plan:\n%s", format_report(report))
     report.require()
     gpu = PagedStatePool(
@@ -100,7 +111,12 @@ def create_state_runtime(shapes, config, device):
         device=device,
         gpu_slots=gpu_slot_capacity(config),
         backend_layout=config.state_layout,
+        matrix_hbm_bytes=config.matrix_hbm_bytes,
+        matrix_host_bytes=config.matrix_host_bytes,
+        matrix_window_bytes=config.matrix_window_bytes,
+        matrix_buffers=config.matrix_buffers,
     )
+    gpu.matrix_max_tokens = config.matrix_max_tokens
     runtime = MemoryRuntime(gpu, host_pool=host, tenancy=_tenant_pool(config))
     atexit.register(runtime.close)
     logger.info(

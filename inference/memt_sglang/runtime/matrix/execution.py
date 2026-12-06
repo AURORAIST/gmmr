@@ -45,10 +45,69 @@ def _is_padding(object_id):
     return object_id is None or (type(object_id) is int and object_id < 0)
 
 
+def _drive_stages(
+    runtime, source, access, transaction, adapter, request, object_id, request_id
+):
+    """Share the same serial/two-lane pipeline between live and generic steps."""
+    replicas = getattr(runtime.pages, "replicas", None)
+    buffers = 1 if replicas is None else replicas.buffers
+    peak = 0
+
+    def window(index):
+        binding = WindowBindings(
+            runtime.segments,
+            source,
+            access,
+            access.stages[index],
+            transaction,
+            object_id=object_id,
+            request_id=request_id,
+        )
+        binding.prefetch(index % buffers)
+        return binding
+
+    current = following = None
+    try:
+        if not access.stages:
+            return 0
+        current = window(0)
+        for index, stage in enumerate(access.stages):
+            current.ready()
+            peak = max(peak, current.nbytes)
+            adapter.execute_stage(current, request, stage)
+            # GPU compute was enqueued above. The next H2D uses the independent
+            # DMA stream and a different physical lane before current D2H waits.
+            if buffers == 2 and index + 1 < len(access.stages):
+                following = window(index + 1)
+            current.close()
+            current = None
+            if index + 1 < len(access.stages):
+                current = following if following is not None else window(index + 1)
+                following = None
+        return peak
+    finally:
+        errors = []
+        for binding in (current, following):
+            if binding is not None:
+                try:
+                    binding.close(discard=True)
+                except BaseException as error:
+                    errors.append(error)
+        if errors:
+            raise BaseExceptionGroup("Window cleanup failed; owners retained", errors)
+
+
 class MatrixBindings:
     def __init__(
-        self, segments, snapshot, access, transaction=None, *, completion=None,
-        object_id=None, request_id=None,
+        self,
+        segments,
+        snapshot,
+        access,
+        transaction=None,
+        *,
+        completion=None,
+        object_id=None,
+        request_id=None,
     ):
         self.segments, self.snapshot = segments, snapshot
         self.access, self.transaction = access, transaction
@@ -192,8 +251,9 @@ class MatrixStep:
         self._readers[object_id] = bindings
         self._binding_stack.callback(bindings.close)
 
-    def add_writer(self, source, target, plan, *, consumer=None, owner=None,
-                   tenant_id=None):
+    def add_writer(
+        self, source, target, plan, *, consumer=None, owner=None, tenant_id=None
+    ):
         if target in self._writers:
             if source != self._sources[target]:
                 raise RuntimeError("Conflicting source for a candidate writer")
@@ -201,6 +261,7 @@ class MatrixStep:
         self._sources[target] = source
         self._admit_staging(tenant_id)
         self.add_reader(source, consumer=consumer, tenant_id=tenant_id)
+        self._bind_tenant(target, tenant_id)
         self._admit(plan, source, target, tenant_id)
         transaction = self._stack.enter_context(
             self.runtime.transactions.begin_from(
@@ -261,23 +322,16 @@ class MatrixStep:
         access = plan.access
         if access.mode != ExecutionMode.TILED:
             raise ValueError("run_tiled requires a TILED access plan")
-        self.last_window_peak = 0
-        for stage in access.stages:
-            window = WindowBindings(
-                self.runtime.segments,
-                source,
-                access,
-                stage,
-                transaction,
-                completion=None,
-                object_id=write_id if write_id is not None else read_id,
-                request_id=self.request_id,
-            )
-            self.last_window_peak = max(self.last_window_peak, window.nbytes)
-            try:
-                adapter.execute_stage(window, request, stage)
-            finally:
-                window.close()
+        self.last_window_peak = _drive_stages(
+            self.runtime,
+            source,
+            access,
+            transaction,
+            adapter,
+            request,
+            write_id if write_id is not None else read_id,
+            self.request_id,
+        )
 
     def _tenant(self, tenant_id):
         tenancy = getattr(self.runtime, "tenancy", None)
@@ -291,6 +345,7 @@ class MatrixStep:
             return tenant
         tenancy = self.runtime.tenancy
         tenancy.bind_object(object_id, tenant)
+        self.runtime.bind_resident(object_id, tenant)
         ledger = getattr(self.runtime, "ledger", None)
         if ledger is not None:
             ledger.bind_tenant(object_id, tenant)
@@ -299,7 +354,12 @@ class MatrixStep:
     def _admit_staging(self, tenant_id):
         if getattr(self, "_staging_admitted", False):
             return
-        staging = self.access.scratch_bytes + self.access.window_bytes
+        replicas = self.runtime.pages.replicas
+        staging = (
+            replicas.staging_bytes
+            if replicas is not None
+            else self.access.scratch_bytes + self.access.window_bytes
+        )
         if not staging:
             return
         tenancy = getattr(self.runtime, "tenancy", None)
@@ -308,7 +368,17 @@ class MatrixStep:
         self._tenant_tickets.append(
             tenancy.admit(
                 self._tenant(tenant_id),
-                {Resource.STAGING: staging},
+                (
+                    {
+                        Resource.STAGING: staging,
+                        Resource.HBM: replicas.nbytes
+                        + self.runtime.pages.scratch_capacity,
+                        Resource.DOUBLE_BUFFER: (replicas.buffers - 1)
+                        * replicas.window_bytes,
+                    }
+                    if replicas is not None
+                    else {Resource.STAGING: staging}
+                ),
                 request_id=self.request_id,
             )
         )
@@ -325,12 +395,13 @@ class MatrixStep:
         if tenancy is None:
             return
         amounts = {}
-        candidate = sum(
-            region.shape[0] * region.shape[1] * 4 for region in plan.writes
-        )
+        candidate = sum(region.shape[0] * region.shape[1] * 4 for region in plan.writes)
         if candidate:
             amounts[Resource.CANDIDATE] = candidate
-            if source not in self._double_buffered:
+            if (
+                self.runtime.pages.replicas is None
+                and source not in self._double_buffered
+            ):
                 table = self._readers[source].snapshot.table
                 second = sum(
                     self.runtime.pages.nbytes_of(ref) for _, ref in table.items()
@@ -339,7 +410,9 @@ class MatrixStep:
                     amounts[Resource.DOUBLE_BUFFER] = second
                     self._double_buffered.add(source)
         descriptors = self.runtime.segments.active[source].descriptors
-        metadata = sum(len(descriptor.tiles()) * 8 for descriptor in descriptors.values())
+        metadata = sum(
+            len(descriptor.tiles()) * 8 for descriptor in descriptors.values()
+        )
         if metadata:
             amounts[Resource.METADATA] = metadata
         tenant = self._tenant(tenant_id)
@@ -402,18 +475,47 @@ class MatrixRuntime:
             raise ValueError("Segment and execution page managers differ")
         self.transactions = ReusingTransactionManager(self.segments)
         self._quarantine_tickets = {}
+        self._resident_tickets = {}
 
-    def admission(self, access, request_id, *, tenant_id=None, object_id=None,
-                  source=None):
+    def bind_resident(self, object_id, tenant):
+        """Keep resident Host/HBM and manifest attribution until the root drops.
+
+        Shared roots are charged logically per holder; the physical ledger
+        separately deduplicates pages. Physical pools are preallocated globally.
+        """
+        if self.tenancy is None or object_id in self._resident_tickets:
+            return
+        root = self.segments.active[object_id]
+        size = sum(self.pages.nbytes_of(ref) for _, ref in root.table.items())
+        kind = Resource.HOST if self.pages.host_backed else Resource.HBM
+        self._resident_tickets[object_id] = self.tenancy.admit(
+            tenant,
+            {kind: size, Resource.METADATA: sum(1 for _ in root.table.items()) * 8},
+        )
+
+    def release_resident(self, object_id):
+        if self.ledger is not None and self.ledger.has_live_reservations(object_id):
+            return
+        ticket = self._resident_tickets.pop(object_id, None)
+        if ticket is not None:
+            ticket.release()
+        if self.tenancy is not None:
+            self.tenancy._objects.pop(object_id, None)
+        if self.ledger is not None:
+            self.ledger.unbind_tenant(object_id)
+
+    def admission(
+        self, access, request_id, *, tenant_id=None, object_id=None, source=None
+    ):
         """Admit staging, candidate and second-buffer bytes before allocation."""
         if self.tenancy is None:
             return None
         tenant = tenant_id or self.tenancy.tenant_for_request(request_id)
+        if object_id is not None:
+            self.bind_resident(object_id, tenant)
         amounts = _step_bytes(access)
         if source is not None:
-            second = sum(
-                self.pages.nbytes_of(ref) for _, ref in source.table.items()
-            )
+            second = sum(self.pages.nbytes_of(ref) for _, ref in source.table.items())
             if second:
                 amounts[Resource.DOUBLE_BUFFER] = second
         ticket = self.tenancy.admit(tenant, amounts, request_id=request_id)
@@ -429,6 +531,9 @@ class MatrixRuntime:
         for source in (
             self.pages.quarantine_bytes(),
             self.segments.quarantined_bytes(),
+            {}
+            if self.pages.replicas is None
+            else self.pages.replicas.quarantine_bytes(),
         ):
             for object_id, nbytes in source.items():
                 result[object_id] = result.get(object_id, 0) + nbytes
@@ -443,18 +548,15 @@ class MatrixRuntime:
             ticket = self._quarantine_tickets.get(object_id)
             if ticket is not None and ticket.nbytes == nbytes:
                 continue
-            if ticket is not None:
-                # Pop before releasing so a failing charge can never leave a
-                # released ticket in the ledger to be released twice.
-                self._quarantine_tickets.pop(object_id).release()
             tenant = (
                 self.tenancy.default_tenant
                 if object_id is None
                 else self.tenancy.tenant_for_object(object_id)
             )
-            self._quarantine_tickets[object_id] = self.tenancy.charge(
-                tenant, {Resource.QUARANTINE: nbytes}
-            )
+            replacement = self.tenancy.charge(tenant, {Resource.QUARANTINE: nbytes})
+            self._quarantine_tickets[object_id] = replacement
+            if ticket is not None:
+                ticket.release()
         for object_id in tuple(self._quarantine_tickets):
             if object_id not in current:
                 self._quarantine_tickets.pop(object_id).release()
@@ -462,6 +564,9 @@ class MatrixRuntime:
     def collect(self):
         """Finish pending releases, then refund every quarantine charge."""
         self.segments.collect()
+        for object_id in tuple(self._resident_tickets):
+            if object_id not in self.segments.active:
+                self.release_resident(object_id)
         self.sync_quarantine()
 
     def execute(self, object_id, adapter, request, *, request_id=None):
@@ -497,7 +602,8 @@ class MatrixRuntime:
                         )
                     # Compatibility is checked again when acquiring the writer snapshot.
                     require_compatible(
-                        self.segments.policy, source.compatibility,
+                        self.segments.policy,
+                        source.compatibility,
                         contract.compatibility,
                     )
                     return self._run_tiled(
@@ -511,22 +617,34 @@ class MatrixRuntime:
                     )
                 # Compatibility is checked again when acquiring the writer snapshot.
                 require_compatible(
-                    self.segments.policy, source.compatibility,
+                    self.segments.policy,
+                    source.compatibility,
                     contract.compatibility,
                 )
                 if plan.update is None:
                     return self._run(
-                        object_id, adapter, request, source, plan.access,
+                        object_id,
+                        adapter,
+                        request,
+                        source,
+                        plan.access,
                         request_id=request_id,
                     )
                 with self.transactions.begin(
-                    object_id, plan.update, consumer=contract.compatibility,
+                    object_id,
+                    plan.update,
+                    consumer=contract.compatibility,
                     request_id=request_id,
                 ) as transaction:
                     if transaction.base is not source:
                         raise RuntimeError("Plan base changed before write admission")
                     result = self._run(
-                        object_id, adapter, request, source, plan.access, transaction,
+                        object_id,
+                        adapter,
+                        request,
+                        source,
+                        plan.access,
+                        transaction,
                         request_id=request_id,
                     )
                     transaction.commit()
@@ -537,12 +655,23 @@ class MatrixRuntime:
                 self.sync_quarantine()
 
     def _run(
-        self, object_id, adapter, request, source, access, transaction=None,
-        *, request_id=None,
+        self,
+        object_id,
+        adapter,
+        request,
+        source,
+        access,
+        transaction=None,
+        *,
+        request_id=None,
     ):
         bindings = MatrixBindings(
-            self.segments, source, access, transaction,
-            object_id=object_id, request_id=request_id,
+            self.segments,
+            source,
+            access,
+            transaction,
+            object_id=object_id,
+            request_id=request_id,
         )
         try:
             return adapter.execute(bindings, request)
@@ -550,42 +679,31 @@ class MatrixRuntime:
             bindings.close()
 
     def _run_tiled(self, object_id, adapter, request, source, plan, *, request_id=None):
-        """Drive a TILED plan stage by stage, one bounded window at a time.
-
-        Each stage opens a :class:`WindowBindings` pinned only to that stage's
-        declared tiles, closes it before the next stage starts, so peak pinned
-        bytes never exceed ``access.window_bytes``. On CUDA the synchronous
-        ``close`` fences before releasing, which serializes stages (the
-        budget-preserving baseline; double-buffering is a later optimization).
-        """
+        """Drive stages through one or two preallocated physical DMA lanes."""
         access = plan.access
         if not hasattr(adapter, "execute_stage"):
             raise ValueError("Adapter does not implement staged (TILED) execution")
         self.last_window_peak = 0
 
         def run_stages(transaction=None):
-            for stage in access.stages:
-                bindings = WindowBindings(
-                    self.segments,
-                    source,
-                    access,
-                    stage,
-                    transaction,
-                    completion=None,
-                    object_id=object_id,
-                    request_id=request_id,
-                )
-                self.last_window_peak = max(self.last_window_peak, bindings.nbytes)
-                try:
-                    adapter.execute_stage(bindings, request, stage)
-                finally:
-                    bindings.close()
+            self.last_window_peak = _drive_stages(
+                self,
+                source,
+                access,
+                transaction,
+                adapter,
+                request,
+                object_id,
+                request_id,
+            )
 
         if plan.update is None:
             run_stages()
             return None
         with self.transactions.begin(
-            object_id, plan.update, consumer=adapter.contract.compatibility,
+            object_id,
+            plan.update,
+            consumer=adapter.contract.compatibility,
             request_id=request_id,
         ) as transaction:
             if transaction.base is not source:

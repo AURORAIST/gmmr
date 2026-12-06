@@ -143,6 +143,11 @@ def prepare(argv):
         "host-state-capacity",
         "host-state-max-bytes",
         "host-state-reserve-bytes",
+        "matrix-hbm-bytes",
+        "matrix-host-bytes",
+        "matrix-window-bytes",
+        "matrix-buffers",
+        "matrix-max-tokens",
     ):
         parser.add_argument("--" + name, type=int)
     # SSD-backed host tier: inactive states spill to this directory's file.
@@ -196,6 +201,11 @@ def prepare(argv):
             "host_state_reserve_bytes",
             "host_state_backing",
             "state_layout",
+            "matrix_hbm_bytes",
+            "matrix_host_bytes",
+            "matrix_window_bytes",
+            "matrix_buffers",
+            "matrix_max_tokens",
             "decision_log_directory",
         )
     }
@@ -351,6 +361,24 @@ def prepare(argv):
             "moe_a2a_backend": "none",
             "whole_model_determinism": False,
         }
+    if runtime["matrix_hbm_bytes"]:
+        from memt_sglang.runtime.matrix.page_table import metadata_budget_bytes
+
+        identity["state_capacity"]["host_bytes"] = identity["state_capacity"][
+            "gpu_bytes"
+        ]
+        identity["state_capacity"]["host_bytes"] += metadata_budget_bytes(
+            (
+                identity["state_capacity"]["gpu_slots"]
+                + runtime["max_inflight_commits_per_rank"]
+            )
+            * head_pages(memory_config.state_shapes)[0]
+        )
+        identity["state_capacity"]["gpu_bytes"] = runtime["matrix_hbm_bytes"]
+        identity["state_capacity"]["mode"] = "page_streaming"
+        identity["state_capacity"]["pinned_staging_bytes"] = (
+            2 * runtime["matrix_buffers"] * runtime["matrix_window_bytes"]
+        )
     return options, engine, identity
 
 

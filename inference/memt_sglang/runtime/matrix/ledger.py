@@ -13,6 +13,7 @@ The ledger is optional: callers pass ``None`` and the managers no-op.
 
 import threading
 import time
+from collections import OrderedDict
 
 _RESERVATION_KINDS = ("hbm", "host")
 
@@ -46,6 +47,9 @@ class Ledger:
         # made before the binding are replayed so the view never loses history.
         self._tenant_of = {}
         self._tenant_costs = {}
+        self._previously_bound = set()
+        self._request_order = OrderedDict()
+        self.request_record_limit = 2048
 
     # -- tenant attribution ----------------------------------------------
     def bind_tenant(self, object_id, tenant_id):
@@ -61,6 +65,9 @@ class Ledger:
                 return
             self._tenant_of[object_id] = tenant_id
             tenant = self._tenant_cost(tenant_id)
+            if object_id in self._previously_bound:
+                return
+            self._previously_bound.add(object_id)
             for (holder, _request_id), rec in self._costs.items():
                 if holder != object_id:
                     continue
@@ -72,9 +79,30 @@ class Ledger:
                     else:
                         tenant[field] = tenant.get(field, 0) + value
             peak = self._peak_by.get(("object", object_id), 0)
-            if peak:
-                key = ("tenant", tenant_id)
-                self._peak_by[key] = max(self._peak_by.get(key, 0), peak)
+            key = ("tenant", tenant_id)
+            live = sum(
+                value
+                for (holder, _), value in self._live.items()
+                if holder == object_id
+            )
+            self._live_by[key] = self._live_by.get(key, 0) + live
+            self._peak_by[key] = max(
+                self._peak_by.get(key, 0), peak, self._live_by[key]
+            )
+
+    def unbind_tenant(self, object_id):
+        """Allow a recycled logical slot to bind its next incarnation.
+
+        Historical tenant costs stay attributed to their original owner.
+        """
+        with self._lock:
+            if any(holder == object_id for holder, _request, _ref in self._logical):
+                raise RuntimeError("Cannot unbind an object with live reservations")
+            self._tenant_of.pop(object_id, None)
+
+    def has_live_reservations(self, object_id):
+        with self._lock:
+            return any(holder == object_id for holder, _, _ in self._logical)
 
     # -- reservations -----------------------------------------------------
     def record_reservation(self, object_id, request_id, ref, kind, nbytes):
@@ -111,6 +139,8 @@ class Ledger:
                 self._bump(object_id, request_id, field, nbytes * seconds)
                 holder = (object_id, request_id)
                 self._live[holder] = max(0, self._live.get(holder, 0) - nbytes)
+                if not self._live[holder]:
+                    del self._live[holder]
                 self._release_concurrent(object_id, request_id, nbytes)
             phys = self._physical.get(ref)
             if phys is not None:
@@ -124,7 +154,9 @@ class Ledger:
                     del self._physical[ref]
 
     # -- flat events ------------------------------------------------------
-    def record_transfer(self, object_id, request_id, direction, nbytes, duration_ms=0.0):
+    def record_transfer(
+        self, object_id, request_id, direction, nbytes, duration_ms=0.0
+    ):
         if direction not in ("h2d", "d2h"):
             raise ValueError(f"Unknown transfer direction {direction!r}")
         with self._lock:
@@ -151,11 +183,13 @@ class Ledger:
         with self._lock:
             entry = (self._clock(), reason)
             self._cost(object_id, None).setdefault("invalidations", []).append(entry)
+            del self._cost(object_id, None)["invalidations"][:-256]
             tenant_id = self._tenant_of.get(object_id)
             if tenant_id is not None:
                 self._tenant_cost(tenant_id).setdefault("invalidations", []).append(
                     entry
                 )
+                del self._tenant_cost(tenant_id)["invalidations"][:-256]
 
     def record_decision(self, object_id, status, reason, fingerprint=""):
         """Record one compatibility judgement with its status, reason and input
@@ -163,9 +197,11 @@ class Ledger:
         with self._lock:
             entry = (self._clock(), str(status), reason, fingerprint)
             self._cost(object_id, None).setdefault("decisions", []).append(entry)
+            del self._cost(object_id, None)["decisions"][:-256]
             tenant_id = self._tenant_of.get(object_id)
             if tenant_id is not None:
                 self._tenant_cost(tenant_id).setdefault("decisions", []).append(entry)
+                del self._tenant_cost(tenant_id)["decisions"][:-256]
 
     # -- snapshot ---------------------------------------------------------
     def snapshot(self):
@@ -223,7 +259,24 @@ class Ledger:
 
     # -- internals --------------------------------------------------------
     def _cost(self, object_id, request_id):
-        return self._costs.setdefault((object_id, request_id), _empty_record())
+        key = (object_id, request_id)
+        if request_id is not None and key not in self._costs:
+            if len(self._request_order) >= self.request_record_limit:
+                for old in tuple(self._request_order):
+                    if self._live.get(old, 0):
+                        continue
+                    # Preserve lifetime cost totals on the object while keeping
+                    # only a bounded recent per-request diagnostic history.
+                    _merge(
+                        self._costs.setdefault((old[0], None), _empty_record()),
+                        self._costs.pop(old),
+                    )
+                    del self._request_order[old]
+                    self._peak_by.pop(("request", old[1]), None)
+                    self._live_by.pop(("request", old[1]), None)
+                    break
+            self._request_order[key] = None
+        return self._costs.setdefault(key, _empty_record())
 
     def _tenant_cost(self, tenant_id):
         return self._tenant_costs.setdefault(tenant_id, _empty_record())

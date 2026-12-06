@@ -41,6 +41,10 @@ def run(
     state_layout="paged",
     eager_only=False,
     measurements=None,
+    matrix_hbm_bytes=0,
+    matrix_host_bytes=0,
+    matrix_window_bytes=0,
+    matrix_buffers=1,
 ):
     torch.set_num_threads(4)
     config, blocks = load_memory_blocks(checkpoint)
@@ -60,6 +64,10 @@ def run(
                     device="cuda",
                     backend_layout=state_layout,
                     gpu_slots=4,
+                    matrix_hbm_bytes=matrix_hbm_bytes,
+                    matrix_host_bytes=matrix_host_bytes,
+                    matrix_window_bytes=matrix_window_bytes,
+                    matrix_buffers=matrix_buffers,
                 ),
             )
             runtime.metadata_cache, runtime.slot_read, runtime.padded_decode_query = (
@@ -178,7 +186,7 @@ def run(
             runtime.close()
             runtime = sessions = None
             gc.collect()
-    if not eager_only:
+    if not eager_only and not matrix_hbm_bytes:
         result.update(check_graph_replay(config, blocks, state_layout))
     return result
 
@@ -322,6 +330,9 @@ def main():
     )
     parser.add_argument("--eager-only", action="store_true")
     parser.add_argument("--resources", type=Path)
+    for name in ("matrix-hbm-bytes", "matrix-host-bytes", "matrix-window-bytes"):
+        parser.add_argument("--" + name, type=int, default=0)
+    parser.add_argument("--matrix-buffers", type=int, default=1)
     args = parser.parse_args()
     measurements = []
     with torch.inference_mode():
@@ -330,6 +341,10 @@ def main():
             state_layout=args.state_layout,
             eager_only=args.eager_only,
             measurements=measurements,
+            matrix_hbm_bytes=args.matrix_hbm_bytes,
+            matrix_host_bytes=args.matrix_host_bytes,
+            matrix_window_bytes=args.matrix_window_bytes,
+            matrix_buffers=args.matrix_buffers,
         )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
