@@ -47,6 +47,6 @@ Added a two-task case where the first map fits but a later map's Page Tile canno
 
 Repository CI passed on Ubuntu and Windows, Python 3.10–3.13. The Ubuntu Python 3.12 run completed **346 tests, 2 skipped, 0 failures**. Lint, documentation, package build, and smoke checks passed.
 
-## 5. Next step
+## 5. Follow-on
 
-Use each admitted `AccessPlan.iter_tiles()` sequence to refine the cost model from whole-object Page sets to the actual sequence of PageVersion reads. Model the DeviceResidency capacity pressure and eviction constraints without mutating the real PageResidencyManager.
+The AccessPlan-ordered LRU model is implemented in [VABP Step 6](VABP_Step6_AccessPlan_LRU_Cost_Model.md). The next research question is whether the estimated savings translate into measured upload-byte reductions on realistic multi-object batches.
