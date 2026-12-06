@@ -9,6 +9,7 @@ from typing import Iterator
 import numpy as np
 
 from ..errors import DataCorruption
+from ..adapters.contract import MemoryDescriptor
 from ..core.metadata import PageKey
 from .task import BatchSpec
 
@@ -163,6 +164,27 @@ class BatchBindings:
 
                 object_cache: dict[tuple[str, str], ObjectReadFootprint] = {}
                 for task in batch.tasks:
+                    if task.adapter_contract is not None:
+                        for handle in task.sources:
+                            snapshot = (
+                                None if task.read_mode == "after_dependencies"
+                                else self._task_snapshots[(task.task_id, handle.object_id)]
+                            )
+                            self._validate_adapter_binding(task, handle, snapshot)
+                        if task.destination is not None:
+                            destination_snapshot = next(
+                                (
+                                    self._task_snapshots[(task.task_id, task.destination.object_id)]
+                                    for handle in task.sources
+                                    if handle.object_id == task.destination.object_id
+                                    and task.read_mode == "batch_snapshot"
+                                ),
+                                None,
+                            )
+                            self._validate_adapter_binding(
+                                task, task.destination, destination_snapshot,
+                                destination=True,
+                            )
                     if task.read_mode == "after_dependencies":
                         unique_handles = {}
                         for handle in task.sources:
@@ -213,6 +235,33 @@ class BatchBindings:
         except BaseException:
             self.close()
             raise
+
+    def _validate_adapter_binding(
+        self, task, handle, snapshot=None, *, destination=False,
+    ):
+        adapter_descriptor = task.adapter_contract.describe(handle)
+        if not isinstance(adapter_descriptor, MemoryDescriptor):
+            raise TypeError("adapter contract describe() must return MemoryDescriptor")
+        actual = handle.descriptor(snapshot) if snapshot is not None else handle.descriptor()
+        if adapter_descriptor.shape != actual.shape:
+            raise ValueError(
+                f"adapter {adapter_descriptor.name!r} shape {adapter_descriptor.shape} "
+                f"does not match MemoryObject shape {actual.shape}"
+            )
+        if adapter_descriptor.dtype != actual.dtype:
+            raise ValueError(
+                f"adapter {adapter_descriptor.name!r} dtype {adapter_descriptor.dtype} "
+                f"does not match MemoryObject dtype {actual.dtype}"
+            )
+        if actual.page_shape not in adapter_descriptor.page_shape_candidates:
+            raise ValueError(
+                f"adapter {adapter_descriptor.name!r} does not accept Page shape "
+                f"{actual.page_shape}"
+            )
+        if destination and "overwrite" not in adapter_descriptor.update_modes:
+            raise ValueError(
+                f"adapter {adapter_descriptor.name!r} does not declare overwrite support"
+            )
 
     def _validate_handle(self, handle):
         if getattr(handle, "_runtime", None) is not self.runtime:
