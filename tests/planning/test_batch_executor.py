@@ -210,6 +210,47 @@ class VABPBatchExecutorTests(unittest.TestCase):
                 ("adapter-affine",),
             )
 
+    def test_access_plan_lru_estimate_matches_streaming_page_evictions(self):
+        budget = ResourceBudget(
+            device_bytes=64,
+            host_payload_bytes=65_536,
+            pinned_bytes=0,
+            storage_bytes=1 << 20,
+            cached_metadata_entries=1024,
+        )
+        data = np.arange(16, dtype=np.float32).reshape(4, 4)
+        zeros = np.zeros_like(data)
+        with Runtime.open(device="cpu", budget=budget) as runtime:
+            source = runtime.create_matrix(descriptor(), data)
+            destination_a = runtime.create_matrix(descriptor(), zeros)
+            destination_b = runtime.create_matrix(descriptor(), zeros)
+            batch = BatchSpec((
+                TaskSpec(
+                    "a",
+                    "map",
+                    (source,),
+                    AffineOperation(1, 1),
+                    destination=destination_a,
+                ),
+                TaskSpec(
+                    "b",
+                    "map",
+                    (source,),
+                    AffineOperation(1, 2),
+                    destination=destination_b,
+                ),
+            ))
+
+            result = execute_batch(runtime, batch)
+
+            # Each map reads four 16-byte Pages. A 16-byte output Tile leaves
+            # room for only three cached input Pages, so the second forward
+            # scan reloads all four after LRU eviction.
+            self.assertEqual(result.plan.estimated_transfer_bytes, 128)
+            self.assertEqual(runtime.device_residency.stats().upload_count, 8)
+            np.testing.assert_array_equal(destination_a.read(), data + 1)
+            np.testing.assert_array_equal(destination_b.read(), data + 2)
+
     def test_resource_preflight_rejects_late_infeasible_task_before_any_commit(self):
         budget = ResourceBudget(
             device_bytes=4096,
