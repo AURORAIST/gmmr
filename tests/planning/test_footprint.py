@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime, SumReducer
+from gmmr import AffineOperation, LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime, SumReducer
 from gmmr.planning import (
     BatchBindings, BatchSpec, TaskSpec, VABPPlanner, VersionAwareCostModel,
 )
@@ -102,6 +102,13 @@ class VABPFootprintTests(unittest.TestCase):
             handle = runtime.create_matrix(descriptor(), data)
             batch = BatchSpec((
                 TaskSpec(
+                    "writer",
+                    "map",
+                    (handle,),
+                    AffineOperation(1, 1),
+                    destination=handle,
+                ),
+                TaskSpec(
                     "read-after-write",
                     "reduce",
                     (handle,),
@@ -109,7 +116,6 @@ class VABPFootprintTests(unittest.TestCase):
                     after=("writer",),
                     read_mode="after_dependencies",
                 ),
-                TaskSpec("writer", "reduce", (handle,), SumReducer()),
             ))
             with BatchBindings(runtime, batch) as bindings:
                 footprint = bindings.footprint_for("read-after-write")
