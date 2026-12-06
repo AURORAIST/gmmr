@@ -457,7 +457,9 @@ def main(argv=None) -> int:
 
     payload = {
         "schema": 1,
-        "environment": _environment(),
+        "environment": _environment(
+            probe_torch=args.device.startswith("cuda") or "torch" in engines
+        ),
         "experiment": "bounded_memory",
         "config": {
             "device": args.device,

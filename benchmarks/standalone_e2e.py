@@ -35,17 +35,19 @@ def _shape_for(size_mib: int, page_side: int = PAGE_SIDE):
     return (side, side)
 
 
-def _environment():
-    try:
-        import torch
+def _environment(probe_torch=False):
+    torch_version = None
+    device_name = None
+    cuda_available = False
+    if probe_torch:
+        try:
+            import torch
 
-        torch_version = torch.__version__
-        device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
-        cuda_available = torch.cuda.is_available()
-    except ImportError:
-        torch_version = None
-        device_name = None
-        cuda_available = False
+            torch_version = torch.__version__
+            cuda_available = torch.cuda.is_available()
+            device_name = torch.cuda.get_device_name(0) if cuda_available else None
+        except ImportError:
+            pass
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
@@ -159,7 +161,7 @@ def main(argv=None) -> int:
 
     payload = {
         "schema": 1,
-        "environment": _environment(),
+        "environment": _environment(probe_torch=args.device.startswith("cuda")),
     }
     payload.update(run(args.size_mib, args.pool_mib, args.device, args.page_side))
     text = json.dumps(payload, indent=2, sort_keys=True)

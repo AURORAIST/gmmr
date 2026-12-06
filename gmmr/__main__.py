@@ -9,7 +9,11 @@ from . import AddOperation, AffineOperation, Region, Runtime, SumReducer, __vers
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", default="auto", help="auto, cpu, or a CUDA device such as cuda:0")
+    parser.add_argument(
+        "--device", default="cpu",
+        help="cpu (default), auto, or a CUDA device such as cuda:0. "
+             "'auto' probes for CUDA, which imports torch and can take several seconds.",
+    )
     args = parser.parse_args()
 
     source = np.arange(24, dtype=np.float32).reshape(6, 4)
