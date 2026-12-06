@@ -145,23 +145,24 @@ class VABPExecutor:
         tile_elements = prod(
             min(dim, tile) for dim, tile in zip(source_descriptor.shape, tile_shape)
         )
-        tile_bytes = max(
+        tile_bytes = sum(
             tile_elements * item.itemsize for item in source_descriptors
         )
         if task.destination is not None:
-            destination_descriptor = task.destination.descriptor(
-                next(
-                    (
-                        snapshot
-                        for handle, snapshot in zip(task.sources, source_snapshots)
-                        if handle.object_id == task.destination.object_id
-                    ),
-                    None,
-                )
-            ) if any(
-                handle.object_id == task.destination.object_id for handle in task.sources
-            ) else task.destination.descriptor()
-            tile_bytes = max(tile_bytes, tile_elements * destination_descriptor.itemsize)
+            matching_snapshot = next(
+                (
+                    snapshot
+                    for handle, snapshot in zip(task.sources, source_snapshots)
+                    if handle.object_id == task.destination.object_id
+                ),
+                None,
+            )
+            destination_descriptor = (
+                task.destination.descriptor(matching_snapshot)
+                if matching_snapshot is not None
+                else task.destination.descriptor()
+            )
+            tile_bytes += tile_elements * destination_descriptor.itemsize
         if tile_bytes > descriptor.resource.max_tile_bytes:
             raise ValueError(
                 f"adapter operator {descriptor.name!r} Page Tile requires {tile_bytes} "
