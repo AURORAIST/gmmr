@@ -703,12 +703,51 @@ class StreamingExecutor:
                     snapshots[handle.object_id] = stack.enter_context(handle.snapshot())
         return tuple(snapshots[handle.object_id] for handle in source_handles)
 
-    def _bind_map(self, sources, destination, output_descriptor, stack):
-        handles = sources if destination is None else (*sources, destination)
-        snapshots = self._capture_input_snapshots(handles, stack)
-        target = None if destination is None else snapshots[-1]
-        inputs = snapshots[:len(sources)]
-        descriptors = tuple(handle.descriptor(snap) for handle, snap in zip(sources, inputs))
+    def _bind_map(
+        self, sources, destination, output_descriptor, stack, *,
+        bound_snapshots=None, destination_snapshot=None,
+    ):
+        if bound_snapshots is None:
+            handles = sources if destination is None else (*sources, destination)
+            snapshots = self._capture_input_snapshots(handles, stack)
+            inputs = snapshots[:len(sources)]
+            target = None if destination is None else snapshots[-1]
+        else:
+            inputs = tuple(bound_snapshots)
+            if len(inputs) != len(sources):
+                raise ValueError("bound_snapshots must contain one Snapshot per source")
+            for handle, snapshot in zip(sources, inputs):
+                handle.descriptor(snapshot)  # validates Runtime, object identity and lifetime
+
+            target = None
+            if destination is not None:
+                matching = [
+                    snapshot
+                    for handle, snapshot in zip(sources, inputs)
+                    if handle.object_id == destination.object_id
+                ]
+                if matching and any(
+                    snapshot.manifest_id != matching[0].manifest_id
+                    for snapshot in matching[1:]
+                ):
+                    raise StreamingPlanError(
+                        "aliased source handles must use the same bound Manifest"
+                    )
+                if destination_snapshot is not None:
+                    target = destination_snapshot
+                    destination.descriptor(target)
+                    if matching and target.manifest_id != matching[0].manifest_id:
+                        raise StreamingPlanError(
+                            "an in-place destination must use the same Snapshot as its source"
+                        )
+                elif matching:
+                    target = matching[0]
+                else:
+                    target = stack.enter_context(destination.snapshot())
+
+        descriptors = tuple(
+            handle.descriptor(snapshot) for handle, snapshot in zip(sources, inputs)
+        )
         if destination is not None:
             target_descriptor = destination.descriptor(target)
             if output_descriptor is not None and output_descriptor != target_descriptor:
@@ -928,6 +967,39 @@ class StreamingExecutor:
         publication. Inputs are read from fixed Snapshots, so source and
         destination may be the same MemoryHandle.
         """
+        return self._transform_impl(
+            sources, operation, destination=destination,
+            output_descriptor=output_descriptor,
+        )
+
+    def _transform_bound(
+        self,
+        sources: Any | Sequence[Any],
+        operation: StreamingOperation,
+        *,
+        source_snapshots,
+        destination=None,
+        destination_snapshot=None,
+        output_descriptor: MatrixDescriptor | None = None,
+    ) -> StreamingResult:
+        """Internal path for caller-owned Snapshots; the executor never closes them."""
+        return self._transform_impl(
+            sources, operation, destination=destination,
+            output_descriptor=output_descriptor,
+            bound_snapshots=source_snapshots,
+            destination_snapshot=destination_snapshot,
+        )
+
+    def _transform_impl(
+        self,
+        sources: Any | Sequence[Any],
+        operation: StreamingOperation,
+        *,
+        destination=None,
+        output_descriptor: MatrixDescriptor | None = None,
+        bound_snapshots=None,
+        destination_snapshot=None,
+    ) -> StreamingResult:
         if hasattr(sources, "object_id"):
             source_handles = (sources,)
         else:
@@ -957,6 +1029,8 @@ class StreamingExecutor:
             with ExitStack() as stack:
                 snapshots, input_descriptors, target, output_descriptor = self._bind_map(
                     source_handles, destination, output_descriptor, stack,
+                    bound_snapshots=bound_snapshots,
+                    destination_snapshot=destination_snapshot,
                 )
 
                 plan = self._build_map_plan(input_descriptors, output_descriptor, operation)
@@ -1129,13 +1203,24 @@ class StreamingExecutor:
 
     def reduce(self, source, reducer=None) -> StreamingReductionResult:
         """Run a streaming reduction over a full matrix without assembling it."""
+        return self._reduce_impl(source, reducer, snapshot=None)
+
+    def _reduce_bound(self, source, reducer=None, *, snapshot) -> StreamingReductionResult:
+        """Internal reduction path for a caller-owned Snapshot."""
+        return self._reduce_impl(source, reducer, snapshot=snapshot)
+
+    def _reduce_impl(self, source, reducer=None, *, snapshot=None) -> StreamingReductionResult:
         reducer = SumReducer() if reducer is None else reducer
         if source._runtime is not self.runtime:
             raise ValueError("source must belong to the executor Runtime")
         if not callable(getattr(reducer, "consume_tile", None)):
             raise TypeError("reducer must implement consume_tile(page, workspace, tile, stream)")
         started = perf_counter()
-        with source.snapshot() as snapshot:
+        with ExitStack() as stack:
+            if snapshot is None:
+                snapshot = stack.enter_context(source.snapshot())
+            else:
+                source.descriptor(snapshot=snapshot)  # validate caller-owned Snapshot
             descriptor = source.descriptor(snapshot=snapshot)
             plan = self._build_reduce_plan(descriptor, reducer)
             if self.runtime.budget is not None:
