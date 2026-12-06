@@ -41,7 +41,7 @@ The metric is called estimated transfer bytes because CPU's BytearrayDeviceBacke
 - explicit deferred state for post-dependency reads;
 - rejection of handles from another Runtime.
 
-These tests are committed but have not yet been run in a local checkout in this environment. The next validation is the repository CI on a draft pull request.
+These tests were executed by the repository CI on the draft pull request. The full matrix passed on Ubuntu and Windows with Python 3.10–3.13. The Ubuntu Python 3.12 run reported 339 tests, all passing, with 2 environment-dependent skips.
 
 ## 5. Deliberate non-goals for this step
 
