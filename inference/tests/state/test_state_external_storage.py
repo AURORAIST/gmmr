@@ -169,6 +169,23 @@ class ExternalPagedStatePoolTests(unittest.TestCase):
             self.pool.page_table(0, [lease.slot_id])
         self.pool.return_slot(lease)
 
+    def test_failed_backend_drop_keeps_the_slot_owned_for_retry(self):
+        lease = self.pool.take_slot()
+        self.backend.drop.side_effect = [
+            RuntimeError("injected drop failure"),
+            self.backend._drop,
+        ]
+        with self.assertRaisesRegex(RuntimeError, "injected drop failure"):
+            self.pool.return_slot(lease)
+
+        self.assertEqual(self.pool.free_slots, self.pool.capacity - 1)
+        self.pool.validate_slot(lease)
+        self.assertIn(lease.slot_id, self.backend.objects)
+
+        self.pool.return_slot(lease)
+        self.assertEqual(self.pool.free_slots, self.pool.capacity)
+        self.assertNotIn(lease.slot_id, self.backend.objects)
+
     def test_backend_create_failure_rolls_back_slot_reservation(self):
         self.backend.create.side_effect = RuntimeError("injected create failure")
         with self.assertRaisesRegex(RuntimeError, "injected create failure"):
