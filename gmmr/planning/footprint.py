@@ -48,6 +48,8 @@ class ObjectReadFootprint:
 
     def iter_pages(self) -> Iterator[PageVersionFootprint]:
         """Resolve PageVersion metadata on demand; do not copy the PageMap."""
+        if self.snapshot.closed:
+            raise RuntimeError("the Snapshot backing this footprint has been released")
         dtype = np.dtype(self.descriptor.dtype)
         for key, page_version_id in self.page_entries:
             if (
@@ -92,6 +94,7 @@ class TaskFootprint:
     read_mode: str
     object_reads: tuple[ObjectReadFootprint, ...] = ()
     deferred_object_ids: tuple[str, ...] = ()
+    estimated_cold_bytes: int = 0
 
     @property
     def deferred(self) -> bool:
@@ -112,11 +115,11 @@ class TaskFootprint:
 
 
 class BatchBindings:
-    """Own one admission Snapshot per distinct source object in a BatchSpec.
+    """Own admission Snapshots for batch reads and their lazy PageVersion views.
 
-    Snapshots remain pinned until close(), so PageVersion IDs in the generated
-    footprints cannot be reclaimed while a caller is planning. This object does
-    not execute tasks and does not acquire Device/Page leases.
+    One Snapshot is captured per distinct source MemoryObject. It remains pinned
+    until the last batch-snapshot task using that object has completed and called
+    release_task(), or until close() on any failure path.
     """
 
     def __init__(self, runtime, batch: BatchSpec):
@@ -126,6 +129,8 @@ class BatchBindings:
         self.batch = batch
         self._snapshots: dict[str, object] = {}
         self._task_snapshots: dict[tuple[str, str], object] = {}
+        self._task_objects: dict[str, tuple[str, ...]] = {}
+        self._remaining_by_object: dict[str, int] = {}
         self._footprints: dict[str, TaskFootprint] = {}
         self._closed = False
         try:
@@ -137,7 +142,17 @@ class BatchBindings:
                     if task.destination is not None:
                         self._validate_handle(task.destination)
                     if task.read_mode != "batch_snapshot":
+                        self._task_objects[task.task_id] = ()
                         continue
+
+                    object_ids = tuple(dict.fromkeys(
+                        handle.object_id for handle in task.sources
+                    ))
+                    self._task_objects[task.task_id] = object_ids
+                    for object_id in object_ids:
+                        self._remaining_by_object[object_id] = (
+                            self._remaining_by_object.get(object_id, 0) + 1
+                        )
                     for handle in task.sources:
                         object_id = handle.object_id
                         snapshot = self._snapshots.get(object_id)
@@ -149,12 +164,18 @@ class BatchBindings:
                 object_cache: dict[tuple[str, str], ObjectReadFootprint] = {}
                 for task in batch.tasks:
                     if task.read_mode == "after_dependencies":
+                        unique_handles = {}
+                        for handle in task.sources:
+                            unique_handles.setdefault(handle.object_id, handle)
+                        cold_bytes = sum(
+                            handle.descriptor().logical_nbytes
+                            for handle in unique_handles.values()
+                        )
                         self._footprints[task.task_id] = TaskFootprint(
                             task_id=task.task_id,
                             read_mode=task.read_mode,
-                            deferred_object_ids=tuple(dict.fromkeys(
-                                handle.object_id for handle in task.sources
-                            )),
+                            deferred_object_ids=tuple(unique_handles),
+                            estimated_cold_bytes=cold_bytes,
                         )
                         continue
 
@@ -220,11 +241,16 @@ class BatchBindings:
         if handle._runtime is not self.runtime:
             raise ValueError("handle belongs to another Runtime")
         try:
-            return self._task_snapshots[(task_id, handle.object_id)]
+            snapshot = self._task_snapshots[(task_id, handle.object_id)]
         except KeyError as exc:
             raise ValueError(
                 f"task {task_id!r} has no admission Snapshot for object {handle.object_id}"
             ) from exc
+        if snapshot.closed:
+            raise RuntimeError(
+                f"admission Snapshot for task {task_id!r} has already been released"
+            )
+        return snapshot
 
     def footprint_for(self, task_id: str) -> TaskFootprint:
         self._ensure_open()
@@ -232,6 +258,24 @@ class BatchBindings:
             return self._footprints[task_id]
         except KeyError as exc:
             raise KeyError(f"unknown task_id {task_id!r}") from exc
+
+    def release_task(self, task_id: str):
+        """Release admission Snapshots whose final planned reader has completed."""
+        self._ensure_open()
+        if task_id not in self._task_objects:
+            raise KeyError(f"unknown task_id {task_id!r}")
+        for object_id in self._task_objects.pop(task_id):
+            remaining = self._remaining_by_object[object_id] - 1
+            if remaining > 0:
+                self._remaining_by_object[object_id] = remaining
+                continue
+            self._remaining_by_object.pop(object_id, None)
+            snapshot = self._snapshots.pop(object_id, None)
+            if snapshot is not None:
+                snapshot.close()
+            for key in tuple(self._task_snapshots):
+                if key[1] == object_id:
+                    self._task_snapshots.pop(key, None)
 
     def close(self):
         if self._closed:
@@ -242,6 +286,10 @@ class BatchBindings:
                 snapshot.close()
             except Exception as exc:
                 first_error = first_error or exc
+        self._snapshots.clear()
+        self._task_snapshots.clear()
+        self._remaining_by_object.clear()
+        self._task_objects.clear()
         self._closed = True
         if first_error is not None:
             raise first_error
@@ -256,12 +304,13 @@ class BatchBindings:
 
 
 class VersionAwareCostModel:
-    """Conservative H2D-byte estimate keyed by immutable PageVersion identity.
+    """Estimate incremental DevicePool upload bytes by immutable PageVersion.
 
     Existing residency is queried through the Runtime manager. Pages loaded by
-    earlier selected tasks are assumed reusable only while there is unoccupied
-    residency capacity. The model never predicts eviction of existing replicas,
-    so a full pool may lead to overestimation rather than invented cache hits.
+    earlier selected tasks are assumed reusable only while the conservative
+    model has remaining capacity. Deferred reads use a cold-byte estimate based
+    on their stable matrix descriptors; their actual PageVersion identities are
+    bound only after predecessor commits.
     """
 
     def __init__(self, bindings: BatchBindings):
@@ -288,13 +337,10 @@ class VersionAwareCostModel:
 
     def __call__(self, task, completed) -> int:
         footprint = self.bindings.footprint_for(task.task_id)
-        if footprint.deferred:
-            raise RuntimeError(
-                f"cannot estimate task {task.task_id!r} before its after-dependencies "
-                "Snapshot is bound"
-            )
         if self.manager is None:
             return 0
+        if footprint.deferred:
+            return footprint.estimated_cold_bytes
         transfer_bytes = 0
         for page in footprint.iter_pages():
             if not self._is_resident(page):
@@ -307,9 +353,9 @@ class VersionAwareCostModel:
             return
         footprint = self.bindings.footprint_for(task.task_id)
         if footprint.deferred:
-            raise RuntimeError(
-                f"cannot commit deferred footprint for task {task.task_id!r}"
-            )
+            # The produced PageVersion IDs are not known until predecessor
+            # commits; do not fabricate reusable identities in the plan.
+            return
         for page in footprint.iter_pages():
             if self._is_resident(page):
                 continue
