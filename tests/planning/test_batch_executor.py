@@ -1,0 +1,201 @@
+import unittest
+
+import numpy as np
+
+from gmmr import (
+    AffineOperation,
+    LayoutDescriptor,
+    MatrixDescriptor,
+    ResourceBudget,
+    Runtime,
+    SumReducer,
+)
+from gmmr.planning import (
+    BatchExecutionError,
+    BatchSpec,
+    TaskSpec,
+    execute_batch,
+)
+
+
+def open_cpu():
+    return Runtime.open(
+        device="cpu",
+        budget=ResourceBudget(
+            device_bytes=4096,
+            host_payload_bytes=16_384,
+            pinned_bytes=0,
+            storage_bytes=1 << 20,
+            cached_metadata_entries=1024,
+        ),
+    )
+
+
+def descriptor():
+    return MatrixDescriptor(
+        "float32",
+        (4, 4),
+        (2, 2),
+        LayoutDescriptor("logical-c", (0, 1), 0),
+    )
+
+
+class BrokenReducer:
+    name = "test.broken-reducer"
+
+    def consume_tile(self, page, workspace, tile, stream):
+        raise RuntimeError("injected reducer failure")
+
+
+class VABPBatchExecutorTests(unittest.TestCase):
+    def test_read_only_batch_uses_shared_snapshot_and_releases_it(self):
+        data = np.arange(16, dtype=np.float32).reshape(4, 4)
+        with open_cpu() as runtime:
+            handle = runtime.create_matrix(descriptor(), data)
+            batch = BatchSpec((
+                TaskSpec("sum-a", "reduce", (handle,), SumReducer()),
+                TaskSpec("sum-b", "reduce", (handle,), SumReducer()),
+            ))
+
+            result = execute_batch(runtime, batch)
+
+            self.assertEqual(result.completed_task_ids, ("sum-a", "sum-b"))
+            self.assertEqual(result.committed_task_ids, ())
+            self.assertEqual(result.results["sum-a"].value, float(data.sum()))
+            self.assertEqual(result.results["sum-b"].value, float(data.sum()))
+            self.assertEqual(runtime.stats().active_snapshot_count, 0)
+
+    def test_writer_commit_is_visible_to_after_dependencies_reader(self):
+        data = np.arange(16, dtype=np.float32).reshape(4, 4)
+        with open_cpu() as runtime:
+            handle = runtime.create_matrix(descriptor(), data)
+            batch = BatchSpec((
+                TaskSpec(
+                    "scale",
+                    "map",
+                    (handle,),
+                    AffineOperation(2, 1),
+                    destination=handle,
+                ),
+                TaskSpec(
+                    "sum-updated",
+                    "reduce",
+                    (handle,),
+                    SumReducer(),
+                    after=("scale",),
+                    read_mode="after_dependencies",
+                ),
+            ))
+
+            result = execute_batch(runtime, batch)
+            expected = data * 2 + 1
+
+            np.testing.assert_array_equal(handle.read(), expected)
+            self.assertEqual(result.results["sum-updated"].value, float(expected.sum()))
+            self.assertEqual(result.committed_task_ids, ("scale",))
+            self.assertEqual(runtime.stats().active_snapshot_count, 0)
+
+    def test_multiple_in_place_updates_use_fresh_post_commit_snapshots(self):
+        data = np.arange(16, dtype=np.float32).reshape(4, 4)
+        with open_cpu() as runtime:
+            handle = runtime.create_matrix(descriptor(), data)
+            batch = BatchSpec((
+                TaskSpec(
+                    "first-update",
+                    "map",
+                    (handle,),
+                    AffineOperation(2, 0),
+                    destination=handle,
+                ),
+                TaskSpec(
+                    "second-update",
+                    "map",
+                    (handle,),
+                    AffineOperation(1, 3),
+                    destination=handle,
+                    after=("first-update",),
+                    read_mode="after_dependencies",
+                ),
+                TaskSpec(
+                    "final-sum",
+                    "reduce",
+                    (handle,),
+                    SumReducer(),
+                    after=("second-update",),
+                    read_mode="after_dependencies",
+                ),
+            ))
+
+            result = execute_batch(runtime, batch)
+            expected = data * 2 + 3
+
+            np.testing.assert_array_equal(handle.read(), expected)
+            self.assertEqual(result.results["final-sum"].value, float(expected.sum()))
+            self.assertEqual(
+                result.committed_task_ids,
+                ("first-update", "second-update"),
+            )
+            self.assertEqual(runtime.stats().active_snapshot_count, 0)
+
+    def test_failed_task_reports_prior_commits_without_claiming_batch_atomicity(self):
+        data = np.arange(16, dtype=np.float32).reshape(4, 4)
+        with open_cpu() as runtime:
+            handle = runtime.create_matrix(descriptor(), data)
+            batch = BatchSpec((
+                TaskSpec(
+                    "committed-update",
+                    "map",
+                    (handle,),
+                    AffineOperation(1, 5),
+                    destination=handle,
+                ),
+                TaskSpec(
+                    "broken-read",
+                    "reduce",
+                    (handle,),
+                    BrokenReducer(),
+                    after=("committed-update",),
+                    read_mode="after_dependencies",
+                ),
+            ))
+
+            with self.assertRaises(BatchExecutionError) as caught:
+                execute_batch(runtime, batch)
+
+            error = caught.exception
+            self.assertEqual(error.task_id, "broken-read")
+            self.assertEqual(error.completed_task_ids, ("committed-update",))
+            self.assertEqual(error.committed_task_ids, ("committed-update",))
+            np.testing.assert_array_equal(handle.read(), data + 5)
+            self.assertEqual(runtime.stats().active_snapshot_count, 0)
+
+    def test_stale_in_place_update_mode_is_rejected_before_any_commit(self):
+        data = np.arange(16, dtype=np.float32).reshape(4, 4)
+        with open_cpu() as runtime:
+            handle = runtime.create_matrix(descriptor(), data)
+            batch = BatchSpec((
+                TaskSpec(
+                    "first",
+                    "map",
+                    (handle,),
+                    AffineOperation(2, 0),
+                    destination=handle,
+                ),
+                TaskSpec(
+                    "stale-second",
+                    "map",
+                    (handle,),
+                    AffineOperation(1, 3),
+                    destination=handle,
+                ),
+            ))
+
+            with self.assertRaisesRegex(ValueError, "after_dependencies"):
+                execute_batch(runtime, batch)
+
+            np.testing.assert_array_equal(handle.read(), data)
+            self.assertEqual(runtime.stats().active_snapshot_count, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
