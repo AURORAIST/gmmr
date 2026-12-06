@@ -210,6 +210,7 @@ def execute_map(
                 destination=destination,
                 destination_snapshot=destination_snapshot,
                 output_descriptor=output,
+                reverse_scan=False,
             )
 
     if tile_shape is not None or not native_layout:
