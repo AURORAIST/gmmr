@@ -24,7 +24,11 @@ class TaskSpec:
         if self.kind not in ("map", "reduce"):
             raise ValueError("kind must be 'map' or 'reduce'")
         object.__setattr__(self, "sources", tuple(self.sources))
+        if isinstance(self.after, str):
+            raise TypeError("after must be a sequence of task IDs, not one string")
         object.__setattr__(self, "after", tuple(self.after))
+        if any(not isinstance(task_id, str) or not task_id for task_id in self.after):
+            raise ValueError("after entries must be non-empty task ID strings")
         if not self.sources:
             raise ValueError("a task must have at least one source")
         if self.kind == "reduce" and (len(self.sources) != 1 or self.destination is not None):
@@ -50,6 +54,8 @@ class BatchSpec:
 
     def __post_init__(self):
         object.__setattr__(self, "tasks", tuple(self.tasks))
+        if any(not isinstance(task, TaskSpec) for task in self.tasks):
+            raise TypeError("tasks must contain only TaskSpec instances")
         if not self.tasks:
             raise ValueError("batch must contain at least one task")
         ids = [task.task_id for task in self.tasks]
