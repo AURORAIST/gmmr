@@ -11,6 +11,7 @@ from gmmr import (
     SumReducer,
 )
 from gmmr.adapters.reference import ReferenceAdapter
+from gmmr.errors import StreamingPlanError
 from gmmr.planning import (
     BatchExecutionError,
     BatchSpec,
@@ -64,6 +65,8 @@ class VABPBatchExecutorTests(unittest.TestCase):
             self.assertEqual(result.committed_task_ids, ())
             self.assertEqual(result.results["sum-a"].value, float(data.sum()))
             self.assertEqual(result.results["sum-b"].value, float(data.sum()))
+            self.assertEqual(set(result.admissions), {"sum-a", "sum-b"})
+            self.assertEqual(result.admissions["sum-a"].access_plan.tile_count, 4)
             self.assertEqual(runtime.stats().active_snapshot_count, 0)
 
     def test_writer_commit_is_visible_to_after_dependencies_reader(self):
@@ -206,6 +209,49 @@ class VABPBatchExecutorTests(unittest.TestCase):
                 result.committed_task_ids,
                 ("adapter-affine",),
             )
+
+    def test_resource_preflight_rejects_late_infeasible_task_before_any_commit(self):
+        budget = ResourceBudget(
+            device_bytes=4096,
+            host_payload_bytes=65_536,
+            pinned_bytes=0,
+            storage_bytes=1 << 20,
+            cached_metadata_entries=1024,
+        )
+        with Runtime.open(device="cpu", budget=budget) as runtime:
+            small_desc = MatrixDescriptor(
+                "float32", (4, 4), (2, 2), LayoutDescriptor("logical-c", (0, 1), 0)
+            )
+            large_desc = MatrixDescriptor(
+                "float32", (32, 32), (32, 32), LayoutDescriptor("logical-c", (0, 1), 0)
+            )
+            small_data = np.arange(16, dtype=np.float32).reshape(4, 4)
+            large_data = np.arange(1024, dtype=np.float32).reshape(32, 32)
+            small = runtime.create_matrix(small_desc, small_data)
+            large = runtime.create_matrix(large_desc, large_data)
+            batch = BatchSpec((
+                TaskSpec(
+                    "small-update",
+                    "map",
+                    (small,),
+                    AffineOperation(1, 2),
+                    destination=small,
+                ),
+                TaskSpec(
+                    "large-update",
+                    "map",
+                    (large,),
+                    AffineOperation(1, 2),
+                    destination=large,
+                ),
+            ))
+
+            with self.assertRaises(StreamingPlanError):
+                execute_batch(runtime, batch)
+
+            np.testing.assert_array_equal(small.read(), small_data)
+            np.testing.assert_array_equal(large.read(), large_data)
+            self.assertEqual(runtime.stats().active_snapshot_count, 0)
 
     def test_stale_in_place_update_mode_is_rejected_before_any_commit(self):
         data = np.arange(16, dtype=np.float32).reshape(4, 4)
