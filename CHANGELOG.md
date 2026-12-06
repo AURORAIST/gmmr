@@ -38,7 +38,7 @@ No public names changed; the frozen v2.0 surface is untouched.
 - **Adapter conformance.** `failure_rollback` additionally checks PageVersion,
   Manifest and pending-PageVersion leaks; `no_hidden_allocations` also bounds
   peak device bytes instead of only the steady state.
-- 31 new tests (334 total, 1 platform-skipped).
+- 32 new tests (335 total, 1 platform-skipped).
 
 ## v2.0.0 — API freeze
 

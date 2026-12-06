@@ -1,6 +1,32 @@
 # GMMR Validation Record
 
-## v2.0.0 — current reproducible result
+## v2.0.1 — current reproducible result
+
+Public surface unchanged from 2.0.0; this release fixes durability, GC/compaction
+consistency, group-commit publication and device allocation (see
+[CHANGELOG](CHANGELOG.md)).
+
+- Windows 11, Python 3.12.7, numpy 1.26.4, torch 2.14.1+cu126 (CUDA available) →
+  `python -m unittest discover -s tests` → 335 tests, 334 passed, 1 skipped.
+  The single skip is the inverse CPU-only case in `test_device_pool`
+  ("CUDA is available; this test covers CPU-only environments").
+- `python -m gmmr --device cpu` → `GMMR 2.0.1 on cpu` … `STANDALONE RUNTIME A/B/C PASSED`.
+- `python -m pyflakes gmmr tests benchmarks` → clean.
+- `python -m coverage run -m unittest discover -s tests` + `coverage report` →
+  87% total, gate at `fail_under = 85`.
+- `python -m mkdocs build --strict` → no warnings.
+- `pip wheel . --no-deps` → `gmmr-2.0.1-py3-none-any.whl`.
+- Clean venv, wheel install, `gmmr --device cpu` → `STANDALONE RUNTIME A/B/C PASSED`.
+- `python -m gmmr.adapters.conformance --adapter reference` → 10/10 checks,
+  including the tightened `failure_rollback` (PageVersion/Manifest/pending leaks)
+  and `no_hidden_allocations` (peak device bytes).
+
+Not re-run for 2.0.1: the CUDA 4 GiB / 1 GiB end-to-end record and the WSL2 run
+below are the 2.0.0 measurements. Re-run
+`python -m benchmarks.standalone_e2e --size-mib 4096 --pool-mib 1024 --device cuda:0`
+on a CUDA host before quoting 2.0.1 end-to-end numbers.
+
+## v2.0.0 — previous release
 
 - `python -m unittest discover -s tests` → 303 tests, 301 passed, 2 skipped
   (PyTorch/CUDA unavailable on this host).

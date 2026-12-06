@@ -189,7 +189,7 @@ unaccounted full-tile GPU temporaries invalidate the bounded-pool guarantee.
 | 路径 | 是什么 | 谁需要看 |
 |---|---|---|
 | `gmmr/` | 库本体（运行时、存储、事务、流式执行、持久化、适配器 SPI） | 用户、贡献者 |
-| `tests/` | 单一测试目录：按 `gmmr` 分层（`core/`、`storage/`、`execution/`、`device/`、`adapters/`），每层 `test_*.py` 断言 + `examples/` 可运行示例；根目录 3 个跨层用例。共 334 个用例（1 个按平台跳过） | 贡献者、新用户 |
+| `tests/` | 单一测试目录：按 `gmmr` 分层（`core/`、`storage/`、`execution/`、`device/`、`adapters/`），每层 `test_*.py` 断言 + `examples/` 可运行示例；根目录 3 个跨层用例。共 335 个用例（1 个按平台跳过） | 贡献者、新用户 |
 | `benchmarks/` | `python -m benchmarks`（scan/map/reduce）+ `standalone_e2e`（大矩阵端到端）+ `effectiveness`（峰值内存 vs numpy/memmap 基线）与结果 JSON | 评估者、论文实验 |
 | `docs/` | 全部对外文档，见下表 | 所有人 |
 | `.github/workflows/ci.yml` | 测试矩阵（2 OS × Python 3.10–3.13）+ lint + docs + build + smoke | 维护者 |
