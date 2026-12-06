@@ -360,7 +360,7 @@ class DeviceBuffer:
 
 
 class DevicePool:
-    """Fixed-capacity contiguous Device memory pool with aligned first-fit allocation.
+    """Fixed-capacity contiguous Device memory pool with aligned best-fit allocation.
 
     The default backend is real CUDA via PyTorch. Tests and CPU-only environments
     should explicitly pass BytearrayDeviceBackend.
@@ -450,6 +450,9 @@ class DevicePool:
 
         with self._lock:
             self._ensure_open()
+            best_index = -1
+            best_start = 0
+            best_key = None
             for index, (free_start, free_length) in enumerate(self._free_ranges):
                 aligned_start = (
                     (free_start + alignment - 1)
@@ -459,20 +462,30 @@ class DevicePool:
                 prefix = aligned_start - free_start
                 if prefix + size_bytes > free_length:
                     continue
+                # Best fit: smallest satisfying free range, then lowest address
+                # so the choice stays deterministic.
+                key = (free_length, free_start)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_index = index
+                    best_start = aligned_start
 
-                suffix_start = aligned_start + size_bytes
+            if best_index >= 0:
+                free_start, free_length = self._free_ranges[best_index]
+                prefix = best_start - free_start
+                suffix_start = best_start + size_bytes
                 suffix = free_start + free_length - suffix_start
                 replacement = []
                 if prefix:
                     replacement.append((free_start, prefix))
                 if suffix:
                     replacement.append((suffix_start, suffix))
-                self._free_ranges[index:index + 1] = replacement
+                self._free_ranges[best_index:best_index + 1] = replacement
 
                 self._generation += 1
                 allocation = _Allocation(
                     allocation_id=f"device-allocation-{uuid4().hex}",
-                    offset=aligned_start,
+                    offset=best_start,
                     length=size_bytes,
                     generation=self._generation,
                     owner=str(owner),

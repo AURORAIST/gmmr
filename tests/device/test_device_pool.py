@@ -103,6 +103,43 @@ class DevicePoolTests(unittest.TestCase):
         finally:
             pool.close()
 
+    def test_best_fit_keeps_the_large_hole_for_a_later_larger_request(self):
+        # Layout: a|b|c|d|e with b, c and d freed, so the free list is the
+        # 36-byte hole at 14 plus the 18-byte hole at 62. First-fit would spend
+        # the 36-byte hole on the 18-byte request and then fail on the 34-byte
+        # request; best-fit packs 18 into the 18-byte hole and succeeds.
+        pool = self.make_pool(80)
+        kept = []
+        try:
+            kept.append(pool.allocate(14))
+            first_hole = pool.allocate(21)
+            second_hole = pool.allocate(7)
+            third_hole = pool.allocate(8)
+            kept.append(pool.allocate(12))
+            first_hole.close()
+            second_hole.close()
+            third_hole.close()
+            stats = pool.stats()
+            self.assertEqual(stats.free_bytes, 54)
+            self.assertEqual(stats.largest_free_block, 36)
+
+            small = pool.allocate(18)
+            self.assertEqual(small.offset, 62)
+            kept.append(small)
+            large = pool.allocate(34)
+            self.assertEqual(large.offset, 14)
+            kept.append(large)
+
+            stats = pool.stats()
+            self.assertEqual(stats.allocated_bytes, 78)
+            self.assertEqual(stats.free_bytes, 2)
+            self.assertEqual(stats.largest_free_block, 2)
+            self.assertEqual(stats.peak_allocated_bytes, 78)
+        finally:
+            for block in kept:
+                block.close()
+            pool.close()
+
     def test_capacity_exhaustion_does_not_corrupt_allocator(self):
         pool = self.make_pool(64)
         try:
