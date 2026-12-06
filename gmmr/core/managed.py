@@ -89,7 +89,10 @@ def create_matrix(runtime, descriptor, initial_data, chunks):
         raise
 
 
-def _descriptors(runtime, sources, destination, output):
+def _descriptors(
+    runtime, sources, destination, output, *,
+    bound_snapshots=None, destination_snapshot=None,
+):
     if not sources:
         raise ValueError("at least one source matrix is required")
     if any(source._runtime is not runtime for source in sources):
@@ -97,9 +100,42 @@ def _descriptors(runtime, sources, destination, output):
     if destination is not None and destination._runtime is not runtime:
         raise ValueError("destination must belong to the executor Runtime")
     with runtime._metadata_lock:
-        descriptors = tuple(source.descriptor() for source in sources)
+        if bound_snapshots is None:
+            descriptors = tuple(source.descriptor() for source in sources)
+            actual = None if destination is None else destination.descriptor()
+        else:
+            bound_snapshots = tuple(bound_snapshots)
+            if len(bound_snapshots) != len(sources):
+                raise ValueError("bound_snapshots must contain one Snapshot per source")
+            descriptors = tuple(
+                source.descriptor(snapshot)
+                for source, snapshot in zip(sources, bound_snapshots)
+            )
+            actual = None
+            if destination is not None:
+                matching = [
+                    snapshot
+                    for source, snapshot in zip(sources, bound_snapshots)
+                    if source.object_id == destination.object_id
+                ]
+                if destination_snapshot is None:
+                    if not matching:
+                        raise ValueError(
+                            "bound map requires a destination_snapshot when destination "
+                            "is not one of its sources"
+                        )
+                    destination_snapshot = matching[0]
+                if matching and any(
+                    snapshot.manifest_id != destination_snapshot.manifest_id
+                    for snapshot in matching
+                ):
+                    raise StreamingPlanError(
+                        "in-place destination must use the same Snapshot as its source"
+                    )
+                actual = destination.descriptor(destination_snapshot)
+            elif destination_snapshot is not None:
+                raise ValueError("destination_snapshot requires a destination")
         if destination is not None:
-            actual = destination.descriptor()
             if output is not None and output != actual:
                 raise StreamingPlanError("output_descriptor must match the destination descriptor")
             output = actual
@@ -140,16 +176,42 @@ def _native_plan(executor, descriptors, output, operation, depth):
     )
 
 
-def execute_map(runtime, operation, sources, destination, output, execution, tile_shape):
+def execute_map(
+    runtime, operation, sources, destination, output, execution, tile_shape, *,
+    bound_snapshots=None, destination_snapshot=None,
+):
     from .region_execution import map_regions
 
     if execution not in ("auto", "sequential", "overlapped"):
         raise ValueError("execution must be 'auto', 'sequential', or 'overlapped'")
-    descriptors, output = _descriptors(runtime, sources, destination, output)
+    descriptors, output = _descriptors(
+        runtime, sources, destination, output,
+        bound_snapshots=bound_snapshots,
+        destination_snapshot=destination_snapshot,
+    )
     native_layout = all(item.page_shape == output.page_shape for item in descriptors)
     if runtime.budget is not None:
         check_storage_room(runtime, output.logical_nbytes)
         check_metadata_room(runtime, 2 * output.page_count + 4)
+    if bound_snapshots is not None:
+        if tile_shape is not None or not native_layout:
+            raise StreamingPlanError(
+                "VABP bound execution currently requires aligned complete Page Tiles"
+            )
+        # Batch-bound execution starts with the sequential executor. This keeps
+        # task-level Snapshot ownership explicit; per-task H2D/compute overlap
+        # can be enabled later without changing the batch dependency contract.
+        with StreamingExecutor(runtime) as executor:
+            _native_plan(executor, descriptors, output, operation, 1)
+            return executor._transform_bound(
+                sources,
+                operation,
+                source_snapshots=bound_snapshots,
+                destination=destination,
+                destination_snapshot=destination_snapshot,
+                output_descriptor=output,
+            )
+
     if tile_shape is not None or not native_layout:
         if execution == "overlapped":
             raise StreamingPlanError("overlapped execution requires aligned complete Page Tiles")
@@ -176,22 +238,33 @@ def execute_map(runtime, operation, sources, destination, output, execution, til
     return map_regions(runtime, operation, sources, destination, output, tile_shape)
 
 
-def execute_reduce(runtime, source, reducer):
+def execute_reduce(runtime, source, reducer, *, bound_snapshot=None):
     from .region_execution import reduce_regions
 
     reducer = SumReducer() if reducer is None else reducer
     if source._runtime is not runtime:
         raise ValueError("source must belong to the executor Runtime")
-    descriptor = source.descriptor()
+    descriptor = (
+        source.descriptor()
+        if bound_snapshot is None
+        else source.descriptor(bound_snapshot)
+    )
     with StreamingExecutor(runtime) as executor:
         try:
             build_reduce_plan(executor, descriptor, reducer)
             if runtime.budget is not None and 3 * _page_bytes(descriptor) > host_window(runtime):
                 raise StreamingPlanError("native reduction Page exceeds the pageable Host window")
         except StreamingPlanError:
-            pass
+            if bound_snapshot is not None:
+                raise
         else:
-            return executor.reduce(source, reducer)
+            if bound_snapshot is None:
+                return executor.reduce(source, reducer)
+            return executor._reduce_bound(source, reducer, snapshot=bound_snapshot)
+    if bound_snapshot is not None:
+        raise StreamingPlanError(
+            "VABP bound reduction requires a native complete-Page plan"
+        )
     if type(reducer) is not SumReducer:
         raise StreamingPlanError("a custom reducer requires complete Page Tiles")
     return reduce_regions(runtime, source, reducer)
