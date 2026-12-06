@@ -9,6 +9,7 @@ from gmmr import (
     Runtime, StorageConfig,
 )
 from gmmr.errors import ManifestNotFound
+from gmmr.storage.metadata_store import GroupRecord
 
 
 def descriptor(shape=(4, 4), page_shape=(2, 2), dtype="float32"):
@@ -176,6 +177,48 @@ class GroupSnapshotTests(GroupTestCase):
         report = self.group.delete()
         self.assertGreater(report.manifests_removed, 0)
         self.assertEqual(self.runtime.stats().page_version_count, baseline)
+
+
+class GroupSnapshotReadTests(GroupTestCase):
+    def test_group_snapshot_reads_every_member(self):
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(3.0))
+        first.commit()
+        self.group.commit()
+
+        with self.group.snapshot() as snapshot:
+            np.testing.assert_array_equal(
+                self.a.read(snapshot=snapshot.snapshot_for(self.a.object_id)),
+                filled(3.0),
+            )
+            np.testing.assert_array_equal(
+                self.b.read(snapshot=snapshot.snapshot_for(self.b.object_id)),
+                filled(1.0),
+            )
+            self.assertIsNone(snapshot.snapshot_for("object-not-in-group"))
+
+    def test_group_snapshot_view_is_frozen_across_commits(self):
+        before = self.group.snapshot()
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(5.0))
+        first.commit()
+        self.group.commit()
+        np.testing.assert_array_equal(
+            self.a.read(snapshot=before.snapshot_for(self.a.object_id)), filled(0.0)
+        )
+        np.testing.assert_array_equal(self.a.read(), filled(5.0))
+        before.close()
+
+
+class GroupRecordImmutabilityTests(unittest.TestCase):
+    def test_members_mapping_is_read_only(self):
+        record = GroupRecord(
+            group_id="group-1", generation=0, parent_group_id=None,
+            members={"object-a": "manifest-a"},
+        )
+        with self.assertRaises(TypeError):
+            record.members["object-b"] = "manifest-b"
+        self.assertEqual(record.members, {"object-a": "manifest-a"})
 
 
 class GroupDurabilityTests(unittest.TestCase):

@@ -260,16 +260,43 @@ def _run_checks(runtime, contract, data, matrix_shape, base):
         return "workspace within declared bound"
 
     def check_failure_rollback():
-        before = runtime.object_store.count()
+        def snapshot_state():
+            stats = runtime.stats()
+            return (
+                runtime.object_store.count(),
+                stats.page_version_count,
+                stats.manifest_count,
+                stats.pending_page_version_count,
+            )
+
+        source = source_matrix()
+        before = snapshot_state()
         try:
-            runtime.map(_FailingOperation(), source_matrix())
+            runtime.map(_FailingOperation(), source)
         except Exception:
             pass
         else:
             raise ValueError("a failing operator must raise")
-        if runtime.object_store.count() != before + 1:
+        after = snapshot_state()
+        if after[0] != before[0]:
             raise ValueError("a failing operator published its output")
-        return "no output published"
+        # Object count alone hides leaked Pages, Manifests and pending versions.
+        # Counts may drop because an execution reclaims older unreachable data,
+        # so only growth is a leak.
+        leaked = [
+            f"{name}: {old} -> {new}"
+            for name, old, new in zip(
+                ("page_versions", "manifests", "pending_page_versions"),
+                before[1:],
+                after[1:],
+            )
+            if new > old
+        ]
+        if leaked:
+            raise ValueError(
+                "a failing operator leaked metadata: " + ", ".join(leaked)
+            )
+        return "no output or metadata published"
 
     def check_no_hidden_allocations():
         memory = contract.describe(base)
@@ -284,15 +311,25 @@ def _run_checks(runtime, contract, data, matrix_shape, base):
             runtime.map(operator.build(), source)
             runtime.collect_garbage()
             steady = runtime.metrics()["device.allocated_bytes"]
+            peak_before = runtime.metrics()["device.peak_allocated_bytes"]
             runtime.map(operator.build(), source)
             runtime.collect_garbage()
-            after = runtime.metrics()["device.allocated_bytes"]
+            metrics = runtime.metrics()
+            after = metrics["device.allocated_bytes"]
             if after > steady + declared + tolerance:
                 raise ValueError(
                     f"{operator.name!r} grows steady-state device bytes by "
                     f"{after - steady}"
                 )
-        return "steady-state device bytes unchanged"
+            # A transient allocation that is released before the steady-state
+            # measurement is still a hidden allocation, so bound the peak too.
+            peak_growth = metrics["device.peak_allocated_bytes"] - peak_before
+            if peak_growth > declared + tolerance:
+                raise ValueError(
+                    f"{operator.name!r} peaks at {peak_growth} device bytes, "
+                    f"declared workspace is {declared}"
+                )
+        return "steady-state and peak device bytes within declared workspace"
 
     return [
         _check("describe", check_describe),

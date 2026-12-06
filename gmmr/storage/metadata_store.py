@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from threading import RLock
-from typing import Dict, Optional
+from types import MappingProxyType
+from typing import Dict, Mapping, Optional
 
 from ..errors import (
     GroupNotFound, ManifestNotFound, ObjectNotFound, PageVersionNotFound,
@@ -24,7 +25,7 @@ class GroupRecord:
     group_id: str
     generation: int
     parent_group_id: Optional[str]
-    members: Dict[str, str]
+    members: Mapping[str, str]
 
     def __post_init__(self):
         if not self.group_id:
@@ -40,7 +41,9 @@ class GroupRecord:
         members = dict(self.members)
         if any(not object_id or not manifest_id for object_id, manifest_id in members.items()):
             raise ValueError("group members must map object ids to manifest ids")
-        object.__setattr__(self, "members", members)
+        # A frozen dataclass with a mutable dict would still let a caller edit
+        # the group root in place and bypass Compare-And-Swap entirely.
+        object.__setattr__(self, "members", MappingProxyType(members))
 
     def manifest_for(self, object_id: str) -> Optional[str]:
         return self.members.get(object_id)

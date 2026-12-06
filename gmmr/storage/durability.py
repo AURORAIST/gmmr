@@ -22,6 +22,15 @@ from ..core.region import Region
 SCHEMA_VERSION = 1
 CHECKPOINT_NAME = "state.json"
 
+# Checkpoint classification. "missing" and "damaged" are different states: a
+# damaged checkpoint usually appears *after* the journal it superseded has been
+# reset, so degrading it to "absent" would silently open an empty Runtime over
+# committed data.
+CHECKPOINT_ABSENT = "absent"
+CHECKPOINT_VALID = "valid"
+CHECKPOINT_CORRUPTED = "corrupted"
+CHECKPOINT_UNSUPPORTED_VERSION = "unsupported_version"
+
 
 # --------------------------------------------------------------------------- #
 # Configuration and reports
@@ -279,6 +288,25 @@ class Journal:
         except FileNotFoundError:
             return 0
 
+    def truncate(self, size: int) -> None:
+        """Drop an invalid tail so later appends stay readable.
+
+        The append handle keeps writing at the new end of the file. If this
+        fails the journal keeps a corrupt tail, and every record appended
+        afterwards would be buried behind it, so callers must treat storage as
+        unusable rather than appending anyway.
+        """
+        try:
+            self._stream.truncate(size)
+            self._stream.seek(0, os.SEEK_END)
+            self._stream.flush()
+            if self._fsync:
+                os.fsync(self._stream.fileno())
+        except OSError as exc:
+            raise StorageFailure(
+                f"cannot truncate corrupted journal tail to {size} bytes: {exc}"
+            ) from exc
+
     def reset(self) -> None:
         """Drop checkpointed records but keep the global sequence counter."""
         self._stream.close()
@@ -361,32 +389,74 @@ class RecoveredState:
     groups: list = field(default_factory=list)
 
 
-def _read_checkpoint(root: Path):
+def _read_checkpoint(root: Path) -> tuple[str, Optional[dict]]:
+    """Classify ``state.json`` instead of collapsing every failure to ``None``.
+
+    Returns ``(status, payload)`` where status is one of the ``CHECKPOINT_*``
+    constants. Only ``CHECKPOINT_VALID`` carries a payload a caller may load;
+    ``CHECKPOINT_CORRUPTED`` and ``CHECKPOINT_UNSUPPORTED_VERSION`` must be
+    reported, never downgraded to an empty Runtime.
+    """
     path = root / CHECKPOINT_NAME
-    if not path.is_file():
-        return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(payload, dict) or payload.get("schema") != SCHEMA_VERSION:
-        return None
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return CHECKPOINT_ABSENT, None
+    except OSError:
+        return CHECKPOINT_CORRUPTED, None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return CHECKPOINT_CORRUPTED, None
+    if not isinstance(payload, dict):
+        return CHECKPOINT_CORRUPTED, None
+    schema = payload.get("schema")
+    if not isinstance(schema, int) or isinstance(schema, bool):
+        return CHECKPOINT_CORRUPTED, None
     expected = payload.pop("crc", None)
-    if expected is not None and expected != sha256(_canonical(payload)).hexdigest():
-        return None
+    if not isinstance(expected, str):
+        return CHECKPOINT_CORRUPTED, None
+    if expected != sha256(_canonical(payload)).hexdigest():
+        return CHECKPOINT_CORRUPTED, None
     payload["crc"] = expected
-    return payload
+    if schema != SCHEMA_VERSION:
+        # Checksum-valid but written by an incompatible build.
+        return CHECKPOINT_UNSUPPORTED_VERSION, payload
+    return CHECKPOINT_VALID, payload
 
 
-def _read_journal(path: Path, *, start_seq: int):
-    """Return (records, discarded_bytes). Stops at the first invalid record."""
+@dataclass(frozen=True)
+class _JournalScan:
+    """Outcome of scanning the journal up to its first invalid record."""
+
+    records: list
+    discarded: int
+    valid_bytes: int
+    total_bytes: int
+
+
+def _read_journal(path: Path, *, start_seq: int) -> _JournalScan:
+    """Scan until the first invalid record and report the last valid offset.
+
+    ``valid_bytes`` is the byte offset just past the last record that passed
+    framing, JSON, CRC and sequence checks. Recovery truncates the journal back
+    to it: appending after a corrupt tail would hide every later record behind
+    that tail and make the journal permanently unreadable.
+    """
     if not path.is_file():
-        return [], 0
+        return _JournalScan([], 0, 0, 0)
+    try:
+        total_bytes = path.stat().st_size
+    except OSError as exc:
+        raise StorageFailure(f"cannot stat journal {path}: {exc}") from exc
     records = []
     discarded = 0
+    valid_bytes = 0
+    offset = 0
     expected_seq = None
     with path.open("rb") as stream:
         for raw in stream:
+            offset += len(raw)
             if not raw.endswith(b"\n"):
                 discarded += 1
                 break
@@ -416,9 +486,17 @@ def _read_journal(path: Path, *, start_seq: int):
                 discarded += 1
                 break
             expected_seq = seq + 1
+            valid_bytes = offset
             if seq > start_seq:
                 records.append((seq, record_type, body))
-    return records, discarded
+    if records and records[0][0] != start_seq + 1:
+        # The journal must continue the checkpoint exactly. A gap means records
+        # were lost, so replaying the remainder would silently drop commits.
+        raise DataCorruption(
+            f"journal does not continue from sequence {start_seq}: "
+            f"first replayed record is {records[0][0]}"
+        )
+    return _JournalScan(records, discarded, valid_bytes, total_bytes)
 
 
 class _StateBuilder:
@@ -469,6 +547,11 @@ class _StateBuilder:
                         f"journal group {group_id} references unknown object {object_id}"
                     )
                 entry["group_id"] = group_id
+        elif record_type == "drop":
+            # GC reclaims a PageVersion only after journaling the drop, so a
+            # recovery must not resurrect metadata for deleted backing data.
+            for page_version_id in body["page_version_ids"]:
+                self.pages.pop(page_version_id, None)
         else:
             raise DataCorruption(f"unknown journal record type {record_type!r}")
 
@@ -599,6 +682,7 @@ class DurabilityManager:
             raise
         self.crashed = False
         self.discarded_records = 0
+        self.truncated_journal_bytes = 0
         self.last_seq = 0
 
     # -- write path ------------------------------------------------------- #
@@ -625,6 +709,8 @@ class DurabilityManager:
         roots=(),
         groups=(),
         deleted_group_ids=(),
+        drops=(),
+        page_locations=(),
         fsync_data: bool = True,
     ) -> None:
         """Persist one atomic unit: data fsync, then one journal append."""
@@ -641,6 +727,10 @@ class DurabilityManager:
                     f"no durable location for PageVersion {page_version.page_version_id}"
                 )
             records.append(("page", page_body(page_version, storage)))
+        for page_version, storage in page_locations:
+            # Used by pack compaction: the new location is journaled before the
+            # old pack is deleted.
+            records.append(("page", page_body(page_version, storage)))
         for segment in segments:
             records.append(("segment", segment_body(segment)))
         for manifest in manifests:
@@ -653,7 +743,15 @@ class DurabilityManager:
             records.append(
                 ("group", {"group_id": group_id, "deleted": True})
             )
-        self.last_seq = self.journal.append(records)
+        if drops:
+            records.append(("drop", {"page_version_ids": list(drops)}))
+        try:
+            self.last_seq = self.journal.append(records)
+        except BaseException:
+            # A partial append leaves a tail of unknown length. Nothing may be
+            # appended behind it until recovery repairs the file.
+            self.crashed = True
+            raise
         self._fire("after_journal_fsync")
 
     # -- recovery --------------------------------------------------------- #
@@ -662,12 +760,25 @@ class DurabilityManager:
         for stale in (self.root / (CHECKPOINT_NAME + ".tmp"),):
             stale.unlink(missing_ok=True)
         builder = _StateBuilder()
-        checkpoint = _read_checkpoint(self.root)
-        if checkpoint is not None:
+        status, checkpoint = _read_checkpoint(self.root)
+        if status == CHECKPOINT_CORRUPTED:
+            self.crashed = True
+            raise DataCorruption(
+                f"durable checkpoint {self.root / CHECKPOINT_NAME} is corrupted; "
+                "refusing to open an empty Runtime over lost state"
+            )
+        if status == CHECKPOINT_UNSUPPORTED_VERSION:
+            self.crashed = True
+            raise DataCorruption(
+                f"durable checkpoint schema {checkpoint.get('schema')} is not "
+                f"supported by this build (expected {SCHEMA_VERSION})"
+            )
+        if status == CHECKPOINT_VALID:
             builder.load_checkpoint(checkpoint)
-        records, discarded = _read_journal(
-            self.journal.path, start_seq=builder.last_seq
-        )
+        scan = _read_journal(self.journal.path, start_seq=builder.last_seq)
+        if scan.valid_bytes < scan.total_bytes:
+            self._repair_journal(scan.valid_bytes, scan.total_bytes)
+        records = scan.records
         for seq, record_type, body in records:
             builder.apply(seq, record_type, body)
         if not records:
@@ -681,17 +792,26 @@ class DurabilityManager:
         orphans = 0
         if self.config.remove_orphans:
             orphans = _remove_orphans(self.root, builder)
-        self.discarded_records = discarded
+        self.discarded_records = scan.discarded
         self.last_seq = builder.last_seq
         self.journal.last_seq = builder.last_seq
         report = RecoveryReport(
             replayed_records=len(records),
-            discarded_records=discarded,
+            discarded_records=scan.discarded,
             orphans_removed=orphans,
             last_seq=builder.last_seq,
-            checkpoint_loaded=checkpoint is not None,
+            checkpoint_loaded=status == CHECKPOINT_VALID,
         )
         return builder.state(), report
+
+    def _repair_journal(self, valid_bytes: int, total_bytes: int) -> None:
+        """Cut an invalid journal tail so subsequent appends remain readable."""
+        self.truncated_journal_bytes += total_bytes - valid_bytes
+        try:
+            self.journal.truncate(valid_bytes)
+        except StorageFailure:
+            self.crashed = True
+            raise
 
     # -- checkpoint ------------------------------------------------------- #
 

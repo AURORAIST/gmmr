@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from math import prod
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import RLock
+from threading import Condition, Lock, RLock
 from typing import Dict, Optional
 from uuid import uuid4
 
@@ -278,6 +278,77 @@ class HostStore:
             self.catalog.remove(replica.replica_id)
 
 
+class _PackReader:
+    """Long-lived read handle for one append-only pack file.
+
+    Packs are immutable once sealed, so one descriptor plus ``os.pread`` gives
+    stateless positional reads without an ``open``/``seek``/``close`` per Page.
+    ``close`` waits for in-flight readers so callers can unlink on Windows.
+    """
+
+    __slots__ = ("path", "fd", "size", "token", "_active", "_closing",
+                 "_condition", "_io_lock")
+
+    def __init__(self, path: Path):
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            stat = os.fstat(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.path = path
+        self.fd = fd
+        self.size = int(stat.st_size)
+        self.token = (stat.st_mtime_ns, stat.st_ctime_ns, self.size)
+        self._active = 0
+        self._closing = False
+        self._condition = Condition()
+        self._io_lock = Lock()
+
+    def read_at(self, offset: int, length: int) -> bytes:
+        if hasattr(os, "pread"):
+            return os.pread(self.fd, length, offset)
+        with self._io_lock:
+            os.lseek(self.fd, offset, os.SEEK_SET)
+            chunks = []
+            remaining = length
+            while remaining:
+                chunk = os.read(self.fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        if len(chunks) == 1:
+            return chunks[0]
+        return b"".join(chunks)
+
+    def lease(self) -> "_PackReader":
+        with self._condition:
+            if self._closing or self.fd < 0:
+                raise FileNotFoundError(str(self.path))
+            self._active += 1
+        return self
+
+    def __enter__(self) -> "_PackReader":
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        with self._condition:
+            self._active -= 1
+            if self._active == 0:
+                self._condition.notify_all()
+        return False
+
+    def close(self) -> None:
+        with self._condition:
+            self._closing = True
+            while self._active:
+                self._condition.wait()
+            fd, self.fd = self.fd, -1
+        if fd >= 0:
+            os.close(fd)
+
+
 @dataclass
 class _PagePack:
     path: Path
@@ -285,6 +356,27 @@ class _PagePack:
     size: int = 0
     published_refs: int = 0
     owned: bool = True
+    readable: bool = True
+    reader: Optional[_PackReader] = None
+    reader_opens: int = field(default=0, compare=False)
+    _reader_lock: object = field(default_factory=RLock, repr=False, compare=False)
+
+    def open_reader(self) -> _PackReader:
+        if not self.readable:
+            raise FileNotFoundError(str(self.path))
+        with self._reader_lock:
+            if not self.readable:
+                raise FileNotFoundError(str(self.path))
+            if self.reader is None:
+                self.reader = _PackReader(self.path)
+                self.reader_opens += 1
+            return self.reader
+
+    def close_reader(self) -> None:
+        with self._reader_lock:
+            reader, self.reader = self.reader, None
+        if reader is not None:
+            reader.close()
 
 
 class _ClosedWriter:
@@ -346,8 +438,15 @@ class DiskStore:
         self._pack_bytes = 0
         self._capacity_bytes = capacity_bytes
         self._pack_lock = RLock()
+        self._reader_order: "OrderedDict[Path, None]" = OrderedDict()
+        self._reader_limit = 256
+        self.pack_reader_opens = 0
         self.candidate_payload_bytes_written = 0
         self.adopted_payload_bytes = 0
+        # Called with ``[(page_version_id, storage_info)]`` after a pack rewrite
+        # is durable and before the source pack is deleted, so a journal never
+        # points at a removed file.
+        self.extent_recorder = None
         self.packs_compacted = 0
         self.compaction_bytes_reclaimed = 0
         self.compaction_skipped_count = 0
@@ -385,12 +484,21 @@ class DiskStore:
                 pack.writer.truncate()
                 raise
             pack.size += length
+            if pack.reader is not None:
+                # A staging pack can be appended after a reader was opened;
+                # keep the cached extent bound in sync instead of re-statting.
+                pack.reader.size = pack.size
             self._pack_bytes += length
             self.candidate_payload_bytes_written += length
             return PackExtent(pack, offset, length, tuple(array.shape), array.dtype.name, checksum)
 
     def seal_pack(self, pack):
         with self._pack_lock:
+            if self.durable and not getattr(pack.writer, "closed", True):
+                # ``flush_durable`` only covers open writers, so a sealed pack
+                # would reach the journal without its payload ever being fsynced.
+                pack.writer.flush()
+                os.fsync(pack.writer.fileno())
             pack.writer.close()
 
     def release_pack(self, pack):
@@ -401,6 +509,12 @@ class DiskStore:
 
     def _reclaim_pack(self, pack):
         if not pack.owned and pack.published_refs == 0 and pack.path in self._packs:
+            # Mark first so a racing reader cannot reopen between close and
+            # unlink; Windows refuses to delete a file with an open handle.
+            pack.readable = False
+            pack.close_reader()
+            with self._pack_lock:
+                self._reader_order.pop(pack.path, None)
             pack.path.unlink(missing_ok=True)
             del self._packs[pack.path]
             self._pack_bytes -= pack.size
@@ -423,6 +537,25 @@ class DiskStore:
             pack.published_refs += 1
             self.adopted_payload_bytes += extent.length
 
+    def _note_reader_use(self, pack: _PagePack) -> None:
+        """Track reader LRU and close handles beyond the descriptor budget.
+
+        Readers are pure caches: closing one only costs a reopen on the next
+        read, so the cap protects the process from fd exhaustion on long runs
+        with many live packs.
+        """
+        victims = []
+        with self._pack_lock:
+            self._reader_order[pack.path] = None
+            self._reader_order.move_to_end(pack.path)
+            while len(self._reader_order) > self._reader_limit:
+                path, _ = self._reader_order.popitem(last=False)
+                other = self._packs.get(path)
+                if other is not None and other is not pack:
+                    victims.append(other)
+        for victim in victims:
+            victim.close_reader()
+
     @staticmethod
     def _file_token(path):
         try:
@@ -433,11 +566,20 @@ class DiskStore:
 
     @staticmethod
     def read_extent(extent, *, verification=None, page_version_id=None, token=None):
-        with extent.pack.path.open("rb") as stream:
-            stream.seek(extent.offset)
-            values = np.fromfile(stream, dtype=extent.dtype, count=prod(extent.shape))
-        if values.nbytes != extent.length:
+        reader = extent.pack.open_reader()
+        with reader.lease() as leased:
+            if extent.offset < 0 or extent.offset + extent.length > leased.size:
+                raise DataCorruption(
+                    "candidate extent is truncated or corrupt "
+                    f"(offset={extent.offset}, length={extent.length}, "
+                    f"file_size={leased.size})"
+                )
+            raw = leased.read_at(extent.offset, extent.length)
+        if len(raw) != extent.length:
             raise DataCorruption("candidate extent is truncated or corrupt")
+        values = np.frombuffer(
+            bytearray(raw), dtype=extent.dtype, count=prod(extent.shape)
+        ).reshape(extent.shape)
         already_verified = (
             verification is not None
             and page_version_id is not None
@@ -448,7 +590,7 @@ class DiskStore:
                 raise DataCorruption("candidate extent is truncated or corrupt")
             if verification is not None and page_version_id is not None:
                 verification.mark_verified(page_version_id, token)
-        return values.reshape(extent.shape)
+        return values
 
     def create_disk_replica(self, page_version: PageVersion, data) -> Replica:
         if self._closed:
@@ -504,20 +646,23 @@ class DiskStore:
             raise DataUnavailable(
                 f"no valid backing replica for PageVersion {page_version.page_version_id}"
             )
-        extent = self._extents.get(page_version.page_version_id)
+        try:
+            reader, extent = self._leased_extent(page_version.page_version_id)
+        except FileNotFoundError as exc:
+            raise DataUnavailable("page pack backing file is missing") from exc
         if extent is not None:
-            try:
-                return self.read_extent(
-                    extent,
-                    verification=verification,
-                    page_version_id=page_version.page_version_id,
-                    token=self._file_token(extent.pack.path),
-                )
-            except FileNotFoundError as exc:
-                raise DataUnavailable("page pack backing file is missing") from exc
-            except DataCorruption:
-                self.catalog.set_validity(replica.replica_id, "INVALID")
-                raise
+            with reader:
+                token = reader.token
+                try:
+                    return self.read_extent(
+                        extent,
+                        verification=verification,
+                        page_version_id=page_version.page_version_id,
+                        token=token,
+                    )
+                except DataCorruption:
+                    self.catalog.set_validity(replica.replica_id, "INVALID")
+                    raise
         path = self._paths.get(page_version.page_version_id)
         if path is None or not path.is_file():
             raise DataUnavailable(
@@ -549,7 +694,7 @@ class DiskStore:
         return np.array(array, copy=True, order="C")
 
     def read_region_into(self, page_version, region, output, *, verified=None,
-                         scratch_bytes=65536, verification=None):
+                         scratch_bytes=65536, verification=None, _retry=True):
         """Read a rectangular slice without allocating the entire backing Page."""
         region.validate_within(page_version.valid_region.shape)
         version_id = page_version.page_version_id
@@ -606,6 +751,17 @@ class DiskStore:
                     if stream.readinto(memoryview(target).cast("B")) != target.nbytes:
                         raise DataCorruption(f"truncated backing Page {version_id}")
         except FileNotFoundError as exc:
+            # Compaction may have replaced this pack between resolving the extent
+            # and opening it. Retry once against the refreshed mapping instead of
+            # reporting a reachable Page as unavailable.
+            with self._pack_lock:
+                moved = self._extents.get(version_id) is not extent
+            if _retry and moved:
+                return self.read_region_into(
+                    page_version, region, output, verified=verified,
+                    scratch_bytes=scratch_bytes, verification=verification,
+                    _retry=False,
+                )
             raise DataUnavailable(f"backing file missing for {version_id}") from exc
         except DataCorruption:
             self.catalog.set_validity(replica.replica_id, "INVALID")
@@ -649,22 +805,47 @@ class DiskStore:
                 writer.flush()
                 os.fsync(writer.fileno())
 
+    @staticmethod
+    def _extent_info(file_name: str, extent: "PackExtent") -> dict:
+        return {
+            "kind": "pack",
+            "file": file_name,
+            "offset": extent.offset,
+            "length": extent.length,
+            "shape": list(extent.shape),
+            "dtype": extent.dtype,
+            "checksum": extent.checksum,
+        }
+
     def storage_info(self, page_version_id: str):
         extent = self._extents.get(page_version_id)
         if extent is not None:
-            return {
-                "kind": "pack",
-                "file": extent.pack.path.name,
-                "offset": extent.offset,
-                "length": extent.length,
-                "shape": list(extent.shape),
-                "dtype": extent.dtype,
-                "checksum": extent.checksum,
-            }
+            return self._extent_info(extent.pack.path.name, extent)
         path = self._paths.get(page_version_id)
         if path is None:
             return None
         return {"kind": "file", "file": path.name, "length": int(path.stat().st_size)}
+
+    def _leased_extent(self, page_version_id: str):
+        """Pin the current pack extent for one read.
+
+        Compaction holds ``_pack_lock`` while it swaps the extent mapping and
+        closes the source pack, so leasing under the same lock means a reader
+        either sees the old extent while its file still exists, or the new one.
+        """
+        with self._pack_lock:
+            extent = self._extents.get(page_version_id)
+            if extent is None:
+                return None, None
+            had_reader = extent.pack.reader is not None
+            reader = extent.pack.open_reader()
+            if not had_reader:
+                self.pack_reader_opens += 1
+            # LRU bookkeeping must happen before the lease: evicting a reader
+            # waits for its leases, and a lease holder never takes ``_pack_lock``.
+            self._note_reader_use(extent.pack)
+            reader.lease()
+            return reader, extent
 
     def register_recovered_extent(self, page_version_id, storage) -> None:
         """Re-attach a published pack extent that recovery read from the journal."""
@@ -750,6 +931,7 @@ class DiskStore:
                     destination, destination.open("x+b", buffering=0)
                 )
                 new_extents = {}
+                journaled = False
                 try:
                     offset = 0
                     with pack.path.open("rb") as source:
@@ -778,9 +960,18 @@ class DiskStore:
                     if self.durable:
                         os.fsync(replacement.writer.fileno())
                     replacement.writer.close()
+                    if self.extent_recorder is not None:
+                        # From here on the journal may reference the replacement
+                        # pack, so it must survive a failure in this block.
+                        journaled = True
+                        self.extent_recorder([
+                            (page_version_id, self._extent_info(destination.name, extent))
+                            for page_version_id, extent in new_extents.items()
+                        ])
                 except BaseException:
                     replacement.writer.close()
-                    destination.unlink(missing_ok=True)
+                    if not journaled:
+                        destination.unlink(missing_ok=True)
                     raise
 
                 replacement.size = offset
@@ -822,7 +1013,10 @@ class DiskStore:
             return
         self._closed = True
         for pack in self._packs.values():
+            pack.readable = False
+            pack.close_reader()
             pack.writer.close()
+        self._reader_order.clear()
         if self._temporary_directory is not None:
             self._temporary_directory.cleanup()
         self._paths.clear()

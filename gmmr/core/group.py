@@ -39,6 +39,20 @@ class GroupSnapshot:
     def member_ids(self):
         return tuple(self._record.members)
 
+    def snapshot_for(self, object_id: str):
+        """Return the frozen member Snapshot so callers can read the data.
+
+        ``manifest_for`` alone is not enough: reading a member requires a
+        Snapshot owned by that object, which is exactly what the group view
+        pins for the lifetime of this GroupSnapshot.
+        """
+        for object_id_, snapshot in zip(self._record.members, self._snapshots):
+            if object_id_ == object_id:
+                if self.closed:
+                    raise RuntimeError("cannot use a closed GroupSnapshot")
+                return snapshot
+        return None
+
     def close(self) -> None:
         if self.closed:
             return
@@ -178,10 +192,17 @@ class GroupHandle:
                         manifests=[prepared.manifest for _, prepared in prepared_items],
                         groups=(new_record,),
                     )
+                # The member baselines were validated above, still under the
+                # metadata lock, so this publish only fails if the group root
+                # moved for a reason no other writer can cause.
                 if not runtime.group_store.compare_and_swap(
                     self.group_id, current.generation, new_record
                 ):
-                    raise GroupConflict("group root changed before publish")
+                    if runtime._durability is None:
+                        raise GroupConflict("group root changed before publish")
+                    raise runtime._fail_closed_after_journal(
+                        f"group {self.group_id}"
+                    )
             except Exception:
                 crashed = runtime._durability_crashed()
                 for transaction, prepared in prepared_items:
@@ -199,6 +220,10 @@ class GroupHandle:
             runtime._maybe_durable_checkpoint()
             errors = []
             changed_pages = 0
+            # The group root is published: no rollback path may reach these
+            # staged Transactions from here on, or it would delete data the new
+            # root references.
+            self._transactions = []
             for transaction, prepared in prepared_items:
                 changed_pages += prepared.changed_pages
                 errors.extend(
@@ -206,7 +231,6 @@ class GroupHandle:
                         [page.page_version_id for page in prepared.page_versions]
                     )
                 )
-            self._transactions.clear()
             return GroupCommitResult(
                 group_id=self.group_id,
                 generation=new_record.generation,
@@ -241,6 +265,15 @@ class GroupHandle:
         with runtime._metadata_lock:
             self._ensure_open()
             record = runtime.group_store.get(self.group_id)
+            if runtime._durability is not None:
+                # Journal the removal before touching memory: a failed append
+                # must not leave the live Runtime missing a group that a restart
+                # would resurrect.
+                runtime._durability.record(
+                    runtime.disk_store,
+                    deleted_group_ids=(self.group_id,),
+                    fsync_data=False,
+                )
             runtime.group_store.delete(self.group_id)
             for object_id in record.members:
                 try:
@@ -248,12 +281,6 @@ class GroupHandle:
                 except ObjectNotFound:
                     # Deleted members no longer need unbinding.
                     continue
-            if runtime._durability is not None:
-                runtime._durability.record(
-                    runtime.disk_store,
-                    deleted_group_ids=(self.group_id,),
-                    fsync_data=False,
-                )
             self._closed = True
             return runtime.collect_garbage()
 

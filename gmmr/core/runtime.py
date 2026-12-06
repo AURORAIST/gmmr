@@ -9,8 +9,9 @@ import numpy as np
 
 from .descriptor import MatrixDescriptor
 from ..errors import (
-    DataCorruption, GroupBoundObjectError, PageVersionNotFound, RuntimeCloseError,
-    RuntimeClosed, SnapshotClosed, SnapshotObjectMismatch,
+    DataCorruption, GroupBoundObjectError, ObjectNotFound, PageVersionNotFound,
+    RuntimeCloseError, RuntimeClosed, SnapshotClosed, SnapshotObjectMismatch,
+    StorageFailure, TransactionConflict,
 )
 from .metadata import Manifest, PageKey, PageMap, PageVersion, SegmentVersion
 from ..storage.metadata_store import (
@@ -180,6 +181,10 @@ class Runtime:
             if self._durability is not None:
                 self._durability.close()
             raise
+        if self._durability is not None:
+            # Pack compaction must journal the new locations before it removes
+            # the source pack, otherwise recovery can reference a deleted file.
+            self.disk_store.extent_recorder = self._record_durable_relocations
         self.page_store = PageStore(
             self.host_store,
             self.disk_store,
@@ -280,6 +285,69 @@ class Runtime:
             roots=((object_id, prepared.manifest_id),),
         )
 
+    def _validate_commit_baseline(self, object_id, base_manifest_id, *, new_object):
+        """Reject a stale Transaction before anything reaches the journal.
+
+        This runs under the commit lock immediately before the journal append, so
+        the root cannot change between the check and the in-memory publish. A
+        Transaction that loses a write race therefore fails without leaving a
+        Root record that recovery would replay as a successful commit.
+        """
+        if new_object:
+            if self._unpublished_roots.get(object_id) != base_manifest_id:
+                raise TransactionConflict(
+                    f"object {object_id} was published before this Transaction committed"
+                )
+            return
+        try:
+            record = self.object_store.get(object_id)
+        except ObjectNotFound as exc:
+            raise TransactionConflict(
+                f"object {object_id} was deleted after this Transaction began"
+            ) from exc
+        if record.published_manifest_id != base_manifest_id:
+            raise TransactionConflict(
+                "published Manifest changed after this Transaction began"
+            )
+
+    def _publish_prepared_root(
+        self, object_id, base_manifest_id, manifest_id, *, new_object
+    ) -> None:
+        """Switch the in-memory root after its Root record is durable."""
+        if new_object:
+            try:
+                self.object_store.create(ObjectRecord(object_id, manifest_id))
+            except ValueError as exc:
+                if self._durability is None:
+                    raise
+                raise self._fail_closed_after_journal(
+                    f"object {object_id}"
+                ) from exc
+            self._unpublished_roots.pop(object_id, None)
+            return
+        if not self.object_store.compare_and_swap_root(
+            object_id, base_manifest_id, manifest_id
+        ):
+            if self._durability is None:
+                raise TransactionConflict(
+                    "published Manifest changed after this Transaction began"
+                )
+            raise self._fail_closed_after_journal(f"object {object_id}")
+
+    def _fail_closed_after_journal(self, label: str) -> StorageFailure:
+        """Refuse further writes when a journaled root cannot be published.
+
+        The Root record is already durable, so deleting the candidate data would
+        leave recovery pointing at missing Pages. Reopening the Runtime and
+        replaying the journal is the only safe way forward.
+        """
+        if self._durability is not None:
+            self._durability.crashed = True
+        return StorageFailure(
+            f"{label}: durable commit was journaled but its visibility root could "
+            "not be published; reopen the Runtime to recover the committed state"
+        )
+
     def _durability_crashed(self) -> bool:
         return self._durability is not None and self._durability.crashed
 
@@ -290,9 +358,41 @@ class Runtime:
             self.disk_store, roots=((object_id, None),), fsync_data=False
         )
 
+    def _record_durable_drops(self, page_version_ids) -> None:
+        """Journal GC decisions before the backing files are deleted."""
+        if self._durability is None or not page_version_ids:
+            return
+        self._durability.record(
+            self.disk_store, drops=tuple(page_version_ids), fsync_data=False
+        )
+
+    def _record_durable_relocations(self, relocated) -> None:
+        """Journal new pack locations before the source pack is removed."""
+        if self._durability is None or not relocated:
+            return
+        self._durability.record(
+            self.disk_store,
+            page_locations=[
+                (self.page_version_store.get(page_version_id), storage)
+                for page_version_id, storage in relocated
+            ],
+            fsync_data=False,
+        )
+
     def _maybe_durable_checkpoint(self) -> None:
-        if self._durability is not None:
+        """Compact the journal after a commit without failing the commit itself.
+
+        The root is already published and journaled, so a checkpoint error must
+        not reach the caller as a commit failure. The storage is marked unusable
+        so the next write reports the degraded durable state instead of silently
+        retrying forever.
+        """
+        if self._durability is None or self._durability.crashed:
+            return
+        try:
             self._durability.maybe_checkpoint(self)
+        except Exception:
+            self._durability.crashed = True
 
     # -- groups ----------------------------------------------------------- #
 
@@ -336,18 +436,24 @@ class Runtime:
             self.group_store.put(record)
             bound = []
             try:
+                if self._durability is not None and not self._durability.crashed:
+                    # Journal before the in-memory binding: recovery derives the
+                    # object -> group mapping from the Group record itself.
+                    self._durability.record(
+                        self.disk_store, groups=(record,), fsync_data=False
+                    )
                 for object_id in object_ids:
                     self.object_store.bind_group(object_id, group_id)
                     bound.append(object_id)
-            except Exception:
+            except Exception as exc:
                 for object_id in bound:
                     self.object_store.bind_group(object_id, None)
                 self.group_store.delete(group_id)
-                raise
-            if self._durability is not None:
-                self._durability.record(
-                    self.disk_store, groups=(record,), fsync_data=False
-                )
+                if self._durability is None:
+                    raise
+                raise self._fail_closed_after_journal(
+                    f"group {group_id}"
+                ) from exc
         return GroupHandle(self, group_id)
 
     def open_group(self, group_id: str):
@@ -541,6 +647,16 @@ class Runtime:
                     roots=((object_id, manifest.manifest_id),),
                 )
             except Exception:
+                if self._durability_crashed():
+                    # The journal tail is unknown: deleting the data would make
+                    # recovery reference missing Pages. Keep everything and let
+                    # the restart replay what is actually durable.
+                    for page_version_id in created_page_version_ids:
+                        try:
+                            self.lifecycle.release_pending(page_version_id)
+                        except RuntimeError:
+                            continue
+                    raise
                 self.manifest_store.delete_manifest(manifest.manifest_id)
                 self.manifest_store.delete_segment(segment.segment_version_id)
                 for page_version_id in reversed(created_page_version_ids):
@@ -626,8 +742,11 @@ class Runtime:
                         f"object {object_id} belongs to group {record.group_id}; "
                         "use GroupHandle.delete() instead"
                     )
-                self.object_store.delete(object_id)
+                # Journal the removal first: a failed durable append must leave
+                # the live Runtime unchanged instead of reporting one outcome to
+                # the caller and another after a restart.
                 self._record_durable_delete(object_id)
+                self.object_store.delete(object_id)
             if handle is not None:
                 handle.close()
             return self.collect_garbage()
@@ -790,6 +909,7 @@ class Runtime:
 
             page_versions_reclaimed = 0
             page_versions_deferred = 0
+            candidates = []
             for page_version in self.page_version_store.all():
                 page_version_id = page_version.page_version_id
                 if page_version_id in retained_page_version_ids:
@@ -811,7 +931,13 @@ class Runtime:
                     except PageVersionNotFound:
                         continue
                     self.lifecycle.register_page_version(page_version_id)
+                candidates.append(page_version_id)
 
+            # The journal must forget these PageVersions before their backing
+            # data disappears, or a recovery would validate a deleted file.
+            self._record_durable_drops(candidates)
+
+            for page_version_id in candidates:
                 def reclaim(version_id=page_version_id):
                     self.page_store.discard_page_version(version_id)
                     self.page_version_store.delete(version_id)

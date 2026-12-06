@@ -1,15 +1,21 @@
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from gmmr import (
     LayoutDescriptor, MatrixDescriptor, Runtime, StorageConfig, StorageInUse,
 )
-from gmmr.errors import DataCorruption
+from gmmr.errors import DataCorruption, StorageFailure, TransactionConflict
+from gmmr.storage.durability import (
+    SCHEMA_VERSION, DurabilityManager, Journal, _canonical, _read_journal,
+)
 
 
 def descriptor(shape=(4, 4), page_shape=(2, 2), dtype="float32"):
@@ -36,6 +42,12 @@ class CrashOnce:
         if self.point == point:
             self.point = None
             raise InjectedCrash(point)
+
+
+def crash_close(runtime):
+    """Stop using durable storage without writing the close-time checkpoint."""
+    runtime._durability.crashed = True
+    runtime.close()
 
 
 class DurabilityTestCase(unittest.TestCase):
@@ -242,6 +254,356 @@ class CrashRecoveryTests(DurabilityTestCase):
             handles[0].read(), np.full((4, 4), 7.0, np.float32)
         )
         runtime.close()
+
+
+class JournalRepairTests(DurabilityTestCase):
+    def journal_scan(self):
+        """Scan the journal from the checkpoint's sequence, as recovery does."""
+        journal = self.store / "journal" / "log"
+        checkpoint = self.store / "state.json"
+        start_seq = 0
+        if checkpoint.is_file():
+            start_seq = int(json.loads(checkpoint.read_text(encoding="utf-8"))["last_seq"])
+        return journal, _read_journal(journal, start_seq=start_seq)
+
+    def corrupt_tail(self):
+        """Leave a journal whose last record is truncated; return its object id."""
+        crash = CrashOnce()
+        runtime = self.open_runtime()
+        object_id = self.matrix(runtime, fill=0.0).object_id
+        runtime.close()
+
+        runtime = self.open_runtime(
+            storage=StorageConfig(directory=self.store, durable=True, fault_hook=crash)
+        )
+        crash.point = "after_journal_fsync"
+        with self.assertRaises(InjectedCrash):
+            with runtime.open_matrix(object_id).begin_transaction() as transaction:
+                transaction.overwrite(np.ones((4, 4), dtype=np.float32))
+                transaction.commit()
+        runtime.close()
+
+        journal = self.store / "journal" / "log"
+        payload = journal.read_bytes()
+        journal.write_bytes(payload[:-8])
+        self.assertEqual(self.journal_scan()[1].discarded, 1)
+        return object_id
+
+    def test_corrupt_tail_is_truncated_and_later_commits_replay(self):
+        object_id = self.corrupt_tail()
+        journal = self.store / "journal" / "log"
+        damaged_bytes = journal.stat().st_size
+
+        runtime = self.open_runtime()
+        self.assertEqual(runtime.recovery_report.discarded_records, 1)
+        # The damaged tail must be gone, otherwise every later append lands
+        # behind it and stays unreadable forever.
+        repaired = self.journal_scan()[1]
+        self.assertEqual(repaired.discarded, 0)
+        self.assertEqual(repaired.valid_bytes, repaired.total_bytes)
+        # The whole damaged line, not just the chopped bytes, must be gone.
+        self.assertEqual(
+            runtime._durability.truncated_journal_bytes,
+            damaged_bytes - repaired.total_bytes,
+        )
+        np.testing.assert_array_equal(
+            runtime.open_matrix(object_id).read(), np.zeros((4, 4), np.float32)
+        )
+
+        with runtime.open_matrix(object_id).begin_transaction() as transaction:
+            transaction.overwrite(np.full((4, 4), 4.0, dtype=np.float32))
+            transaction.commit()
+        crash_close(runtime)
+
+        runtime = self.open_runtime()
+        self.assertEqual(runtime.recovery_report.discarded_records, 0)
+        np.testing.assert_array_equal(
+            runtime.open_matrix(object_id).read(), np.full((4, 4), 4.0, np.float32)
+        )
+        runtime.close()
+
+    def test_failed_truncation_refuses_to_open_for_writes(self):
+        self.corrupt_tail()
+        journal = self.store / "journal" / "log"
+        damaged_bytes = journal.stat().st_size
+
+        with mock.patch.object(
+            Journal, "truncate", side_effect=StorageFailure("truncate failed")
+        ):
+            with self.assertRaises(StorageFailure):
+                self.open_runtime()
+        # Refusing to open must not append anything or leak the directory lock.
+        self.assertEqual(journal.stat().st_size, damaged_bytes)
+        runtime = self.open_runtime()
+        self.assertEqual(runtime.recovery_report.discarded_records, 1)
+        runtime.close()
+
+    def test_conflict_fails_before_the_root_record_is_journaled(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=1.0)
+        object_id = handle.object_id
+
+        winner = handle.begin_transaction()
+        loser = handle.begin_transaction()
+        winner.overwrite(np.full((4, 4), 2.0, dtype=np.float32))
+        published = winner.commit()
+        loser.overwrite(np.full((4, 4), 3.0, dtype=np.float32))
+        with self.assertRaises(TransactionConflict):
+            loser.commit()
+
+        scan = _read_journal(self.store / "journal" / "log", start_seq=0)
+        roots = [body for _, kind, body in scan.records if kind == "root"]
+        self.assertEqual(len(roots), 2)  # creation plus the winning commit
+        self.assertEqual(roots[-1]["manifest_id"], published.manifest_id)
+
+        crash_close(runtime)
+        runtime = self.open_runtime()
+        np.testing.assert_array_equal(
+            runtime.open_matrix(object_id).read(), np.full((4, 4), 2.0, np.float32)
+        )
+        runtime.close()
+
+
+class CheckpointIntegrityTests(DurabilityTestCase):
+    def test_garbled_checkpoint_fails_closed(self):
+        runtime = self.open_runtime()
+        self.matrix(runtime, fill=2.0)
+        runtime.close()
+
+        path = self.store / "state.json"
+        self.assertTrue(path.is_file())
+        path.write_bytes(path.read_bytes()[:64])
+
+        with self.assertRaises(DataCorruption) as caught:
+            self.open_runtime()
+        self.assertIn("checkpoint", str(caught.exception))
+
+    def test_checkpoint_crc_mismatch_fails_closed(self):
+        runtime = self.open_runtime()
+        self.matrix(runtime)
+        runtime.close()
+
+        path = self.store / "state.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["last_seq"] = int(payload["last_seq"]) + 1  # edit without re-signing
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+        with self.assertRaises(DataCorruption) as caught:
+            self.open_runtime()
+        self.assertIn("checkpoint", str(caught.exception))
+
+    def test_unsupported_checkpoint_schema_fails_closed(self):
+        runtime = self.open_runtime()
+        self.matrix(runtime)
+        runtime.close()
+
+        path = self.store / "state.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.pop("crc")
+        payload["schema"] = SCHEMA_VERSION + 1
+        payload["crc"] = sha256(_canonical(payload)).hexdigest()
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+        with self.assertRaises(DataCorruption) as caught:
+            self.open_runtime()
+        self.assertIn("schema", str(caught.exception))
+
+
+class PackFsyncTests(unittest.TestCase):
+    def test_sealing_a_durable_pack_fsyncs_its_payload(self):
+        from gmmr.storage.storage import DiskStore
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            store = DiskStore(
+                pages_directory=Path(directory) / "pages",
+                packs_directory=Path(directory) / "packs",
+                durable=True,
+            )
+            try:
+                pack = store.new_pack()
+                store.append_to_pack(pack, np.ones((2, 2), dtype=np.float32))
+                with mock.patch("gmmr.storage.storage.os.fsync") as fsync:
+                    store.seal_pack(pack)
+                fsync.assert_called_once()
+            finally:
+                store.close()
+
+
+class GarbageCollectionDurabilityTests(DurabilityTestCase):
+    def test_gc_then_crash_recovers_without_dangling_pages(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=0.0)
+        object_id = handle.object_id
+        with handle.begin_transaction() as transaction:
+            transaction.overwrite(np.full((4, 4), 6.0, dtype=np.float32))
+            transaction.commit()
+
+        report = runtime.collect_garbage()
+        self.assertGreaterEqual(report.page_versions_reclaimed, 4)
+        crash_close(runtime)
+
+        runtime = self.open_runtime()
+        self.assertEqual(runtime.recovery_report.discarded_records, 0)
+        np.testing.assert_array_equal(
+            runtime.open_matrix(object_id).read(), np.full((4, 4), 6.0, np.float32)
+        )
+        runtime.close()
+
+    def test_compaction_then_crash_recovers_relocated_pages(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=0.0)
+        object_id = handle.object_id
+        # Rewriting the same Pages in one Transaction leaves dead extents in its
+        # pack, which is exactly what compaction rewrites and deletes.
+        with handle.begin_transaction() as transaction:
+            for value in (1.0, 2.0, 3.0):
+                transaction.overwrite(np.full((4, 4), value, dtype=np.float32))
+            transaction.commit()
+
+        compacted, reclaimed, _ = runtime.disk_store.compact(
+            min_dead_ratio=0.0, min_dead_bytes=1
+        )
+        self.assertGreaterEqual(compacted, 1)
+        self.assertGreater(reclaimed, 0)
+        crash_close(runtime)
+
+        runtime = self.open_runtime()
+        np.testing.assert_array_equal(
+            runtime.open_matrix(object_id).read(), np.full((4, 4), 3.0, np.float32)
+        )
+        runtime.close()
+
+
+class RootOperationOrderingTests(DurabilityTestCase):
+    def test_failed_delete_append_keeps_the_object(self):
+        crash = CrashOnce()
+        runtime = self.open_runtime(
+            storage=StorageConfig(directory=self.store, durable=True, fault_hook=crash)
+        )
+        handle = self.matrix(runtime, fill=1.0)
+        object_id = handle.object_id
+
+        crash.point = "before_journal_write"
+        with self.assertRaises(InjectedCrash):
+            runtime.delete_matrix(handle)
+
+        # The failed append must leave the live Runtime unchanged.
+        np.testing.assert_array_equal(
+            runtime.open_matrix(object_id).read(), np.full((4, 4), 1.0, np.float32)
+        )
+        crash_close(runtime)
+
+        runtime = self.open_runtime()
+        np.testing.assert_array_equal(
+            runtime.open_matrix(object_id).read(), np.full((4, 4), 1.0, np.float32)
+        )
+        runtime.close()
+
+    def test_failed_group_delete_append_keeps_the_group(self):
+        crash = CrashOnce()
+        runtime = self.open_runtime(
+            storage=StorageConfig(directory=self.store, durable=True, fault_hook=crash)
+        )
+        a = self.matrix(runtime, fill=0.0)
+        b = self.matrix(runtime, fill=1.0)
+        group = runtime.begin_group([a, b])
+        group_id = group.group_id
+
+        crash.point = "before_journal_write"
+        with self.assertRaises(InjectedCrash):
+            group.delete()
+
+        record = runtime.group_store.get(group_id)
+        self.assertEqual(tuple(record.members), (a.object_id, b.object_id))
+        self.assertTrue(all(record.members.values()))
+        np.testing.assert_array_equal(a.read(), np.zeros((4, 4), np.float32))
+        crash_close(runtime)
+
+        runtime = self.open_runtime()
+        self.assertIn(group_id, [item.group_id for item in runtime.group_store.all()])
+        np.testing.assert_array_equal(
+            runtime.open_matrix(a.object_id).read(), np.zeros((4, 4), np.float32)
+        )
+        runtime.close()
+
+
+class CheckpointFailureTests(DurabilityTestCase):
+    def test_commit_survives_checkpoint_failure(self):
+        runtime = self.open_runtime(
+            storage=StorageConfig(
+                directory=self.store, durable=True, checkpoint_bytes=0
+            )
+        )
+        handle = self.matrix(runtime, fill=1.0)
+        object_id = handle.object_id
+
+        with mock.patch.object(
+            DurabilityManager, "checkpoint", side_effect=OSError("disk full")
+        ):
+            with handle.begin_transaction() as transaction:
+                transaction.overwrite(np.full((4, 4), 2.0, dtype=np.float32))
+                result = transaction.commit()
+
+        self.assertTrue(result.committed)
+        self.assertTrue(runtime._durability.crashed)
+        np.testing.assert_array_equal(
+            handle.read(), np.full((4, 4), 2.0, np.float32)
+        )
+        runtime.close()
+
+        # The commit is durable in the journal even though the checkpoint failed.
+        runtime = self.open_runtime()
+        np.testing.assert_array_equal(
+            runtime.open_matrix(object_id).read(), np.full((4, 4), 2.0, np.float32)
+        )
+        runtime.close()
+
+    def test_group_commit_cannot_be_rolled_back_after_publish(self):
+        runtime = self.open_runtime(
+            storage=StorageConfig(
+                directory=self.store, durable=True, checkpoint_bytes=0
+            )
+        )
+        a = self.matrix(runtime, fill=0.0)
+        b = self.matrix(runtime, fill=1.0)
+        group = runtime.begin_group([a, b])
+        staged = group.transaction(a)
+        staged.overwrite(np.full((4, 4), 5.0, dtype=np.float32))
+        staged.commit()
+
+        with mock.patch.object(
+            DurabilityManager, "checkpoint", side_effect=OSError("disk full")
+        ):
+            result = group.commit()
+
+        self.assertEqual(result.generation, 1)
+        group.rollback()
+        np.testing.assert_array_equal(
+            a.read(), np.full((4, 4), 5.0, np.float32)
+        )
+        np.testing.assert_array_equal(
+            b.read(), np.full((4, 4), 1.0, np.float32)
+        )
+        runtime.close()
+
+
+class JournalSequenceTests(DurabilityTestCase):
+    def test_missing_checkpoint_with_partial_journal_fails_closed(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=1.0)
+        object_id = handle.object_id
+        runtime.close()  # checkpoint covers the creation
+
+        runtime = self.open_runtime()
+        with runtime.open_matrix(object_id).begin_transaction() as transaction:
+            transaction.overwrite(np.full((4, 4), 2.0, dtype=np.float32))
+            transaction.commit()
+        crash_close(runtime)
+
+        (self.store / "state.json").unlink()
+        with self.assertRaises(DataCorruption) as caught:
+            self.open_runtime()
+        self.assertIn("sequence", str(caught.exception))
 
 
 if __name__ == "__main__":

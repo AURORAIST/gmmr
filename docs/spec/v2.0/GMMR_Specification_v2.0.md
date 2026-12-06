@@ -433,9 +433,11 @@ DEFERRED：仍有活跃 lease 或 Event；记录 reclaim_callback，最后一次
 | 项 | 契约 |
 |---|---|
 | 目录布局 | 一个存储目录包含 journal 文件、`state.json` 检查点与数据 pack；目录带单写者锁，第二个写者得到 `StorageInUse` |
-| 落盘顺序 | 先写候选数据并 fsync，再追加 journal 记录（含 CRC），最后原子替换根 |
-| 检查点 | 记录数超过阈值时压缩 journal 为 `state.json`；压缩中崩溃时以 journal 为准重放 |
-| 恢复 | 只重放已提交记录；尾部不完整记录直接丢弃并计入 `RecoveryReport`；未被任何记录引用的数据文件按孤儿删除 |
+| 落盘顺序 | 提交锁内先复核事务基线（不一致即在写 journal 前拒绝），再写候选数据并 fsync（封包时同样 fsync，不能只覆盖仍打开的 writer），然后追加 journal 记录（含 CRC），最后原子切换内存根；失败事务不得留下可被恢复解释为已提交的根记录 |
+| 检查点 | 记录数超过阈值时压缩 journal 为 `state.json`；压缩中崩溃时以 journal 为准重放；`state.json` 缺失、损坏与版本不兼容是三种不同状态，损坏或版本不兼容必须拒绝打开；提交之后的检查点失败不得让调用方认为提交失败，但必须把存储标记为不可继续写 |
+| 恢复 | 只重放已提交记录，且首条重放记录必须紧接检查点序号，出现缺口即拒绝打开；尾部不完整或 CRC 失败的记录丢弃后必须把 journal 截断到最后一个有效记录的字节偏移（截断失败即 fail-closed），否则后续提交会被永久埋在损坏尾部之后；未被任何记录引用的数据文件按孤儿删除 |
+| GC 与压缩 | 删除 PageVersion 之前必须先写 `drop` 记录；pack 压缩必须在新 pack fsync 之后、删除旧 pack 之前写新的 `page` 位置记录；任何情况下 journal 都不得指向已删除的文件 |
+| 根操作顺序 | `delete_matrix()`、`begin_group()`、`GroupHandle.delete()` 一律先写 journal 再改内存，避免"调用方看到失败、重启后却成功"的双重结果 |
 | 失败闭合 | 被引用的数据文件缺失或校验失败时抛 `StorageFailure`，不得静默重建 |
 | 崩溃注入 | `fault_hook` 允许在 `before_journal_write`、`after_journal_fsync` 两处注入中断，两个注入点都必须有恢复用例 |
 | 单写者 | 不承诺多进程并发写；跨机复制不在范围内 |
@@ -448,9 +450,10 @@ DEFERRED：仍有活跃 lease 或 Event；记录 reclaim_callback，最后一次
 
 1. `Runtime.begin_group(handles)` 返回 `GroupHandle`；成员事务提交时冻结各自对象根，不立即发布。
 2. `GroupTransaction.commit()` 用一个 CAS 发布全部成员的 `GroupRecord`：要么所有成员可见，要么一个都不可见。
-3. 组根是 GC 的一等根；`GroupSnapshot` 在组根上提供跨成员的稳定读视图。
-4. 组内冲突（任一成员基线变化）必须整体失败并整体回滚，不得留下半发布状态。
+3. 组根是 GC 的一等根；`GroupSnapshot` 在组根上提供跨成员的稳定读视图，`snapshot_for(object_id)` 返回该成员的冻结 Snapshot 供 `MemoryHandle.read(snapshot=...)` 使用。
+4. 组内冲突（任一成员基线变化）必须整体失败并整体回滚，不得留下半发布状态；组根一经发布，任何后续 `rollback()` 都不得再回收已发布的 PageVersion 与 Manifest。
 5. 组提交与单对象提交共享同一把元数据锁；单写者假设与 §8.4 相同。
+6. `GroupRecord` 是真正不可变的：`members` 是只读映射，修改只能通过组 CAS 产生新记录。
 
 ### 8.7 数据传输与压缩
 

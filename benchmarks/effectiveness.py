@@ -20,6 +20,7 @@ Usage::
 
     python -m benchmarks.effectiveness --sizes 1024,2048 --device cpu
     python -m benchmarks.effectiveness --sizes 4096 --device cuda:0 --pool-mib 1024
+    python -m benchmarks.effectiveness --sizes 512 --workload update-loop --steps 5
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from statistics import median
 from time import perf_counter
 
 import numpy as np
@@ -93,6 +95,20 @@ def _peak_cuda_bytes():
     return int(torch.cuda.max_memory_allocated(0))
 
 
+def _step_stats(seconds):
+    """Summarise per-step durations (seconds) in milliseconds."""
+    millis = [value * 1000.0 for value in seconds]
+    if not millis:
+        return None
+    return {
+        "count": len(millis),
+        "min_ms": round(min(millis), 3),
+        "median_ms": round(median(millis), 3),
+        "max_ms": round(max(millis), 3),
+        "total_ms": round(sum(millis), 3),
+    }
+
+
 def _page_chunks(descriptor):
     """Yield one page-sized array per logical Page: never a full matrix."""
     for coordinate in itertools.product(*[range(n) for n in descriptor.page_grid]):
@@ -111,7 +127,7 @@ def _budget(device_mib, host_mib, logical_bytes, page_count):
     )
 
 
-def _run_gmmr(size_mib, device, pool_mib, host_mib, page_side, workload):
+def _run_gmmr(size_mib, device, pool_mib, host_mib, page_side, workload, steps):
     shape = _shape_for(size_mib, page_side)
     logical_bytes = int(shape[0] * shape[1] * 4)
     page_count = (shape[0] // page_side) * (shape[1] // page_side)
@@ -130,21 +146,43 @@ def _run_gmmr(size_mib, device, pool_mib, host_mib, page_side, workload):
         handle = runtime.create_matrix(descriptor, chunks=_page_chunks(descriptor))
         detail["create_seconds"] = round(perf_counter() - started, 3)
 
-        if workload in ("map", "reduce"):
+        if workload == "map":
             started = perf_counter()
-            if workload == "map":
-                result = runtime.map(gmmr.AffineOperation(2.0, 1.0), handle)
-                detail["map_seconds"] = round(perf_counter() - started, 3)
-                report = result.report
-                sample = result.handle.read(gmmr.Region((0, 0), (2, 2)))
-                detail["sample_matches_expected"] = bool(np.allclose(sample, 3.0))
-            else:
-                reduction = runtime.reduce(handle)
-                detail["reduce_seconds"] = round(perf_counter() - started, 3)
-                detail["reduction_matches_area"] = bool(
-                    np.isclose(reduction.value, float(shape[0] * shape[1]), rtol=1e-6)
+            result = runtime.map(gmmr.AffineOperation(2.0, 1.0), handle)
+            detail["map_seconds"] = round(perf_counter() - started, 3)
+            report = result.report
+            sample = result.handle.read(gmmr.Region((0, 0), (2, 2)))
+            detail["sample_matches_expected"] = bool(np.allclose(sample, 3.0))
+            detail["tiles_processed"] = report.tiles_processed
+            detail["peak_pool_bytes"] = report.peak_pool_allocated_bytes
+        elif workload == "reduce":
+            started = perf_counter()
+            reduction = runtime.reduce(handle)
+            detail["reduce_seconds"] = round(perf_counter() - started, 3)
+            detail["reduction_matches_area"] = bool(
+                np.isclose(reduction.value, float(shape[0] * shape[1]), rtol=1e-6)
+            )
+            report = reduction.report
+            detail["tiles_processed"] = report.tiles_processed
+            detail["peak_pool_bytes"] = report.peak_pool_allocated_bytes
+        elif workload == "update-loop":
+            step_seconds = []
+            report = None
+            for _ in range(steps):
+                step_started = perf_counter()
+                result = runtime.map(
+                    gmmr.AffineOperation(2.0, 1.0), handle, destination=handle
                 )
-                report = reduction.report
+                step_seconds.append(perf_counter() - step_started)
+                handle = result.handle
+                report = result.report
+            expected = float(2 ** (steps + 1) - 1)
+            sample = handle.read(gmmr.Region((0, 0), (2, 2)))
+            detail["steps"] = steps
+            detail["step_seconds"] = [round(value, 4) for value in step_seconds]
+            detail["per_step_ms"] = _step_stats(step_seconds)
+            detail["update_seconds"] = round(sum(step_seconds), 3)
+            detail["sample_matches_expected"] = bool(np.allclose(sample, expected))
             detail["tiles_processed"] = report.tiles_processed
             detail["peak_pool_bytes"] = report.peak_pool_allocated_bytes
 
@@ -169,7 +207,8 @@ def _run_gmmr(size_mib, device, pool_mib, host_mib, page_side, workload):
     total_seconds = round(
         detail["create_seconds"]
         + detail.get("map_seconds", 0.0)
-        + detail.get("reduce_seconds", 0.0),
+        + detail.get("reduce_seconds", 0.0)
+        + detail.get("update_seconds", 0.0),
         3,
     )
     return {
@@ -187,13 +226,28 @@ def _run_gmmr(size_mib, device, pool_mib, host_mib, page_side, workload):
     }
 
 
-def _run_numpy(size_mib, page_side):
+def _run_numpy(size_mib, page_side, workload, steps):
     shape = _shape_for(size_mib, page_side)
     logical_bytes = int(shape[0] * shape[1] * 4)
+    detail = {}
     started = perf_counter()
     try:
         data = np.full(shape, 1.0, dtype=np.float32)
-        total = float(data.sum(dtype=np.float64))
+        detail["create_seconds"] = round(perf_counter() - started, 3)
+        if workload == "update-loop":
+            step_seconds = []
+            for _ in range(steps):
+                step_started = perf_counter()
+                np.multiply(data, 2.0, out=data)
+                np.add(data, 1.0, out=data)
+                step_seconds.append(perf_counter() - step_started)
+            detail["steps"] = steps
+            detail["step_seconds"] = [round(value, 4) for value in step_seconds]
+            detail["per_step_ms"] = _step_stats(step_seconds)
+            detail["update_seconds"] = round(sum(step_seconds), 3)
+            total = float(data[0, 0])
+        else:
+            total = float(data.sum(dtype=np.float64))
         seconds = perf_counter() - started
         del data
     except MemoryError:
@@ -209,6 +263,7 @@ def _run_numpy(size_mib, page_side):
             "peak_cuda_mib": None,
             "detail": {"note": "one full host allocation; MemoryError is the expected outcome past RAM"},
         }
+    detail["sum"] = total
     return {
         "engine": "numpy",
         "size_mib": size_mib,
@@ -219,14 +274,17 @@ def _run_numpy(size_mib, page_side):
         "peak_rss_mib": _mib(_peak_rss_bytes()),
         "peak_device_pool_mib": None,
         "peak_cuda_mib": None,
-        "detail": {"sum": total},
+        "detail": detail,
     }
 
 
-def _run_memmap(size_mib, page_side):
+def _run_memmap(size_mib, page_side, workload, steps):
     shape = _shape_for(size_mib, page_side)
     logical_bytes = int(shape[0] * shape[1] * 4)
     rows = max(1, (256 * MIB) // (shape[1] * 4))
+    detail = {
+        "note": "file-backed pages are reclaimable file cache, not guaranteed-resident memory",
+    }
     started = perf_counter()
     total = 0.0
     with tempfile.TemporaryDirectory() as directory:
@@ -237,9 +295,27 @@ def _run_memmap(size_mib, page_side):
                 block = np.full((min(rows, shape[0] - start), shape[1]), 1.0, np.float32)
                 matrix[start:start + block.shape[0]] = block
                 total += float(block.sum(dtype=np.float64))
+            detail["create_seconds"] = round(perf_counter() - started, 3)
+            if workload == "update-loop":
+                step_seconds = []
+                for _ in range(steps):
+                    step_started = perf_counter()
+                    for start in range(0, shape[0], rows):
+                        block = matrix[start:start + rows]
+                        np.multiply(block, 2.0, out=block)
+                        np.add(block, 1.0, out=block)
+                        del block  # release the mapping view before temp cleanup
+                    matrix.flush()
+                    step_seconds.append(perf_counter() - step_started)
+                detail["steps"] = steps
+                detail["step_seconds"] = [round(value, 4) for value in step_seconds]
+                detail["per_step_ms"] = _step_stats(step_seconds)
+                detail["update_seconds"] = round(sum(step_seconds), 3)
+                detail["sample"] = float(matrix[0, 0])
             matrix.flush()
         finally:
             del matrix
+    detail["sum"] = total
     return {
         "engine": "memmap",
         "size_mib": size_mib,
@@ -250,10 +326,7 @@ def _run_memmap(size_mib, page_side):
         "peak_rss_mib": _mib(_peak_rss_bytes()),
         "peak_device_pool_mib": None,
         "peak_cuda_mib": None,
-        "detail": {
-            "sum": total,
-            "note": "file-backed pages are reclaimable cache, not guaranteed-resident memory",
-        },
+        "detail": detail,
     }
 
 
@@ -274,7 +347,7 @@ def _empty(size_mib, shape, logical_bytes, engine, status, **extra):
     return payload
 
 
-def _run_torch(size_mib, page_side, device="cpu"):
+def _run_torch(size_mib, page_side, device="cpu", workload="map", steps=5):
     """One full device tensor: the unbounded GPU reference the pool competes with."""
     shape = _shape_for(size_mib, page_side)
     logical_bytes = int(shape[0] * shape[1] * 4)
@@ -293,9 +366,26 @@ def _run_torch(size_mib, page_side, device="cpu"):
     started = perf_counter()
     try:
         tensor = torch.ones(shape, dtype=torch.float32, device=device)
-        total = float(tensor.sum().item())
-        if wants_cuda:
-            torch.cuda.synchronize(torch.device(device))
+        detail = {"device": device}
+        if workload == "update-loop":
+            step_seconds = []
+            for _ in range(steps):
+                step_started = perf_counter()
+                tensor.mul_(2.0).add_(1.0)
+                if wants_cuda:
+                    torch.cuda.synchronize(torch.device(device))
+                step_seconds.append(perf_counter() - step_started)
+            total = float(tensor[0, 0].item())
+            detail["steps"] = steps
+            detail["step_seconds"] = [round(value, 4) for value in step_seconds]
+            detail["per_step_ms"] = _step_stats(step_seconds)
+            detail["update_seconds"] = round(sum(step_seconds), 3)
+            detail["sample"] = total
+        else:
+            total = float(tensor.sum().item())
+            if wants_cuda:
+                torch.cuda.synchronize(torch.device(device))
+            detail["sum"] = total
         seconds = round(perf_counter() - started, 3)
         peak_cuda = _peak_cuda_bytes() if wants_cuda else None
         del tensor
@@ -317,7 +407,7 @@ def _run_torch(size_mib, page_side, device="cpu"):
         "peak_rss_mib": _mib(_peak_rss_bytes()),
         "peak_device_pool_mib": None,
         "peak_cuda_mib": _mib(peak_cuda),
-        "detail": {"sum": total, "device": device},
+        "detail": detail,
     }
 
 
@@ -327,11 +417,12 @@ ENGINES = ("gmmr", "numpy", "memmap", "torch")
 def _measure(args) -> dict:
     if args.engine == "gmmr":
         return _run_gmmr(args.size_mib, args.device, args.pool_mib, args.host_mib,
-                         args.page_side, args.workload)
+                         args.page_side, args.workload, args.steps)
     if args.engine == "torch":
-        return _run_torch(args.size_mib, args.page_side, args.device)
+        return _run_torch(args.size_mib, args.page_side, args.device,
+                          args.workload, args.steps)
     return {"numpy": _run_numpy, "memmap": _run_memmap}[args.engine](
-        args.size_mib, args.page_side
+        args.size_mib, args.page_side, args.workload, args.steps
     )
 
 
@@ -342,7 +433,7 @@ def _spawn(args, engine, size_mib, directory: Path) -> dict:
         "--engine", engine, "--size-mib", str(size_mib), "--device", args.device,
         "--pool-mib", str(args.pool_mib), "--host-mib", str(args.host_mib),
         "--page-side", str(args.page_side), "--workload", args.workload,
-        "--out", str(out_path),
+        "--steps", str(args.steps), "--out", str(out_path),
     ]
     started = perf_counter()
     try:
@@ -413,7 +504,10 @@ def main(argv=None) -> int:
     parser.add_argument("--pool-mib", type=int, default=256)
     parser.add_argument("--host-mib", type=int, default=256)
     parser.add_argument("--page-side", type=int, default=PAGE_SIDE)
-    parser.add_argument("--workload", choices=("create", "map", "reduce"), default="map")
+    parser.add_argument("--workload", choices=("create", "map", "reduce", "update-loop"),
+                        default="map")
+    parser.add_argument("--steps", type=int, default=5,
+                        help="number of in-place updates for --workload update-loop")
     parser.add_argument("--baseline-limit-mib", type=int, default=2048,
                         help="skip baselines above this size (0 disables the limit)")
     parser.add_argument("--timeout", type=float, default=3600.0)
@@ -467,6 +561,7 @@ def main(argv=None) -> int:
             "host_mib": args.host_mib,
             "page_side": args.page_side,
             "workload": args.workload,
+            "steps": args.steps,
             "sizes_mib": sizes,
             "engines": engines,
         },

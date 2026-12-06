@@ -10,10 +10,8 @@ from .._internal import check_metadata_room, host_window
 from .descriptor import MatrixDescriptor
 from ..errors import (
     DataCorruption, ResourceBudgetExceeded, SnapshotClosed, StreamingPlanError,
-    TransactionConflict,
 )
 from .metadata import Manifest, PageKey, PageMap, PageVersion, SegmentVersion
-from ..storage.metadata_store import ObjectRecord
 from .page_resolver import PageResolver
 from .region import Region
 from ..storage.storage import content_checksum
@@ -631,19 +629,22 @@ class Transaction:
         prepared = None
         try:
             prepared = self._prepare_versions()
-            # Data fsync and journal append happen before any visibility change.
+            # Durable commit protocol, in this order:
+            #   1. re-validate the baseline (still under the commit lock),
+            #   2. fsync candidate data, then append page/segment/manifest/root
+            #      records to the journal — the durable commit point,
+            #   3. switch the visibility root in memory.
+            # Validating first means a Transaction that lost a write race fails
+            # before the journal records its Root: no recoverable trace, no
+            # candidate Pages deleted underneath a Root that claims them.
+            self.runtime._validate_commit_baseline(
+                self.object_id, self.base_manifest.manifest_id, new_object=new_object,
+            )
             self.runtime._record_durable_commit(prepared, self.object_id)
-            if new_object:
-                self.runtime.object_store.create(
-                    ObjectRecord(self.object_id, prepared.manifest_id)
-                )
-                del self.runtime._unpublished_roots[self.object_id]
-            elif not self.runtime.object_store.compare_and_swap_root(
-                self.object_id, self.base_manifest.manifest_id, prepared.manifest_id,
-            ):
-                raise TransactionConflict(
-                    "published Manifest changed after this Transaction began"
-                )
+            self.runtime._publish_prepared_root(
+                self.object_id, self.base_manifest.manifest_id,
+                prepared.manifest_id, new_object=new_object,
+            )
         except Exception:
             if self.runtime._durability_crashed():
                 # A simulated crash leaves on-disk state exactly as it was.
