@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from math import prod
 from types import MappingProxyType
 
-from ..core.managed import execute_map, execute_reduce
+from .._internal import check_metadata_room, check_storage_room, host_window
+from ..core.managed import execute_map, execute_reduce, validate_native_budget
+from ..execution.streaming import StreamingExecutor
 from .footprint import BatchBindings, VersionAwareCostModel
 from .task import BatchSpec
 from .vabp import PlanReport, VABPPlanner
