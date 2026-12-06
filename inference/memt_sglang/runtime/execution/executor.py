@@ -44,6 +44,11 @@ class MemoryRuntime:
         self.pool = pool
         if not isinstance(pool, PagedStatePool):
             raise TypeError("MemoryRuntime requires a paged state backend")
+        if getattr(pool, "external_storage", False):
+            raise RuntimeError(
+                "External state storage is not wired into MemoryRuntime yet; "
+                "use the R1 backend integration path rather than MatrixPoolBridge"
+            )
         self.host_pool = host_pool
         # Optional per-tenant admission gate; ``None`` keeps single-tenant mode.
         self.tenancy = tenancy
