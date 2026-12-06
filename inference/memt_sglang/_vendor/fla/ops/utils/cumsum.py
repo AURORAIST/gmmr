@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 提供定长和变长序列的分块累加内核，MemT 用它计算每个写入块中的累计衰减。
+
 import torch
 import triton
 import triton.language as tl

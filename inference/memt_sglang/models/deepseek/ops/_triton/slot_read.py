@@ -1,3 +1,5 @@
+# 将按槽提取和 FP32 到 BF16 的转换融合在一个 GPU 内核中。
+
 """Fused slot gather and FP32-to-BF16 conversion; slots are runtime validated."""
 
 import torch

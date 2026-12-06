@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 利用块内求解结果重算 GDN-2 的 WY 操作数，提供后续状态递推所需的写入变换。
+
 # WY-representation recompute for GDN-2.
 #
 # Given the solved chunk inverse ``A = (I + tril(T,-1))^{-1}``, this kernel

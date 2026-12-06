@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 探测 PyTorch/Triton 后端和设备能力，例如 GPU 的计算单元数量及共享内存上限。
+
 import contextlib
 import functools
 import logging

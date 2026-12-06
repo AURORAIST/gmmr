@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 从环境变量读取 FLA 的 CI 和缓存开关，以及张量缓存容量。
+
 import os
 
 FLA_CI_ENV = os.getenv("FLA_CI_ENV") == "1"

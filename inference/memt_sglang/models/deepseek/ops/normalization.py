@@ -1,3 +1,5 @@
+# 提供 Flash 的 L2 归一化函数，供编译后的记忆 Q/K 预处理使用。
+
 """L2 normalization used by DeepSeek's compiled Q/K preparation."""
 
 import torch

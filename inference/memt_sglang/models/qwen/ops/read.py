@@ -1,3 +1,5 @@
+# 准备读出张量并启动 Triton 查询内核，按分块计划从各会话的固定快照计算读出。
+
 """Launch the tiled snapshot reader for packed Qwen memory queries."""
 
 import torch

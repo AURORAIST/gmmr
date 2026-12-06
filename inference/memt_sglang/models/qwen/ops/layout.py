@@ -1,3 +1,5 @@
+# 建立提交计算使用的块计划，将 token 范围映射到对应的写入块和读取快照。
+
 """Tile write events and map tokens to per-sample read snapshots."""
 
 from dataclasses import dataclass

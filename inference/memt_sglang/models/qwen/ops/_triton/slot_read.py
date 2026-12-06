@@ -1,3 +1,5 @@
+# 在读取 GPU 内核内按槽号查找会话状态，支持屏蔽填充行。
+
 """Public Nano reader math with query-only slot indirection.
 
 Keep the original read.py unchanged for public packed()/commit execution.
@@ -40,11 +42,19 @@ def _slot_read_fwd_kernel(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    PAGED: tl.constexpr = False,
 ):
     """Accumulate each token tile against its assigned snapshot."""
     i_c, i_h, i_v = tl.program_id(0).to(tl.int64), tl.program_id(1), tl.program_id(2)
     i_block = tl.load(chunk_block_ids + i_c).to(tl.int64)
-    i_block = tl.load(state_slots + i_block).to(tl.int64)
+    if PAGED:
+        address = tl.load(state_slots + i_block * H + i_h)
+        state_base = address.to(tl.pointer_type(tl.float32))
+        valid = address != 0
+    else:
+        i_block = tl.load(state_slots + i_block).to(tl.int64)
+        state_base = snaps + (i_block * H + i_h) * K * V
+        valid = (i_block >= 0) & (i_block < capacity)
     tok0 = tl.load(chunk_tok0 + i_c).to(tl.int64)
     clen = tl.load(chunk_len + i_c)
 
@@ -63,8 +73,8 @@ def _slot_read_fwd_kernel(
             other=0.0,
         )
         b_s = tl.load(
-            snaps + (i_block * H + i_h) * K * V + o_k[:, None] * V + o_v[None, :],
-            mask=m_k[:, None] & m_v[None, :] & (i_block >= 0) & (i_block < capacity),
+            state_base + o_k[:, None] * V + o_v[None, :],
+            mask=m_k[:, None] & m_v[None, :] & valid,
             other=0.0,
         )
         b_o += tl.dot(b_q, b_s.to(b_q.dtype))

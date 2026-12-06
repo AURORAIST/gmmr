@@ -1,11 +1,16 @@
+# 让 SGLang 为 MemT checkpoint 选择对应模型类，同时沿用原生骨干的配置识别和后端选择。
+
 """Select MemT classes while preserving SGLang's native backbone detection."""
 
 from copy import copy
 from functools import wraps
 
 MEMT_ARCHITECTURES = {
+    "memt_qwen3_5_dense": "MemTQwen35DenseForCausalLM",
+    "memt_qwen2": "MemTQwen2ForCausalLM",
     "memt_qwen3_5_moe": "MemTQwen3_5MoeForCausalLM",
     "memt_deepseek_v4": "MemTDeepseekV4ForCausalLM",
+    "memt_nemotron_h": "MemTNemotronHForCausalLM",
 }
 
 

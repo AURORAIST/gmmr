@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 提供按 token 并行计算 GDN-2 块内系数的 GPU 内核及调用入口。
+
 # Token-parallel intra-chunk kernel for GDN-2.
 #
 # Builds the diagonal blocks of the within-chunk score matrices used by the WY

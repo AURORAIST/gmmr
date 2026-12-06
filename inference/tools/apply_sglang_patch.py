@@ -1,3 +1,5 @@
+# 按清单校验补丁哈希，在指定的 SGLang 源码目录中检查补丁，并按命令参数应用。
+
 """Check or apply the MemT patches to an explicit SGLang source checkout.
 
 The patches are split by responsibility so an operator installs only what they

@@ -1,3 +1,6 @@
+# MemT Python 包入口。
+# 服务端通过 require_sglang() 检查 SGLang 依赖的版本，客户端导入包时无需加载推理引擎。
+
 """MemT extensions; importing this package does not load the serving engine."""
 
 from importlib import metadata

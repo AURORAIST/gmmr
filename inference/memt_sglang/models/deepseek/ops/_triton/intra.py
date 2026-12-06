@@ -4,6 +4,8 @@
 # memt_sglang/_vendor/fla/FLA_LICENSE; MemT modifications are licensed under
 # PolyForm Noncommercial 1.0.0 (see LICENSE).
 
+# 计算 Flash 提交时的块内写入变换。先算 token 间的系数，再合并子块结果并求解，组装 WY 操作数。
+
 # MemT specialization removes all query/causal-output work from the writer.
 import torch
 import triton

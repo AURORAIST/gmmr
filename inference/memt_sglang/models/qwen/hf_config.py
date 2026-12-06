@@ -1,3 +1,5 @@
+# 注册 Nano 的 Hugging Face 配置类，将发布格式转换为 SGLang 能识别的 Qwen 配置。
+
 """Register the published Qwen schema with native SGLang fields."""
 
 from sglang.srt.configs.qwen3_5 import Qwen3_5MoeTextConfig

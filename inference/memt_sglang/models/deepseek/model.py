@@ -1,3 +1,5 @@
+# 扩展 SGLang 原生 DeepSeek 模型，加载 Flash 记忆权重、安装前向钩子，并校验可选的图和索引器功能。
+
 """SGLang 0.5.16 native DeepSeek plus HF-loaded session memory."""
 
 import torch
@@ -20,8 +22,10 @@ class MemTDeepseekV4ForCausalLM(NativeDeepseekV4):
         if enabled("C4_STABLE_TOPK"):
             # Stable selection is an optional reference policy. Native top-k
             # remains usable with capture when the operator selects it.
-            from memt_sglang.runtime.stable_c4 import STABLE_TOPK_WIDTH
-            from memt_sglang.runtime.stable_c4 import install as install_stable_c4
+            from memt_sglang.runtime.execution.stable_c4 import STABLE_TOPK_WIDTH
+            from memt_sglang.runtime.execution.stable_c4 import (
+                install as install_stable_c4,
+            )
 
             # The fallback is the width stable_c4 itself ships a kernel for, so a
             # config without index_topk and the installer agree by construction

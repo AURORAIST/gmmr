@@ -1,3 +1,5 @@
+# 提供可编译融合的输出门控 RMS 归一化，同时保留原有的 FP32 方差归约顺序。
+
 """Compiler pointwise fusion while retaining eager's FP32 reduction order."""
 
 from functools import cache

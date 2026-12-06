@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 提供 GPU 上的 L2 归一化和梯度内核，MemT 推理用前向归一化处理 Q/K。
+
 import torch
 import torch.nn as nn
 import triton

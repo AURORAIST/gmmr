@@ -1,3 +1,5 @@
+# 解码生成的 token，从模型输出中提取回答、思考内容和工具调用，并处理不同模型的输出格式。
+
 """Response parsing, separate from chat templates and memory replay.
 
 Following SGLang's reasoning/function-call split, reasoning_parser removes the

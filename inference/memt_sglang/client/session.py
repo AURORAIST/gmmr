@@ -1,3 +1,5 @@
+# 面向用户的会话接口。串起问答、工具结果、历史提交、文档导入和快照恢复，管理尚未提交的对话轮次。
+
 """Native HTTP sessions with HF turn replay and memory-only snapshots."""
 
 import threading

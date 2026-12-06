@@ -1,3 +1,5 @@
+# 封装底层 HTTP 请求，将 query 和 commit 发给服务端，并管理会话租约、事务提交和失败后的状态确认。
+
 """Native HTTP transport, leases, and acknowledged memory transactions."""
 
 import json

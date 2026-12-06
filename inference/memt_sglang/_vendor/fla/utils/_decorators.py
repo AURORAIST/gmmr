@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 提供算子用的输入检查、连续内存转换、张量结果缓存和兼容性装饰器。
+
 import contextlib
 import functools
 import inspect

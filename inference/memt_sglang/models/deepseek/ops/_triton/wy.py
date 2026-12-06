@@ -4,6 +4,8 @@
 # memt_sglang/_vendor/fla/FLA_LICENSE; MemT modifications are licensed under
 # PolyForm Noncommercial 1.0.0 (see LICENSE).
 
+# 为 Flash 写入重算 WY 变换所需的张量，省去显式构造逐通道的全 1 擦除门。
+
 """WY operands without materializing a channel-wise unit erase gate."""
 
 import torch

@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 实现 GDN-2 的块内变换及其原有反向路径，MemT 调用前向来准备写入记忆的 WY 操作数。
+
 # Intra-chunk Triton kernels for GDN-2.
 #
 # Three kernels live here:
@@ -703,8 +705,14 @@ def chunk_gdn2_fwd_intra(
     chunk_indices: torch.LongTensor | None = None,
     safe_gate: bool = False,
     disable_recompute: bool = False,
+    wy_aux: bool = True,
 ):
-    """Intra-chunk forward: build Aqk, Akk_inv, and the WY auxiliaries (w, u)."""
+    """Intra-chunk forward: build Aqk, Akk_inv, and the WY auxiliaries (w, u).
+
+    ``wy_aux=False`` returns the solved chunk inverse without materializing ``w``
+    and ``u``, so a fused state scan can form them inline from ``k``, ``v``,
+    ``w_gate`` and ``gk``.
+    """
     B, T, H, K = k.shape
     BT = chunk_size
     BC = 16
@@ -773,6 +781,8 @@ def chunk_gdn2_fwd_intra(
         USE_SAFE_GATE=safe_gate,
     )
 
+    if not wy_aux:
+        return None, None, None, None, Aqk, Akk
     w, u, qg, kg = recompute_w_u_fwd_gdn2(
         k=k,
         v=v,

@@ -1,3 +1,5 @@
+# 用批量矩阵乘法从固定快照读出记忆；逐会话一行的解码批次可跳过填充。
+
 """Read packed samples from fixed memory snapshots with batched matrix products."""
 
 import torch

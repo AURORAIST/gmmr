@@ -1,3 +1,5 @@
+# 实现分块的 Q 与状态矩阵乘法，每个 token 读取其会话对应的固定快照。
+
 """Read fixed memory snapshots with tiled Q @ state products."""
 
 import triton

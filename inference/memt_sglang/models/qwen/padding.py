@@ -1,3 +1,5 @@
+# 预填充使用填充批次时，让原生 Qwen 线性注意力的门控投影按有效 token 行计算，保留矩阵乘法的数值行为。
+
 """Keep the GDN gate projection's live GEMM shape under prefill gear padding."""
 
 from functools import wraps

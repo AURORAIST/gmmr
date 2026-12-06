@@ -1,3 +1,5 @@
+# 注册 Flash 的 Hugging Face 配置和 tokenizer 类，将发布配置适配到 SGLang。
+
 """Register the published DeepSeek schema with native SGLang fields."""
 
 from transformers import (

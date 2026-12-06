@@ -1,3 +1,5 @@
+# 保存服务端的会话容量、并发提交数和 KV 预算配置，也定义控制超时与请求大小限制。
+
 """Deployment capacity, control policy, and server protocol limits.
 
 Wire-format values shared with the client are in memt_sglang.protocol.
@@ -33,19 +35,46 @@ def control_timeout_seconds():
     return value
 
 
+def decision_log_directory(config):
+    """Per-group journal directory; the environment overrides the HF value.
+
+    A shared directory is enough: each attention TP group writes its own file
+    named after the group's first global rank.
+    """
+    return os.environ.get("MEMT_DECISION_LOG_DIRECTORY") or (
+        config.decision_log_directory
+    )
+
+
 @dataclass(frozen=True)
 class RuntimeConfig:
     max_sessions_per_rank: int = 1
     max_inflight_commits_per_rank: int = 1
     min_kv_tokens: int = 1
+    gpu_state_slots: int | None = None
+    host_state_capacity: int = 0
+    host_state_max_bytes: int = 0
+    host_state_reserve_bytes: int = 1 << 30
+    host_state_backing: str = ""
+    state_layout: str = "contiguous"
+    decision_log_directory: str = ""
 
     def __post_init__(self):
-        for field in fields(self):
-            value = getattr(self, field.name)
+        if self.state_layout not in ("contiguous", "paged"):
+            raise ValueError("memt_runtime.state_layout must be contiguous or paged")
+        if not isinstance(self.decision_log_directory, str):
+            raise ValueError("memt_runtime.decision_log_directory must be a string")
+        for name in (
+            "max_sessions_per_rank",
+            "max_inflight_commits_per_rank",
+            "min_kv_tokens",
+        ):
+            value = getattr(self, name)
             if type(value) is not int or value < 1:
-                raise ValueError(
-                    f"memt_runtime.{field.name} must be a positive integer"
-                )
+                raise ValueError(f"memt_runtime.{name} must be a positive integer")
+        from memt_sglang.runtime.residency.config import validate_residency_config
+
+        validate_residency_config(self)
 
     @classmethod
     def from_hf_config(cls, hf_config) -> "RuntimeConfig":
@@ -61,7 +90,12 @@ class RuntimeConfig:
         if not isinstance(value, Mapping):
             raise ValueError("HF config requires a top-level memt_runtime object")
         expected = {field.name for field in fields(cls)}
-        missing, unknown = expected - value.keys(), value.keys() - expected
+        required = {
+            "max_sessions_per_rank",
+            "max_inflight_commits_per_rank",
+            "min_kv_tokens",
+        }
+        missing, unknown = required - value.keys(), value.keys() - expected
         if missing or unknown:
             raise ValueError(
                 "Invalid memt_runtime fields: "

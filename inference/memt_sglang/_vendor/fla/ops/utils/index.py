@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 根据长度、掩码或累积偏移生成序列 ID、token 位置和计算块索引。
+
 import torch
 import torch.nn.functional as F
 import triton

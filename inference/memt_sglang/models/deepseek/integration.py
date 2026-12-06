@@ -1,3 +1,5 @@
+# 在 DeepSeek 注意力开始前计算记忆增量，并在输出投影 wo_b 前把增量加到原生注意力结果上。
+
 """Native attention/WO_B hooks; session ownership remains in shared runtime."""
 
 import torch

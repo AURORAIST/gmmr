@@ -1,3 +1,5 @@
+# 为单次提交计算 token、提交事件和内核分块的边界，供批量写入计划使用。
+
 """Memory event tiling with a fixed read snapshot per request."""
 
 from dataclasses import dataclass

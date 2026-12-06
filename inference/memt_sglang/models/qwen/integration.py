@@ -1,3 +1,5 @@
+# 在 Qwen 注意力的 QKV 投影前计算记忆增量，再在输出投影前把本地头的增量加回去。
+
 """Projection hooks preserve native attention, GDN pools and TP collectives."""
 
 from memt_sglang.models.common.hooks import MemoryHooks

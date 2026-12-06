@@ -1,3 +1,5 @@
+# 组装 SGLang 的 Qwen 文本骨干和输出头，加载记忆权重，再通过钩子把记忆层接入前向。
+
 """Native Qwen text backbone with session memory."""
 
 import torch

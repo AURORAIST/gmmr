@@ -1,3 +1,5 @@
+# 生成拼接批次的样本边界，并检查记忆层收到的 token 和读写状态是否与批次匹配。
+
 """Shared token boundaries and metadata checks at the packed memory entry."""
 
 from itertools import accumulate

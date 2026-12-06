@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 封装 Triton 中的指数、对数、点积等基础操作，并适配不同 GPU 或 Triton 版本的能力。
+
 import os
 
 import triton

@@ -8,9 +8,15 @@
 | --- | --- | --- | --- |
 | MemT-1.0-Nano | Qwen3.6-35B-A3B | 2 张 GPU，TP2 / EP1 / DP1 | [start_memt_nano.sh](start_memt_nano.sh) |
 | MemT-1.0-Flash | DeepSeek-V4-Flash | 8 张 GPU，TP8 / EP8 / DP8，attention TP1 | [start_memt_flash.sh](start_memt_flash.sh) |
+| MemT-1.0-Pro | NVIDIA Nemotron-3-Ultra-550B-A55B | 8 张 GPU，TP8 / EP8 / DP1 | [start_memt_pro.sh](start_memt_pro.sh) |
 
 这些脚本提供可运行的起始配置，尚未经过深入优化；请根据硬件和工作负载调整并行方式、token 预算和并发数。Nano 骨干的 HF 配置标识为 `qwen3_5_moe`。
 
+代码分层、模块地图与生命周期说明见 [架构总览](ARCHITECTURE_zh.md)。
+
+通用矩阵记忆管理 **V1.1** 的设计基准和八阶段实施计划维护在该文档 §7.9–7.19，覆盖有界工作集、版本事务、模型兼容性与用户资源管理。这些是待实施和待验收目标；当前 `paged` 功能仍是 MemT 完整 head 分页，不提供 V Block 流式执行。
+
+- [架构总览（代码地图）](ARCHITECTURE_zh.md)
 - [安装](#安装)
 - [启动服务](#启动服务)
 - [Python 客户端](#python-客户端)
@@ -68,9 +74,10 @@ python tools/apply_sglang_patch.py /path/to/sglang stable-topk dsv4-numerics --a
 ```bash
 sh start_memt_nano.sh /models/MemT-1.0-Nano
 sh start_memt_flash.sh /models/MemT-1.0-Flash
+sh start_memt_pro.sh /models/MemT-1.0-Pro
 ```
 
-按需要服务的模型运行其中一条命令。两个脚本均调用 `python -m memt_sglang.launch`，默认监听 `127.0.0.1:30000`，记忆快照保存在 `./memt-state`。额外的 launcher 参数追加到命令末尾，例如：
+按需要服务的模型运行其中一条命令。三个脚本均调用 `python -m memt_sglang.launch`，默认监听 `127.0.0.1:30000`，记忆快照保存在 `./memt-state`。额外的 launcher 参数追加到命令末尾，例如：
 
 ```bash
 sh start_memt_flash.sh /models/MemT-1.0-Flash \
@@ -79,33 +86,37 @@ sh start_memt_flash.sh /models/MemT-1.0-Flash \
 
 ### 脚本配置示例
 
-| 配置项 | Nano | Flash |
-| --- | --- | --- |
-| `CUDA_VISIBLE_DEVICES` | `0,1` | `0,1,2,3,4,5,6,7` |
-| TP / EP / DP | 2 / 1 / 1 | 8 / 8 / 8 |
-| 每 rank 会话数 / 并发提交数 | 6 / 2 | 6 / 1 |
-| 最小 KV token 数 | 2048 | 2048 |
-| 最大 prefill token 数 | 16384 | 16384 |
-| 最大总 token 数 / 运行请求数 | 65536 / 8 | 65536 / 48 |
-| 静态显存比例 | 0.60 | 0.70 |
-| 权重 dtype | BF16 | BF16 |
-| KV cache | 引擎默认值 | `fp8_e4m3` |
-| 上下文长度 | 引擎／配置默认值 | 16384 |
-| Attention / linear-attention 后端 | Triton / Triton | 引擎默认值 |
-| MoE / sampling 后端 | Triton / PyTorch | Triton / PyTorch |
-| 保留流式会话 KV | 关闭 | 开启 |
+| 配置项 | Nano | Flash | Pro |
+| --- | --- | --- | --- |
+| `CUDA_VISIBLE_DEVICES` | `0,1` | `0,1,2,3,4,5,6,7` | `0,1,2,3,4,5,6,7` |
+| TP / EP / DP | 2 / 1 / 1 | 8 / 8 / 8 | 8 / 8 / 1 |
+| 每 rank 会话数 / 并发提交数 | 6 / 2 | 6 / 1 | 6 / 2 |
+| 最小 KV token 数 | 2048 | 2048 | 2048 |
+| 最大 prefill token 数 | 16384 | 16384 | 16384 |
+| 最大总 token 数 / 运行请求数 | 65536 / 8 | 65536 / 48 | 65536 / 8 |
+| 静态显存比例 | 0.60 | 0.70 | 0.70 |
+| 权重 dtype | BF16 | BF16 | BF16 |
+| KV cache | 引擎默认值 | `fp8_e4m3` | BF16 |
+| 上下文长度 | 引擎／配置默认值 | 16384 | 16384 |
+| Attention / linear-attention 后端 | Triton / Triton | 引擎默认值 | `flashinfer` / 引擎默认值 |
+| MoE / sampling 后端 | Triton / PyTorch | Triton / PyTorch | Triton / PyTorch |
+| 保留流式会话 KV | 关闭 | 开启 | 开启 |
 
-两个脚本均显式设置记忆和 KV 预算，用于单节点 BF16 服务。Slot read 与 CUDA Graph 需显式开启，见[推荐配置](#推荐配置)。这些值是部署示例，额外的 SGLang 原生参数仍须通过启动校验。
+三个脚本均显式设置记忆和 KV 预算，用于单节点 BF16 服务。Slot read 与 CUDA Graph 需显式开启，见[推荐配置](#推荐配置)。Pro 脚本沿用 Nano／Flash 的起始配置，用户可按硬件和工作负载调整上下文、预算与并发。这些值是部署示例，额外的 SGLang 原生参数仍须通过启动校验。
 
 ### Launcher 参数
 
-Launcher 根据 `config.json` 顶层的 `model_type` 识别模型（Nano 或 Flash），并校验对应模型的配置字段。服务端不另设模型参数。
+Launcher 根据 `config.json` 顶层的 `model_type` 识别模型（Nano、Flash 或 Pro），并校验对应模型的配置字段。服务端不另设模型参数。
 
 | 参数 | 含义 |
 | --- | --- |
 | `--model-path` | 必填，本地 HF checkpoint 目录。 |
 | `--max-sessions-per-rank` | 覆盖 `memt_runtime.max_sessions_per_rank`。 |
 | `--max-inflight-commits-per-rank` | 覆盖 `memt_runtime.max_inflight_commits_per_rank`。 |
+| `--gpu-state-slots` | 每个 rank 的物理 GPU 状态槽数，支持 GPU-only 和 Host 驻留；须为批次来源及 Candidate 目标留足空间。 |
+| `--state-layout` | `contiguous`（默认）或 `paged`；分页使用独立 FP32 head 页与 GPU 地址表。 |
+| `--host-state-capacity` | 每个 rank 的 Host 槽数，覆盖物化状态和并发事务的 Candidate。默认 0。 |
+| `--host-state-max-bytes` / `--host-state-reserve-bytes` | 每个 rank 的 Host backing 与有界 pinned staging 总预算，以及系统可用内存保留量。 |
 | `--min-kv-tokens` | 覆盖 `memt_runtime.min_kv_tokens`。 |
 | `--json-model-override-args` | 只接受 `{"memt_runtime": {...}}`；模型结构来自 `config.json`。 |
 | `--state-directory` | 服务端快照目录；导出／导入快照时必须配置。 |
@@ -122,7 +133,11 @@ Dry-run 不校验 SGLang 参数。正常启动会在 SGLang 完成参数解析�
 
 服务使用单节点未量化的 BF16 safetensors 权重。默认关闭 chunked prefill（`--chunked-prefill-size -1`）与 overlap，radix cache 必须关闭；兼容的 prefill/decode shape 可以使用 CUDA Graph，不兼容时使用 eager 路径。`max_prefill_tokens` 不得小于 checkpoint 的 `memt.chunk_tokens`。
 
-Nano 必须关闭 DP attention。Flash 开启 DP attention，并要求 `tp_size == dp_size`，使 attention TP 为 1。Launcher 拒绝 `trust_remote_code`、`--config` 配置合并和 request header overrides。其他不支持的执行模式见 [validation.py](memt_sglang/validation.py)。
+Nano 和 Pro 必须关闭 DP attention。Flash 开启 DP attention，并要求 `tp_size == dp_size`，使 attention TP 为 1。Launcher 拒绝 `trust_remote_code`、`--config` 配置合并和 request header overrides。其他不支持的执行模式见 [validation.py](memt_sglang/validation.py)。
+
+Host 驻留支持单节点、DP/EP/PP 均为 1 的部署，TP 范围遵循模型适配器。使用串行调度、关闭 Prefill Graph。Decode 可选择 eager，或同时启用 `MEMT_EXPERIMENT_DECODE_GRAPH=1` 和 `MEMT_EXPERIMENT_MEMORY_DECODE_GRAPH=1`。只读回放会固定本批物理槽直到 GPU 完成。Writer 在 eager 路径直接更新事务私有的 Candidate。
+
+分页可在 checkpoint 顶层 `memt_runtime` 中设置 `"state_layout": "paged"`，或使用 `--state-layout paged` 覆盖。该模式仍在前向前准入完整工作集，使用 eager Memory，拒绝 `MEMT_EXPERIMENT_MEMORY_DECODE_GRAPH=1`；逐层流式驻留尚未实现。Host/mmap backing 和完整 safetensors 快照沿用现有接口。容量规划使用 `python tools/capacity_report.py --state-layout paged`，会计入对齐和常驻页地址表。实现范围见[架构 §7](ARCHITECTURE_zh.md#7-page--segment记忆状态的存储与驻留设计)。
 
 ### 环境变量
 
@@ -198,11 +213,11 @@ stable C4 是**选择策略**，不是实现细节。两次都标称开启了 me
 该图还要求 decode 后端为 breakable 且关闭 overlap 调度；不兼容组合会在任何 worker 启动前
 被启动器拒绝。
 
-Launcher 会设置向 worker 传递模型（Nano 或 Flash）、配置身份和快照目录的内部变量，以及 SGLang 模型包路径和必要的内核设置。这些变量由 launcher 管理，不作为部署配置项。
+Launcher 会设置向 worker 传递模型（Nano、Flash 或 Pro）、配置身份和快照目录的内部变量，以及 SGLang 模型包路径和必要的内核设置。这些变量由 launcher 管理，不作为部署配置项。
 
 ## Python 客户端
 
-使用与服务端匹配的本地 Nano 或 Flash checkpoint。通过 `AutoTokenizer` 加载负责文本与 token 转换的 tokenizer，再调用 `load_chat_format(..., tokenizer=tokenizer)`，得到负责消息格式化的 `chat_format` 和负责解析模型输出、Thinking 及工具调用的 `parser`。将二者传入 `MemTSession`，通过 `chat()` 对话。
+使用与服务端匹配的本地 Nano、Flash 或 Pro checkpoint。通过 `AutoTokenizer` 加载负责文本与 token 转换的 tokenizer，再调用 `load_chat_format(..., tokenizer=tokenizer)`，得到负责消息格式化的 `chat_format` 和负责解析模型输出、Thinking 及工具调用的 `parser`。将二者传入 `MemTSession`，通过 `chat()` 对话。
 
 记忆读取默认开启。`enable_memory=True` 会在当前回答完成后，将尚未保存的历史及当前逻辑轮写入潜在局部记忆，并清除这些轮次的推理明文上下文；首轮即可使用。需要关闭读取时，单独调用 `set_memory_read(False)`。
 
@@ -354,7 +369,7 @@ with MemTSession(client, chat_format, parser) as document_session:
     )
 ```
 
-记忆写入事件使用 checkpoint 的 `memt.chunk_tokens`，两个已发布模型均为 2048，服务端通过 `chunk_tokens` 字段公布该值。它表示内部写入事件的大小，不是单次 commit 请求的最大长度。
+记忆写入事件使用 checkpoint 的 `memt.chunk_tokens`，Nano、Flash 和 Pro 均为 2048，服务端通过 `chunk_tokens` 字段公布该值。它表示内部写入事件的大小，不是单次 commit 请求的最大长度。
 
 每轮完整问答在一次 prefill 中提交，跨内部写入事件时保留相同的读取快照和原生上下文；编码后的长度必须不超过服务端的 `max_prefill_tokens`。`ingest(document)` 先提交尚未写入的完整历史，再在同一事务中将文档按 `chunk_tokens` 分块提交；文档块之间推进读取快照并重置原生上下文。写入成功后清空本地历史。
 
@@ -402,13 +417,86 @@ python -m memt_sglang.client --tokenizer /models/MemT-1.0-Flash \
 
 通过 `--url URL` 连接其他服务；使用 `--enable-memory` 可在每次回答完成后提交尚未保存的历史及当前逻辑轮。CLI 支持 `/read on|off`、`/commit`、`/save [name.safetensors]`、`/load ID`、`/status`、`/reset` 和 `/quit`。服务端要求 Bearer API key 时，设置 `MEMT_API_KEY`。
 
+## 本地多用户客户端与实验
+
+本工作区提供三个便捷脚本，位于 `RSI` 目录。它们使用
+`configs/client_profiles.json` 的连接配置；路径按配置文件所在目录解析，
+更换服务地址只需修改配置。`--url` 可临时覆盖地址，优先级为
+命令行 `--url` > `MEMT_URL` > profile > 本机默认值。
+
+```bash
+cd /home/ustc1958/lxy/RSI
+./run_memt_client.sh --profile local --user alice --enable-memory
+./run_memt_client.sh --profile local --user bob --enable-memory
+```
+
+`--user` 是本地实验用户标签。不同用户、服务地址和模型身份分别记录快照指针；
+用户状态默认位于 `.runtime/memt-client`，可用 `--state-dir` 指定。
+已确认的自动提交和 `/commit`、`/save`、`/load`、`/reset` 操作会更新该用户的快照；
+再次启动时先创建新会话，再恢复快照。快照文件实际保存在服务端的 state directory。
+本地同一状态目录会阻止同一用户重复打开；跨机器不共享用户标签、锁或快照指针，
+这里没有账户认证或账户权限管理。旧快照保留，不自动删除。
+
+不带 `--enable-memory` 的对话只保留在当前客户端上下文；退出时不会隐式提交。
+`--memory-read off` 可关闭记忆读取，但不阻止显式写入。
+另有 `--load-state SNAPSHOT_ID`、`--session-id NEW_ID`、`--temperature`、
+`--thinking`/`--no-thinking`（默认关闭）和 `--max-new-tokens`。
+`--session-id` 创建新会话，不接管已有会话。未指定 `--user` 时保持临时会话方式。
+
+现有部署只允许 2 个驻留会话。可在另一个终端启动实验服务，默认使用 30001 端口，
+复用已验证部署的 checkpoint 和执行配置，并单独存储实验快照：
+
+```bash
+./run_memt_experiment_server.sh --max-sessions-per-rank 8 \
+  --max-running-requests 4 --max-inflight-commits-per-rank 1
+```
+
+此脚本不会停止或改写当前服务。`--dry-run` 可查看启动命令；`--port` 和
+`--state-directory` 可覆盖实验端口和快照目录。所有服务共享 GPU，正式性能实验时
+应保证其他服务没有同时执行请求。增大会话、请求和提交容量会增加显存需求。
+
+```bash
+# 固定 4 用户，先测串行轮询读取，再测并发读写；每次运行创建全新独立记忆。
+./run_memt_multiuser.sh --profile experiment --users 4 --concurrency 1 \
+  --rounds 50 --write-ratio 0 --order round-robin
+./run_memt_multiuser.sh --profile experiment --users 4 --concurrency 4 \
+  --rounds 50 --write-ratio 0.25 --order round-robin
+```
+
+`--users` 是同时驻留的用户数；`--concurrency` 是最多同时未完成的请求数，
+每个用户同一时刻最多执行一个操作。`--rounds` 是每用户操作数；
+`--write-ratio` 是测量阶段的写入操作比例，按总操作数四舍五入，报告实际比例。
+写操作通过 `ingest` 单独提交固定用户事实，读操作只生成回复、不回写。
+初始化时每用户都写入不同的八位数字代号，即使测量阶段为只读。
+可用 `--write-repeats` 增加每次提交的文档长度，实际 token 数会记录。
+
+`--order grouped|round-robin|random` 控制访问顺序；`--seed` 控制事实和工作负载。
+同样的 seed、用户数、轮次和写入比例在不同顺序下保留同一组用户操作。
+顺序比较先固定 `--concurrency 1`；更高并发时会跳过正在执行的用户，实际顺序以
+报告的 `started_ms` 为准。`--warmup` 控制每用户的预热读取次数。
+`--memory-read off` 可作为关闭记忆读取的对照；初始化和写操作仍然执行。
+
+结果默认写入 `MemT-1.0/outputs/multiuser-*.json`，可用 `--output` 指定，
+已有文件不会覆盖。报告记录服务器身份、会话 ID、每次操作的输入/输出 token 数、
+完成状态、错误、吞吐、按读写及用户拆分的延迟 P50/P95/P99，以及负载前后和期间
+的数字代号召回率、截断情况、回答是否包含其他用户代号。
+探测问题不携带先前对话或正确答案，避免从上下文直接找答案。
+
+这些是包含租约/事务确认的 HTTP 端到端测量；没有测 GPU kernel 时间或硬件带宽。
+采用有界并发、完成一个再补充请求的闭环负载；增加写入比例会减少读取次数，
+不能直接解释为固定读取到达率下的干扰比。延迟分位数只统计成功请求，失败数单列。
+容量不足时报告失败并关闭本次已创建的会话；不会驱逐其他会话，也不自动重试写入。
+`completed` 表示请求流程完成，召回质量需单独查看 `summary.recall`；
+数字代号探测不能证明底层张量隔离。当前小模型已有单用户召回失败记录，
+应先看单用户基线，再判断多用户是否进一步影响质量。
+
 ## HTTP 接口
 
 ### 路由
 
 | 路由 | 用途 |
 | --- | --- |
-| `GET /memt/identity` | 模型（`memt-nano` 或 `memt-flash`）、配置 SHA-256、可选 checkpoint ID、SGLang 版本和生效的 `memt_runtime`。 |
+| `GET /memt/identity` | 模型（`memt-nano`、`memt-flash` 或 `memt-pro`）、配置 SHA-256、可选 checkpoint ID、SGLang 版本和生效的 `memt_runtime`。 |
 | `GET /memt/capabilities` | 协议 `memt-http-v1`、服务 epoch、快照格式 `memt-memory-v1`、`chunk_tokens`、`max_prefill_tokens`、流式格式和 KV 保留支持。 |
 | `POST /memt/control` | 会话、租约、事务和快照。 |
 | 带 MemT RID 的 `POST /generate` | 提问，或将 token 提交到会话记忆。 |
@@ -491,6 +579,8 @@ MemT 中间件错误格式为 `{"error": {"type": "invalid_memory_request", "mes
 
 `MemTClientError.uncertain=True` 时，应先检查状态并恢复，再继续写入，不要盲目重放写请求。如果客户端无法确认事务回执，应新建会话并加载已确认的快照。服务重启会改变 epoch，需要新建会话并显式导入快照。
 
+同一 attention TP 组的所有 rank 共同确认准入、写入回执和发布。若有 worker 在发布决议期间失联，应由服务管理程序重启整个组，在新 epoch 中通过 `MemTSession(..., state=已确认的快照名)` 恢复。每个 rank 校验导入的实际张量摘要。最近一次快照之后的内存更新需要由调用方根据已确认的业务记录重建。
+
 ## Checkpoint 与快照格式
 
 ### 模型配置
@@ -501,10 +591,9 @@ Checkpoint 的 `config.json` 用以下字段标识模型：
 | --- | --- | --- | --- |
 | MemT-1.0-Nano | `memt_qwen3_5_moe` | `["MemTQwen3_5MoeForCausalLM"]` | `MemTQwen3_5MoeConfig` |
 | MemT-1.0-Flash | `memt_deepseek_v4` | `["MemTDeepseekV4ForCausalLM"]` | `MemTDeepseekV4Config` |
+| MemT-1.0-Pro | `memt_nemotron_h` | `["MemTNemotronHForCausalLM"]` | `MemTNemotronHConfig` |
 
-Nano 将骨干配置放在 `backbone_configs` 中，使用 `model_type: "qwen3_5_moe"`，文本配置位于其嵌套的 `text_config`。Flash 使用扁平 HF 配置，不能包含 `backbone_configs`。两个模型的记忆参数均放在 `memt` 中。尺寸类参数直接从 `config.json` 读取；校验只固定选择记忆算法的字段和未量化 BF16 推理路径，加载时还会核对记忆维度与原生 attention 层是否一致。`memt_checkpoint_id` 为可选字段；Nano 在提供该字段时要求它是非空字符串。服务身份始终包含完整 `config.json` 的 SHA-256。
-
-顶层可选的 `memt_runtime` 只包含 `max_sessions_per_rank`、`max_inflight_commits_per_rank` 和 `min_kv_tokens`，均为正整数。Launcher 按默认值、checkpoint 配置、JSON runtime 覆盖、显式容量参数的顺序合并配置。未覆盖时每个字段默认为 1；启动脚本使用前文表格中的部署值。
+顶层 `memt_runtime` 可配置逻辑会话数、并发事务数、最低 KV 容量，以及启用 Host 驻留所需的物理槽和内存预算。Launcher 按默认值、checkpoint 配置、JSON runtime 覆盖、显式容量参数的顺序合并。
 
 权重必须是未量化的 BF16 safetensors。服务端使用已安装的配置类和模型类，不执行 checkpoint 中的 Python 模型代码。
 
@@ -520,7 +609,7 @@ Nano 将骨干配置放在 `backbone_configs` 中，使用 `model_type: "qwen3_5
 
 | 组件 | 许可证 |
 | --- | --- |
-| MemT SGLang 集成、客户端以及 Nano / Flash 记忆实现 | [PolyForm Noncommercial 1.0.0](LICENSE) |
+| MemT SGLang 集成、客户端以及 Nano / Flash / Pro 记忆实现 | [PolyForm Noncommercial 1.0.0](LICENSE) |
 | 基于 flash-linear-attention 修改的 Flash 记忆 kernel（`memt_sglang/models/deepseek/ops/_triton/intra.py`、`wy.py`） | FLA 原始代码：[MIT](memt_sglang/_vendor/fla/FLA_LICENSE)；MemT 的修改部分：[PolyForm Noncommercial 1.0.0](LICENSE)。 |
 | 随包提供的 flash-linear-attention 0.5.2 源码子集（`memt_sglang/_vendor/fla`） | [MIT](memt_sglang/_vendor/fla/FLA_LICENSE)，版权归 2023–2026 Songlin Yang、Yu Zhang 和 Zhiyuan Li 所有。 |
 

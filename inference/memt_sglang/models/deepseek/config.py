@@ -1,3 +1,5 @@
+# 校验 Flash 的骨干和记忆配置，转换 SGLang 所需字段并计算每个记忆层的状态形状。
+
 """Released DeepSeek configuration and native engine conversion."""
 
 from copy import deepcopy

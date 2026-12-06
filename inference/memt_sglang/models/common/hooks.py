@@ -1,3 +1,5 @@
+# 封装三个模型共用的前向生命周期，负责准备记忆执行、预热和前向结束后的检查与收尾。
+
 """Shared memory forward lifecycle."""
 
 import os
@@ -84,13 +86,26 @@ def _warmup_prefill_lengths(server_args):
 
 
 class MemoryHooks:
+    def captured_memory(self, layer, hidden, block):
+        """Read a residual during dedicated memory-graph capture, if active."""
+        graph = self.memory_decode_graph
+        if graph is None or not graph.capture_active:
+            return None
+        return graph.read(layer, hidden, block)
+
+    def note_captured_injection(self, layer, residual):
+        """Record that a captured residual reached its native projection."""
+        graph = self.memory_decode_graph
+        if graph is not None and graph.capture_active and residual is not None:
+            graph.injected.add((layer, len(residual)))
+
     def setup_execution(self, *, dp_attention=False):
         from memt_sglang.runtime.features import enabled
 
         self.memory_decode_graph = None
         self.dp_attention = dp_attention
         if enabled("MEMORY_DECODE_GRAPH"):
-            from memt_sglang.runtime.memory_graph import (
+            from memt_sglang.runtime.execution.memory_graph import (
                 MemoryDecodeGraph,
                 install_memory_capture,
             )
@@ -99,7 +114,9 @@ class MemoryHooks:
             install_memory_capture()
 
         if enabled("QUERY_CHUNKS"):
-            from memt_sglang.runtime.query_chunks import install_atomic_commit_guard
+            from memt_sglang.runtime.execution.query_chunks import (
+                install_atomic_commit_guard,
+            )
 
             install_atomic_commit_guard()
         prefill, decode = enabled("PREFILL_GRAPH"), enabled("DECODE_GRAPH")
@@ -110,12 +127,14 @@ class MemoryHooks:
             eager_on_graph,
         )
 
-        from memt_sglang.runtime.decode_graph import (
+        from memt_sglang.runtime.execution.decode_graph import (
             install_decode_query_guard,
             install_dp_query_consensus,
             install_logits_output_bridge,
         )
-        from memt_sglang.runtime.prefill_graph import install_prefill_query_guard
+        from memt_sglang.runtime.execution.prefill_graph import (
+            install_prefill_query_guard,
+        )
 
         install_logits_output_bridge()
         if dp_attention:
@@ -168,15 +187,25 @@ class MemoryHooks:
                         device=parameter.device,
                         dtype=parameter.dtype,
                     )
-                    slots = torch.zeros(
-                        len(lengths), device=parameter.device, dtype=torch.int64
-                    )
-                    block.packed_query_slots(
-                        hidden,
-                        runtime.pool.storage[layer][:, 0],
-                        slots,
-                        lengths=lengths,
-                    )
+                    if runtime.pool.state_layout == "paged":
+                        # Startup owns no live bundles. Masked pages compile the
+                        # reader without borrowing or materializing a session.
+                        pages = torch.zeros(
+                            (len(lengths), block.num_heads),
+                            device=parameter.device,
+                            dtype=torch.int64,
+                        )
+                        block.packed_query_pages(hidden, pages, lengths=lengths)
+                    else:
+                        slots = torch.zeros(
+                            len(lengths), device=parameter.device, dtype=torch.int64
+                        )
+                        block.packed_query_slots(
+                            hidden,
+                            runtime.pool.storage[layer][:, 0],
+                            slots,
+                            lengths=lengths,
+                        )
             torch.cuda.synchronize()
         logging.getLogger(__name__).info(
             "MemT tensor warmup complete: decode batches=%s, prefill lengths=%s, "

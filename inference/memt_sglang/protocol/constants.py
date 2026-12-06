@@ -1,3 +1,5 @@
+# 定义 HTTP 协议与快照版本、标识符长度和租约时间范围，给客户端和服务端共用。
+
 """Wire-format values that the client and the server must agree on."""
 
 HTTP_PROTOCOL = "memt-http-v1"

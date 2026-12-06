@@ -1,3 +1,5 @@
+# 解析 MemT 请求 ID 中的会话和操作，并校验生成请求的 token、采样参数和事务字段。
+
 """Parse MemT request IDs and validate untrusted generation payloads."""
 
 import re

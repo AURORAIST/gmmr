@@ -1,3 +1,5 @@
+# 实现 Flash 可编译的张量运算，包括低秩 Q/K/V 和门控展开、稳定 Q/K 预处理和输出归一化。
+
 """DeepSeek tensor projections and preserved compilation boundaries."""
 
 from functools import cache, lru_cache

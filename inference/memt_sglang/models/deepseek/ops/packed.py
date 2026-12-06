@@ -1,3 +1,5 @@
+# 合并独立会话的提交计划，调用 Flash 的块内写入和状态递推内核，同时从输入快照计算读出。
+
 """Batch independent inference-session commits for the WY memory writer.
 
 DeepSeekMemoryBlock.packed calls this from the serving runtime. Sample
@@ -11,11 +13,13 @@ import torch
 from memt_sglang._vendor.fla.ops.utils.constant import RCP_LN2
 from memt_sglang._vendor.fla.ops.utils.cumsum import chunk_local_cumsum
 from memt_sglang.models.common.constants import WY_TILE_TOKENS
+from memt_sglang.models.common.page_access import gather_pages
 from memt_sglang.models.common.plan_cache import writer_plan
 from memt_sglang.models.deepseek.ops._triton.intra import write_only_intra
 from memt_sglang.models.deepseek.ops._triton.state import memt_gdn2_fwd_h
 from memt_sglang.models.deepseek.ops.layout import single_commit_plan
 from memt_sglang.models.deepseek.ops.read import snapshot_read
+from memt_sglang.models.deepseek.ops.slot_read import gather_bf16
 
 
 def packed_plan(lengths, device, *, chunk_tokens):
@@ -80,6 +84,9 @@ def token_memory_packed(
     lengths,
     scale,
     chunk_tokens,
+    read_slots=None,
+    write_slots=None,
+    paged=False,
 ):
     plan = writer_plan(packed_plan, lengths, q.device, chunk_tokens=chunk_tokens)
     k, v, log_decay, write = [
@@ -95,6 +102,11 @@ def token_memory_packed(
     write_transform, value_transform, scaled_key, _ = write_only_intra(
         k, v, cumulative_decay, None, write, plan
     )
+    if paged:
+        read_states = gather_pages(read_slots, q.shape[-1], v.shape[-1])
+    elif read_slots is not None:
+        read_states = gather_bf16(read_states, read_slots)
+    read = snapshot_read(q, read_states, lengths, scale, bf16_accumulator_output=True)
     _, final = memt_gdn2_fwd_h(
         kg=scaled_key,
         w_wy=write_transform,
@@ -103,7 +115,8 @@ def token_memory_packed(
         plan=plan,
         initial_state=write_states.contiguous(),
         output_final_state=True,
+        state_slots=read_slots,
+        write_slots=write_slots,
+        paged=paged,
     )
-    return snapshot_read(
-        q, read_states, lengths, scale, bf16_accumulator_output=True
-    ), final
+    return read, final

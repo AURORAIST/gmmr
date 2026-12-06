@@ -1,3 +1,5 @@
+# 按 CUDA stream 可选地缓存写入计划，只复用分块和偏移等计算布局。
+
 """Optional stream-local immutable geometry cache for eager commit writers."""
 
 from functools import lru_cache

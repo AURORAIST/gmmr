@@ -1,3 +1,5 @@
+# 把 checkpoint 权重流拆为骨干和记忆两路，验证每层记忆权重齐全且 dtype 和形状匹配后再加载。
+
 """Split an HF weight stream using an explicit model-specific key mapping."""
 
 import torch

@@ -1,3 +1,5 @@
+# 按请求长度和 CUDA stream 生成并缓存只读查询的分块布局，给读取内核提供索引。
+
 """Immutable reader geometry cached per CUDA stream, without device readback."""
 
 from dataclasses import dataclass

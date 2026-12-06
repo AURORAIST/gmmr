@@ -1,3 +1,5 @@
+# 示范用 ingest() 把一篇文档写入会话记忆，再根据记忆回答问题。
+
 """Ingest a document and query MemT-1.0 with memory reading enabled."""
 
 import argparse
@@ -16,7 +18,9 @@ from memt_sglang.client import (
 
 def main():
     arg_parser = argparse.ArgumentParser(description=__doc__)
-    arg_parser.add_argument("model_path", help="Local Nano or Flash HF model directory")
+    arg_parser.add_argument(
+        "model_path", help="Local Nano, Flash or Pro HF model directory"
+    )
     arg_parser.add_argument("--url", default="http://127.0.0.1:30000")
     args = arg_parser.parse_args()
     model_type = json.loads((Path(args.model_path) / "config.json").read_text())[

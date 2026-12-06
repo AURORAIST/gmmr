@@ -1,3 +1,5 @@
+# 根据 checkpoint 配置、原生编码、tokenizer 词表与聊天模板计算快照身份标识。
+
 """HF memory identity, independent of SGLang's adapted configuration."""
 
 import hashlib
@@ -11,9 +13,15 @@ def snapshot_identity(config, tokenizer):
     """Match HF Session._state_identity without importing checkpoint model code."""
     fields = deepcopy(config if isinstance(config, dict) else config.to_dict())
     model = memt_model(fields)
-    if model == "memt-nano":
+    if model == "memt-qwen2-adapted":
+        backbone = fields["backbone_configs"]
+        codec = "qwen2-text-raw-v1"
+    elif model in {"memt-nano", "memt-qwen35-adapted"}:
         backbone = fields["backbone_configs"]
         codec = "qwen-text-raw-v1"
+    elif model == "memt-pro":
+        backbone = fields["backbone_configs"]
+        codec = "nemotron-text-raw-v1"
     elif model == "memt-flash":
         from transformers import DeepseekV4Config
 

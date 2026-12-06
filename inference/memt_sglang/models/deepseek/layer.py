@@ -1,9 +1,13 @@
+# 实现 Flash 的分组低秩 K/V 投影、四种门控和记忆读写入口，可读取快照或计算提交后的状态。
+
 """DeepSeek grouped-KV memory with checkpoint parameter names."""
 
 import torch
 from torch import nn
 
 from memt_sglang.models.common.packed import validate_packed_inputs
+from memt_sglang.models.common.page_access import validate_page_inputs
+from memt_sglang.models.common.slot_writer import validate_slot_writer
 from memt_sglang.models.deepseek.config import DeepSeekMemoryConfig
 from memt_sglang.models.deepseek.ops.compiled_tensor_ops import (
     grouped_epsilon,
@@ -163,6 +167,46 @@ class DeepSeekMemoryBlock(nn.Module):
             write_states=write_states,
         )
 
+    @torch.no_grad()
+    def packed_commit_slots(
+        self, hidden_states, state_pool, read_slots, write_slots, *, lengths
+    ):
+        validate_slot_writer(self, hidden_states, state_pool, read_slots, lengths)
+        validate_slot_writer(self, hidden_states, state_pool, write_slots, lengths)
+        return self._compute_packed(
+            hidden_states,
+            state_pool,
+            lengths=lengths,
+            commit=True,
+            write_states=state_pool,
+            read_slots=read_slots,
+            write_slots=write_slots,
+        )
+
+    @torch.no_grad()
+    def packed_commit_pages(self, hidden_states, read_pages, write_pages, *, lengths):
+        validate_page_inputs(self, hidden_states, read_pages, lengths, write_pages)
+        return self._compute_packed(
+            hidden_states,
+            read_pages,
+            lengths=lengths,
+            commit=True,
+            write_states=read_pages,
+            read_slots=read_pages,
+            write_slots=write_pages,
+            paged=True,
+        )
+
+    @torch.no_grad()
+    def packed_query_pages(self, hidden_states, read_pages, *, lengths):
+        validate_page_inputs(self, hidden_states, read_pages, lengths)
+        from memt_sglang.models.common.page_access import gather_pages
+
+        states = gather_pages(read_pages, self.head_dim, self.head_dim)
+        return self._compute_packed(
+            hidden_states, states, lengths=lengths, commit=False, write_states=None
+        )
+
     def query_capture_constants(self, lengths):
         """Pin the compiled graph's external epsilon inputs beyond LRU eviction."""
         return (
@@ -212,6 +256,9 @@ class DeepSeekMemoryBlock(nn.Module):
         lengths,
         commit,
         write_states,
+        read_slots=None,
+        write_slots=None,
+        paged=False,
     ):
         q, k, v, output_gate, erase, write, log_decay = self._project(hidden_states)
         query, key = self._prepare_qk(q, k, erase)
@@ -227,6 +274,9 @@ class DeepSeekMemoryBlock(nn.Module):
                 lengths=lengths,
                 scale=self.read_scale,
                 chunk_tokens=self.chunk_tokens,
+                read_slots=read_slots,
+                write_slots=write_slots,
+                paged=paged,
             )
         else:
             read = packed_snapshot_read(query, read_states, lengths, self.read_scale)

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "memt-sglang"
 version = "0.1.0"
 description = "MemT session memory extensions for SGLang 0.5.16"
-readme = "README.md"
+readme = "README_zh.md"
 requires-python = ">=3.11"
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0 AND MIT"
 license-files = ["LICENSE", "memt_sglang/_vendor/fla/FLA_LICENSE"]
@@ -36,5 +36,12 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 # Registry entries install runtime hooks before importing native model classes.
 [tool.ruff.lint.per-file-ignores]
-"memt_sglang/models/qwen3_5_moe.py" = ["E402"]
-"memt_sglang/models/deepseek_v4.py" = ["E402"]
+"memt_sglang/models/registry/qwen3_5_moe.py" = ["E402"]
+"memt_sglang/models/registry/deepseek_v4.py" = ["E402"]
+"memt_sglang/models/registry/nemotron_h.py" = ["E402"]
+"memt_sglang/models/registry/qwen2_native.py" = ["E402"]
+"memt_sglang/models/registry/qwen35_native.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

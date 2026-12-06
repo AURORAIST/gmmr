@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 定义 FLA 算子的后端注册与派发。按优先级检查可用性和输入条件，再选择实现。
+
 """Generic backend dispatch system for FLA operations."""
 
 from __future__ import annotations

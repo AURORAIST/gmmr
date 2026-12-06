@@ -1,3 +1,5 @@
+# 读取性能与数值相关的实验开关，检查 CUDA Graph、直接按槽读取等功能的组合与依赖。
+
 """Opt-in graph and slot readers; metadata caching is enabled by default."""
 
 import os
@@ -299,7 +301,7 @@ def execution_identity(args):
     prefill, decode = overlap_phases()
     from dataclasses import asdict
 
-    from .query_coalescing import config_from_env
+    from memt_sglang.runtime.execution.query_coalescing import config_from_env
 
     coalescing = config_from_env()
     result = dict(
@@ -314,11 +316,14 @@ def execution_identity(args):
             slot_read=enabled("SLOT_READ"),
             padded_decode_query=enabled("PADDED_DECODE_QUERY"),
             c4_stable_topk=enabled("C4_STABLE_TOPK"),
-            pin_decode_intermediates=native_flag("SGLANG_DSV4_PIN_DECODE_INTERMEDIATES"),
+            pin_decode_intermediates=native_flag(
+                "SGLANG_DSV4_PIN_DECODE_INTERMEDIATES"
+            ),
         ),
         metadata_cache=enabled("METADATA_CACHE"),
         slot_read=enabled("SLOT_READ"),
         nano_compile=enabled("NANO_COMPILE"),
+        fused_wy_u=enabled("FUSED_WY_U"),
         commit_plan_cache=enabled("COMMIT_PLAN_CACHE"),
         padded_decode_query=enabled("PADDED_DECODE_QUERY"),
         require_native_kv_capacity=enabled("REQUIRE_NATIVE_KV_CAPACITY"),

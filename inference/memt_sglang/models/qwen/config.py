@@ -1,3 +1,5 @@
+# 校验 Nano 的 checkpoint 配置，从全注意力层推导记忆层范围，并给出每层记忆张量形状。
+
 """Memory configuration for the released MemT-1.0-Nano checkpoint."""
 
 from collections.abc import Mapping

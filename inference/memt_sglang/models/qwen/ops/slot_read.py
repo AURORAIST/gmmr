@@ -1,8 +1,13 @@
+# 检查 Nano 查询能否按槽读取；支持时传入会话槽号，让内核直接读取 FP32 状态池。
+
 """Query-only indirection into published FP32 Nano state slots."""
 
 import torch
 import triton
 
+from memt_sglang.models.common.slot_writer import (
+    slot_layout_supported as slot_query_supported,  # noqa: F401
+)
 from memt_sglang.models.qwen.ops._triton.slot_read import (
     BK_READ,
     BV_READ,
@@ -10,41 +15,15 @@ from memt_sglang.models.qwen.ops._triton.slot_read import (
 )
 
 
-def slot_query_supported(block, hidden, state_pool, slots, lengths):
-    if (
-        hidden.ndim != 2
-        or hidden.shape[1] != block.hidden_size
-        or not hidden.is_cuda
-        or hidden.dtype != torch.bfloat16
-        or not lengths
-        or any(type(n) is not int or n < 1 for n in lengths)
-        or sum(lengths) != len(hidden)
-        or sum(lengths) >= 2**31
-    ):
-        return False
-    if (
-        state_pool.ndim != 4
-        or state_pool.shape[0] < 1
-        or tuple(state_pool.shape[1:])
-        != (block.num_heads, block.head_dim, block.head_dim)
-        or state_pool.dtype != torch.float32
-        or not state_pool.is_contiguous()
-        or state_pool.device != hidden.device
-        or slots.ndim != 1
-        or slots.numel() != len(lengths)
-        or slots.dtype not in (torch.int32, torch.int64)
-        or not slots.is_contiguous()
-        or slots.device != hidden.device
-    ):
-        return False
-
-    return True
-
-
-def slot_snapshot_read(q, snaps, plan, scale, out_dtype, *, state_slots):
+def slot_snapshot_read(
+    q, snaps, plan, scale, out_dtype, *, state_slots, paged=False, value_dim=None
+):
     """Read runtime-validated slots using the public BF16 tile/reduction order."""
     _, length, heads, key_dim = q.shape
-    value_dim = snaps.shape[-1]
+    if not paged:
+        value_dim = snaps.shape[-1]
+    elif type(value_dim) is not int or value_dim < 1:
+        raise ValueError("Paged reads require an explicit positive value dimension")
     output = torch.empty(
         (1, length, heads, value_dim), device=q.device, dtype=out_dtype
     )
@@ -65,5 +44,6 @@ def slot_snapshot_read(q, snaps, plan, scale, out_dtype, *, state_slots):
         BT=plan.wy_tile_tokens,
         BK=BK_READ,
         BV=BV_READ,
+        PAGED=paged,
     )
     return output

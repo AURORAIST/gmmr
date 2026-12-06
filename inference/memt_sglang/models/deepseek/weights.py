@@ -1,3 +1,5 @@
+# 识别 Flash checkpoint 的记忆参数，转换其余骨干权重的键名，供原生 DeepSeek 加载器使用。
+
 """Published MemT-1.0-Flash weight names and native backbone mapping."""
 
 import re

@@ -1,3 +1,5 @@
+# 封装 Flash 的按槽提取路径，将状态池中的 FP32 张量收集到 BF16 读取缓冲区。
+
 """Gather validated published slots directly from FP32 into a BF16 reader buffer."""
 
 import torch

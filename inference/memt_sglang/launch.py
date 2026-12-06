@@ -1,3 +1,6 @@
+# 推理服务启动入口。
+# 读取 checkpoint 配置、整理启动参数并安装 SGLang 集成，支持只检查配置的 dry-run。
+
 """Launch the pinned HTTP server with explicit graph opt-ins; dry-run is CPU-only."""
 
 import argparse
@@ -10,11 +13,17 @@ from pathlib import Path
 
 from memt_sglang import SGLANG_REFERENCE_COMMIT, SGLANG_VERSION, require_sglang
 from memt_sglang._vendor.fla import __version__ as FLA_VERSION
+from memt_sglang.runtime.config import RuntimeConfig
 from memt_sglang.runtime.features import (
     enabled,
     execution_identity,
     overlap_phases,
     sync_graph_config,
+)
+from memt_sglang.runtime.state.geometry import (
+    StateGeometry,
+    head_pages,
+    state_bytes_per_session,
 )
 from memt_sglang.validation import (
     validate_model_config,
@@ -58,7 +67,7 @@ def _requested_dp_size(argv):
 
 def _flash_prefill_config(rest, graph):
     """Normalize an explicit Flash request before native resolution can change it."""
-    from memt_sglang.runtime.flash_prefill import (
+    from memt_sglang.runtime.execution.flash_prefill import (
         FlashPrefillIntent,
         explicit_capture_config,
     )
@@ -130,8 +139,15 @@ def prepare(argv):
         "max-sessions-per-rank",
         "max-inflight-commits-per-rank",
         "min-kv-tokens",
+        "gpu-state-slots",
+        "host-state-capacity",
+        "host-state-max-bytes",
+        "host-state-reserve-bytes",
     ):
         parser.add_argument("--" + name, type=int)
+    # SSD-backed host tier: inactive states spill to this directory's file.
+    parser.add_argument("--host-state-backing", type=str)
+    parser.add_argument("--state-layout", choices=("contiguous", "paged"))
     parser.add_argument("--json-model-override-args", default="{}")
     parser.add_argument("--config", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
@@ -147,6 +163,10 @@ def prepare(argv):
     )
     parser.add_argument(
         "--state-directory", help="Server-owned memory snapshot directory"
+    )
+    parser.add_argument(
+        "--decision-log-directory",
+        help="Directory holding each attention TP group's decision journal",
     )
     options, rest = parser.parse_known_args(argv)
     from memt_sglang.runtime.config import control_timeout_seconds
@@ -166,11 +186,44 @@ def prepare(argv):
             "max_sessions_per_rank",
             "max_inflight_commits_per_rank",
             "min_kv_tokens",
+            "gpu_state_slots",
+            "host_state_capacity",
+            "host_state_max_bytes",
+            "host_state_reserve_bytes",
+            "host_state_backing",
+            "state_layout",
+            "decision_log_directory",
         )
     }
     runtime = validate_runtime_config(
         config, json.loads(options.json_model_override_args), capacity_overrides
     )
+    if runtime["host_state_capacity"]:
+        from memt_sglang.runtime.state.host_budget import (
+            HostPoolConfig,
+            preflight_host_pool,
+        )
+
+        preflight_host_pool(
+            StateGeometry(memory_config.state_shapes),
+            HostPoolConfig(
+                runtime["host_state_capacity"],
+                runtime["host_state_max_bytes"],
+                runtime["host_state_reserve_bytes"],
+                backing_path=runtime["host_state_backing"] or None,
+            ),
+        )
+    if runtime["host_state_capacity"] and not any(
+        value.split("=", 1)[0] == "--max-running-requests" for value in rest
+    ):
+        from memt_sglang.runtime.residency.config import max_resident_requests
+
+        rest.extend(
+            [
+                "--max-running-requests",
+                str(max_resident_requests(RuntimeConfig(**runtime))),
+            ]
+        )
     graph = {
         phase: {
             "backend": "breakable" if enabled(phase.upper() + "_GRAPH") else "disabled"
@@ -218,6 +271,11 @@ def prepare(argv):
                 os.environ.setdefault("SGLANG_DSV4_" + name, value)
     if model == "memt-flash":
         engine.append("--enable-dp-attention")
+    if model == "memt-pro" and not any(
+        value == "--mamba-ssm-dtype" or value.startswith("--mamba-ssm-dtype=")
+        for value in rest
+    ):
+        engine.extend(["--mamba-ssm-dtype", "float32"])
     if options.deterministic_communication:
         if "--disable-custom-all-reduce" not in engine:
             engine.append("--disable-custom-all-reduce")
@@ -233,6 +291,30 @@ def prepare(argv):
         "model_revision": config.get("_commit_hash"),
         "memt_checkpoint_id": config.get("memt_checkpoint_id"),
         "memt_runtime": runtime,
+        "state_capacity": {
+            "state_layout": runtime["state_layout"],
+            "mode": "host_gpu" if runtime["host_state_capacity"] else "gpu_only",
+            "gpu_slots": runtime["gpu_state_slots"]
+            or runtime["max_sessions_per_rank"]
+            + runtime["max_inflight_commits_per_rank"],
+            "gpu_bytes": (
+                runtime["gpu_state_slots"]
+                or runtime["max_sessions_per_rank"]
+                + runtime["max_inflight_commits_per_rank"]
+            )
+            * (
+                state_bytes_per_session(memory_config.state_shapes)
+                if runtime["state_layout"] == "contiguous"
+                else (
+                    head_pages(memory_config.state_shapes)[2]
+                    + head_pages(memory_config.state_shapes)[0] * 8
+                )
+            ),
+            "host_slots": runtime["host_state_capacity"],
+            "host_bytes": runtime["host_state_capacity"]
+            * state_bytes_per_session(memory_config.state_shapes),
+            "host_backing": runtime["host_state_backing"] or "dram",
+        },
         "fla_version": FLA_VERSION,
         "mode": "opt-in"
         if any(
@@ -288,7 +370,7 @@ def resolve_flash_prefill(options, args, identity):
     """Validate before publishing the explicit request to spawned workers."""
     from dataclasses import replace
 
-    from memt_sglang.runtime.flash_prefill import (
+    from memt_sglang.runtime.execution.flash_prefill import (
         prefill_identity,
         validate_capture_request,
     )
@@ -372,7 +454,15 @@ def bootstrap(*, worker=True, replay_observer=None):
     """
     require_sglang()
     model = os.environ["MEMT_SGLANG_MODEL"]
-    if model == "memt-nano":
+    if model == "memt-qwen2-adapted":
+        from memt_sglang.models.qwen2.hf_config import register_qwen2_config
+
+        register_qwen2_config()
+    elif model == "memt-qwen35-adapted":
+        from memt_sglang.models.qwen35.hf_config import register_qwen35_config
+
+        register_qwen35_config()
+    elif model == "memt-nano":
         from memt_sglang.models.qwen.hf_config import register_qwen_config
 
         register_qwen_config()
@@ -380,13 +470,17 @@ def bootstrap(*, worker=True, replay_observer=None):
         from memt_sglang.models.deepseek.hf_config import register_deepseek_config
 
         register_deepseek_config()
+    elif model == "memt-pro":
+        from memt_sglang.models.nemotron.hf_config import register_nemotron_config
+
+        register_nemotron_config()
     else:
         raise ValueError("Invalid MemT worker model")
     from memt_sglang.models.common.loader import install_model_loader
 
     install_model_loader()
     if worker:
-        from memt_sglang.runtime import graph_stats
+        from memt_sglang.runtime.execution import graph_stats
 
         graph_stats.install_exit_summary(
             model=model,
@@ -395,7 +489,7 @@ def bootstrap(*, worker=True, replay_observer=None):
         )
     request = os.environ.get("MEMT_FLASH_PREFILL_REQUEST")
     if worker and model == "memt-flash" and request:
-        from memt_sglang.runtime.flash_prefill import (
+        from memt_sglang.runtime.execution.flash_prefill import (
             FlashPrefillIntent,
             install_native_worker,
         )
@@ -413,7 +507,7 @@ def bootstrap(*, worker=True, replay_observer=None):
 
 def run_scheduler(*args, **kwargs):
     bootstrap(worker=True)
-    from memt_sglang.runtime.hooks import install_scheduler_hooks
+    from memt_sglang.runtime.server.hooks import install_scheduler_hooks
 
     install_scheduler_hooks()
     from sglang.srt.managers.scheduler import run_scheduler_process
@@ -433,7 +527,7 @@ def init_tokenizer(*args, **kwargs):
     from sglang.srt.entrypoints.http_server import init_tokenizer_manager
 
     result = init_tokenizer_manager(*args, **kwargs)
-    from memt_sglang.runtime.hooks import install_tokenizer_control
+    from memt_sglang.runtime.server.hooks import install_tokenizer_control
 
     install_tokenizer_control(result[0])
     return result
@@ -477,12 +571,16 @@ def main(argv=None):
         os.environ["NCCL_ALGO"] = "allreduce:tree"
     # Memory injection uses the native BF16 output projection.
     os.environ["SGLANG_OPT_FP8_WO_A_GEMM"] = "0"
-    os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "memt_sglang.models"
+    os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "memt_sglang.models.registry"
     os.environ["MEMT_SGLANG_MODEL"] = identity["model"]
     os.environ["MEMT_MODEL_IDENTITY"] = identity["config_sha256"]
     os.environ["MEMT_STATE_DIRECTORY"] = (
         str(Path(options.state_directory).resolve()) if options.state_directory else ""
     )
+    if options.decision_log_directory:
+        os.environ["MEMT_DECISION_LOG_DIRECTORY"] = str(
+            Path(options.decision_log_directory).resolve()
+        )
     bootstrap(worker=False)
     from sglang.srt.entrypoints import http_server
     from sglang.srt.server_args import prepare_server_args
@@ -504,7 +602,7 @@ def main(argv=None):
         add_deterministic_attention_backend_choices(["dsv4"])
         add_radix_supported_deterministic_attention_backend_choices(["dsv4"])
 
-    from memt_sglang.runtime.http import install_http
+    from memt_sglang.runtime.server.http import install_http
 
     args = prepare_server_args(engine)
     resolve_mhc_prewarm(identity["model"], args.chunked_prefill_size)
@@ -551,11 +649,13 @@ def main(argv=None):
     identity["snapshot_identity"] = snapshot_identity(
         json.loads((model_path / "config.json").read_text()), tokenizer
     )
-    identity["memory_encoding"] = (
-        "qwen-text-raw-v1"
-        if identity["model"] == "memt-nano"
-        else "deepseek-v4-native-raw-v1"
-    )
+    identity["memory_encoding"] = {
+        "memt-qwen2-adapted": "qwen2-text-raw-v1",
+        "memt-qwen35-adapted": "qwen-text-raw-v1",
+        "memt-nano": "qwen-text-raw-v1",
+        "memt-flash": "deepseek-v4-native-raw-v1",
+        "memt-pro": "nemotron-text-raw-v1",
+    }[identity["model"]]
     os.environ["MEMT_HF_SNAPSHOT_IDENTITY"] = identity["snapshot_identity"]
     os.environ["MEMT_MEMORY_ENCODING"] = identity["memory_encoding"]
     install_http(http_server, identity, dp_size=args.dp_size)

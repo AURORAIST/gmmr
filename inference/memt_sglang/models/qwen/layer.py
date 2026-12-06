@@ -1,3 +1,5 @@
+# 实现 Nano 的记忆投影、门控和 RMS 归一化。提问读取固定状态，提交另外计算更新后的状态。
+
 """Full-head replicated memory; numerical methods come from the release."""
 
 import torch
@@ -5,10 +7,20 @@ from torch import nn
 from torch.nn import functional as F
 
 from memt_sglang.models.common.packed import validate_packed_inputs
+from memt_sglang.models.common.page_access import validate_page_inputs
+from memt_sglang.models.common.slot_writer import validate_slot_writer
 from memt_sglang.models.qwen.ops.normalization import l2norm
 from memt_sglang.models.qwen.ops.packed import token_memory_packed
 from memt_sglang.models.qwen.ops.query_plan import query_plan
 from memt_sglang.models.qwen.ops.read import memt_gdn2_read_fwd
+from memt_sglang.models.qwen.ops.reference import (
+    commit_scan as reference_commit_scan,
+)
+from memt_sglang.models.qwen.ops.reference import (
+    reference_l2norm,
+    snapshot_read,
+    validate_reference_inputs,
+)
 from memt_sglang.models.qwen.ops.slot_read import (
     slot_query_supported,
     slot_snapshot_read,
@@ -47,6 +59,10 @@ class MemTRMSNormGated(nn.Module):
 
 
 class QwenMemoryBlock(nn.Module):
+    # Capability flag consumed by MemTMatrixAdapter to enable opt-in TILED
+    # head-subset streaming. NemotronMemoryBlock inherits this.
+    supports_tiled_window = True
+
     def __init__(self, memory_config, *, device=None):
         super().__init__()
         hidden_size, num_heads, head_dim = (
@@ -58,11 +74,12 @@ class QwenMemoryBlock(nn.Module):
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.head_dim = head_dim
+        self.gate_rank = getattr(memory_config, "gate_rank", head_dim)
         self.value_dim = num_heads * head_dim
         self.read_scale = head_dim**-0.5
         self.qkv_rows = (num_heads * head_dim,) * 3
         erase_write_rows = (num_heads * head_dim,) * 2
-        self.gate_rows = (*erase_write_rows, head_dim, head_dim)
+        self.gate_rows = (*erase_write_rows, self.gate_rank, self.gate_rank)
         self.in_proj_rows = self.qkv_rows + self.gate_rows
         self.qkv_width = sum(self.qkv_rows)
         self.write_gate_rows = self.gate_rows[:-1]
@@ -70,8 +87,8 @@ class QwenMemoryBlock(nn.Module):
             self.qkv_width, self.qkv_width + sum(self.write_gate_rows)
         )
         self.in_proj = nn.Linear(hidden_size, sum(self.in_proj_rows), bias=False)
-        self.f_down = nn.Linear(head_dim, num_heads * head_dim, bias=False)
-        self.g_down = nn.Linear(head_dim, num_heads * head_dim, bias=False)
+        self.f_down = nn.Linear(self.gate_rank, num_heads * head_dim, bias=False)
+        self.g_down = nn.Linear(self.gate_rank, num_heads * head_dim, bias=False)
         self.decay_scale_log = nn.Parameter(torch.zeros(num_heads))
         self.decay_bias = nn.Parameter(torch.zeros(num_heads * head_dim))
         self.o_norm = MemTRMSNormGated(
@@ -121,7 +138,23 @@ class QwenMemoryBlock(nn.Module):
         commit,
         write_states,
     ):
+        if hidden_states.device.type != "cuda":
+            # Same algebra without kernels; the CPU state pool stores FP32.
+            return self._reference_packed(
+                hidden_states, read_states, lengths=lengths, commit=commit
+            )
         validate_packed_inputs(self, hidden_states, read_states, write_states, lengths)
+        return self._compute_packed(
+            hidden_states,
+            read_states,
+            lengths=lengths,
+            commit=commit,
+            write_states=write_states,
+        )
+
+    @torch.no_grad()
+    def _reference_packed(self, hidden_states, states, *, lengths, commit):
+        validate_reference_inputs(self, hidden_states, states, lengths)
         hidden_batch = hidden_states.unsqueeze(0)
         weight, dim = self.in_proj.weight, self.head_dim
         q, k, v = F.linear(hidden_batch, weight[: self.qkv_width]).split(
@@ -131,7 +164,77 @@ class QwenMemoryBlock(nn.Module):
             projection.view(1, len(hidden_states), self.num_heads, dim)
             for projection in (q, k, v)
         ]
-        output_gate = self.g_down(F.linear(hidden_batch, weight[-dim:]))
+        output_gate = self.g_down(F.linear(hidden_batch, weight[-self.gate_rank :]))
+        if not commit:
+            read = snapshot_read(
+                reference_l2norm(q).squeeze(0), states, lengths, self.read_scale
+            )
+            return self._reference_output(read, output_gate), None
+        erase, write, log_decay = self._write_gates(
+            F.linear(hidden_batch, weight[self._write_gate_slice]),
+            1,
+            len(hidden_states),
+        )
+        # The erase gate is folded into the key, as the serving path does.
+        key = (reference_l2norm(k).float() * erase.float()).to(k.dtype)
+        read, next_state = reference_commit_scan(
+            reference_l2norm(q).squeeze(0),
+            key.squeeze(0),
+            v.squeeze(0),
+            write.squeeze(0),
+            log_decay.squeeze(0),
+            states,
+            lengths,
+            scale=self.read_scale,
+            chunk_tokens=self.chunk_tokens,
+        )
+        return self._reference_output(read, output_gate), next_state
+
+    def _reference_output(self, read, output_gate):
+        dim = self.head_dim
+        output = self.o_norm(read.reshape(-1, dim), output_gate.reshape(-1, dim))
+        return output.view(len(read), self.value_dim)
+
+    @torch.no_grad()
+    def _reference_slots(
+        self, hidden_states, state_pool, read_slots, write_slots, *, lengths, commit
+    ):
+        """Answer the slot entry points from the FP32 pool without Triton.
+
+        Gather the confirmed source before scattering the result into Candidate.
+        Later commits may use that same private Candidate for both operations.
+        """
+        states = state_pool.index_select(0, read_slots.clamp_min(0))
+        residual, final = self._reference_packed(
+            hidden_states, states, lengths=lengths, commit=commit
+        )
+        if commit:
+            state_pool.index_copy_(0, write_slots, final)
+            return residual, None
+        return torch.where((read_slots >= 0)[:, None], residual, 0.0), None
+
+    def _compute_packed(
+        self,
+        hidden_states,
+        read_states,
+        *,
+        lengths,
+        commit,
+        write_states,
+        read_slots=None,
+        write_slots=None,
+        paged=False,
+    ):
+        hidden_batch = hidden_states.unsqueeze(0)
+        weight, dim = self.in_proj.weight, self.head_dim
+        q, k, v = F.linear(hidden_batch, weight[: self.qkv_width]).split(
+            self.qkv_rows, dim=-1
+        )
+        q, k, v = [
+            projection.view(1, len(hidden_states), self.num_heads, dim)
+            for projection in (q, k, v)
+        ]
+        output_gate = self.g_down(F.linear(hidden_batch, weight[-self.gate_rank :]))
         if not commit:
             # Read fixed snapshots with the released tiled reduction order.
             # Preserve QKV GEMM layout; a q-only GEMM can change rounding.
@@ -139,9 +242,21 @@ class QwenMemoryBlock(nn.Module):
             # Queries only need immutable reader tiles, not write-event metadata.
             # Cache by CPU lengths and CUDA stream, preserving the reader kernel.
             plan = query_plan(lengths, hidden_states.device)
-            read = memt_gdn2_read_fwd(
-                q, read_states, plan, self.read_scale, out_dtype=v.dtype
-            )
+            if paged:
+                read = slot_snapshot_read(
+                    q,
+                    read_states,
+                    plan,
+                    self.read_scale,
+                    out_dtype=v.dtype,
+                    state_slots=read_slots,
+                    paged=True,
+                    value_dim=self.head_dim,
+                )
+            else:
+                read = memt_gdn2_read_fwd(
+                    q, read_states, plan, self.read_scale, out_dtype=v.dtype
+                )
             output = self.o_norm(read.reshape(-1, dim), output_gate.reshape(-1, dim))
             return output.view(len(hidden_states), self.value_dim), None
         erase, write, log_decay = self._write_gates(
@@ -162,9 +277,64 @@ class QwenMemoryBlock(nn.Module):
             lengths=lengths,
             scale=self.read_scale,
             chunk_tokens=self.chunk_tokens,
+            read_slots=read_slots,
+            write_slots=write_slots,
+            paged=paged,
         )
         output = self.o_norm(read.reshape(-1, dim), output_gate.reshape(-1, dim))
         return output.view(len(hidden_states), self.value_dim), next_state
+
+    @torch.no_grad()
+    def packed_commit_slots(
+        self, hidden_states, state_pool, read_slots, write_slots, *, lengths
+    ):
+        if hidden_states.device.type != "cuda":
+            return self._reference_slots(
+                hidden_states,
+                state_pool,
+                read_slots,
+                write_slots,
+                lengths=lengths,
+                commit=True,
+            )
+        validate_slot_writer(self, hidden_states, state_pool, read_slots, lengths)
+        validate_slot_writer(self, hidden_states, state_pool, write_slots, lengths)
+        return self._compute_packed(
+            hidden_states,
+            state_pool,
+            lengths=lengths,
+            commit=True,
+            write_states=state_pool,
+            read_slots=read_slots,
+            write_slots=write_slots,
+        )
+
+    @torch.no_grad()
+    def packed_commit_pages(self, hidden_states, read_pages, write_pages, *, lengths):
+        validate_page_inputs(self, hidden_states, read_pages, lengths, write_pages)
+        return self._compute_packed(
+            hidden_states,
+            read_pages,
+            lengths=lengths,
+            commit=True,
+            write_states=read_pages,
+            read_slots=read_pages,
+            write_slots=write_pages,
+            paged=True,
+        )
+
+    @torch.no_grad()
+    def packed_query_pages(self, hidden_states, read_pages, *, lengths):
+        validate_page_inputs(self, hidden_states, read_pages, lengths)
+        return self._compute_packed(
+            hidden_states,
+            read_pages,
+            lengths=lengths,
+            commit=False,
+            write_states=None,
+            read_slots=read_pages,
+            paged=True,
+        )
 
     def query_capture_constants(self, lengths):
         """Strong graph owners outlive the bounded per-stream plan cache."""
@@ -179,6 +349,10 @@ class QwenMemoryBlock(nn.Module):
         *,
         lengths,
     ):
+        if hidden_states.device.type != "cuda":
+            return self._reference_slots(
+                hidden_states, state_pool, slots, None, lengths=lengths, commit=False
+            )
         if not slot_query_supported(self, hidden_states, state_pool, slots, lengths):
             states = state_pool.index_select(0, slots)
             return self.packed(
@@ -199,7 +373,7 @@ class QwenMemoryBlock(nn.Module):
             projection.view(1, len(hidden_states), self.num_heads, dim)
             for projection in (q, k, v)
         ]
-        output_gate = self.g_down(F.linear(hidden_batch, weight[-dim:]))
+        output_gate = self.g_down(F.linear(hidden_batch, weight[-self.gate_rank :]))
         q = l2norm(q.contiguous())
         plan = query_plan(lengths, hidden_states.device)
         read = slot_snapshot_read(

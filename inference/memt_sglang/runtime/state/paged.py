@@ -1,0 +1,314 @@
+"""Segment leases backed by independently allocated full-head GPU pages."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import torch
+
+from memt_sglang.runtime.state.device import StatePool
+from memt_sglang.runtime.state.page_pool import PagePool
+
+
+class _PageBundles(Mapping):
+    def __init__(self, pool):
+        self.pool = pool
+        self.native = {}
+
+    def __getitem__(self, slot):
+        delegate = self.pool.matrix_delegate
+        return delegate.bundle(slot) if delegate is not None else self.native[slot]
+
+    def __iter__(self):
+        delegate = self.pool.matrix_delegate
+        return iter(delegate.object_ids if delegate is not None else self.native)
+
+    def __len__(self):
+        delegate = self.pool.matrix_delegate
+        return len(delegate.object_ids if delegate is not None else self.native)
+
+
+@dataclass(frozen=True)
+class PageLayer:
+    shape: tuple
+    device: torch.device
+    dtype: torch.dtype = torch.float32
+
+
+class PagedStatePool(StatePool):
+    state_layout = "paged"
+
+    def __init__(self, *args, page_slab_bytes=2 << 20, **kwargs):
+        self.page_slab_bytes = page_slab_bytes
+        self.page_pools = {}
+        self.matrix_delegate = None
+        self.bundles = _PageBundles(self)
+        self._transfer_pages = {}
+        self._pinned_pages = {}
+        if type(page_slab_bytes) is not int or page_slab_bytes < 1:
+            raise ValueError("Page slab bytes must be a positive integer")
+        super().__init__(*args, **kwargs)
+
+    def _allocate_storage(self):
+        if self.device.type != "cuda":
+            raise ValueError("Paged state execution requires CUDA")
+        counts = {}
+        for shape in self.geometry.layer_shapes.values():
+            if len(shape) != 4 or shape[0] != 1:
+                raise ValueError("Paged state expects local layer shape [1,H,K,V]")
+            key = tuple(shape[-2:])
+            counts[key] = counts.get(key, 0) + self.capacity * shape[1]
+        self.page_pools = {
+            key: PagePool(key, count, self.device, slab_bytes=self.page_slab_bytes)
+            for key, count in counts.items()
+        }
+        return {
+            layer: PageLayer((self.capacity, *shape), self.device)
+            for layer, shape in self.geometry.layer_shapes.items()
+        }
+
+    @property
+    def nbytes(self):
+        return sum(pool.nbytes for pool in self.page_pools.values())
+
+    def install_matrix_delegate(self, delegate):
+        if self._slots._allocated or self.matrix_delegate is not None:
+            raise RuntimeError("Matrix delegation must precede state allocation")
+        self.matrix_delegate = delegate
+
+    def take_slot(self):
+        bundle = self._slots.take_slot()
+        if self.matrix_delegate is not None:
+            try:
+                self.matrix_delegate.create(bundle.slot_id)
+            except BaseException:
+                self._slots.return_slot(bundle)
+                raise
+            return bundle
+        pages = {}
+        acquired = []
+        try:
+            for layer, shape in self.geometry.layer_shapes.items():
+                pool = self.page_pools[tuple(shape[-2:])]
+                leases = []
+                for _ in range(shape[1]):
+                    page = pool.take()
+                    acquired.append(page)
+                    leases.append(page)
+                pages[layer] = tuple(leases)
+            self.bundles.native[bundle.slot_id] = pages
+        except BaseException:
+            for page in reversed(acquired):
+                self.page_pools[page.geometry].release(page)
+            self._slots.return_slot(bundle)
+            raise
+        return bundle
+
+    def validate_slot(self, lease):
+        super().validate_slot(lease)
+        for pages in self.bundles[lease.slot_id].values():
+            for page in pages:
+                self.page_pools[page.geometry].validate(page)
+
+    def _pages(self, lease):
+        self.validate_slot(lease)
+        return tuple(
+            page for pages in self.bundles[lease.slot_id].values() for page in pages
+        )
+
+    def validate_access(self, lease, *, owner=None):
+        self.validate_slot(lease)
+        super().validate_access(lease, owner=owner)
+        for page in self._pages(lease):
+            self.page_pools[page.geometry].slots.validate_access(
+                page.physical, owner=owner
+            )
+
+    def validate_read(self, lease):
+        self.validate_slot(lease)
+        super().validate_read(lease)
+        for page in self._pages(lease):
+            self.page_pools[page.geometry].slots.validate_read(page.physical)
+
+    def acquire_transfer(self, lease, owner):
+        self.validate_access(lease)
+        pages = self._pages(lease)
+        super().acquire_transfer(lease, owner)
+        acquired = []
+        try:
+            for page in pages:
+                self.page_pools[page.geometry].slots.acquire_transfer(
+                    page.physical, owner
+                )
+                acquired.append(page)
+        except BaseException:
+            for page in reversed(acquired):
+                self.page_pools[page.geometry].slots.release_transfer(
+                    page.physical, owner
+                )
+            super().release_transfer(lease, owner)
+            raise
+        self._transfer_pages[lease, owner] = pages
+
+    def release_transfer(self, lease, owner):
+        pages = self._transfer_pages[lease, owner]
+        for page in pages:
+            self.page_pools[page.geometry].slots.release_transfer(page.physical, owner)
+        super().release_transfer(lease, owner)
+        del self._transfer_pages[lease, owner]
+        if self.matrix_delegate is not None:
+            self.matrix_delegate.collect()
+
+    def pin_slot(self, lease, owner):
+        super().pin_slot(lease, owner)
+        pages = self._pages(lease)
+        acquired = []
+        try:
+            for page in pages:
+                self.page_pools[page.geometry].slots.pin_slot(page.physical, owner)
+                acquired.append(page)
+        except BaseException:
+            for page in reversed(acquired):
+                self.page_pools[page.geometry].slots.unpin_slot(page.physical, owner)
+            super().unpin_slot(lease, owner)
+            raise
+        self._pinned_pages[lease, owner] = pages
+
+    def unpin_slot(self, lease, owner):
+        pages = self._pinned_pages[lease, owner]
+        for page in pages:
+            self.page_pools[page.geometry].slots.unpin_slot(page.physical, owner)
+        super().unpin_slot(lease, owner)
+        del self._pinned_pages[lease, owner]
+        if self.matrix_delegate is not None:
+            self.matrix_delegate.collect()
+
+    def set_content_version(self, lease, version):
+        if self.matrix_delegate is not None:
+            self.validate_slot(lease)
+            self.matrix_delegate.set_version(lease.slot_id, version)
+            return
+        for page in self._pages(lease):
+            self.page_pools[page.geometry].versions[page.physical.slot_id] = version
+
+    def validate_content_version(self, lease, version):
+        from memt_sglang.protocol import SessionError
+
+        for page in self._pages(lease):
+            if (
+                self.page_pools[page.geometry].versions[page.physical.slot_id]
+                != version
+            ):
+                raise SessionError(
+                    "Page version does not match the segment GPU replica"
+                )
+
+    def page_views(self, layer, slot):
+        lease = self._lease(slot)
+        self.validate_slot(lease)
+        return tuple(
+            self.page_pools[p.geometry].view(p) for p in self.bundles[slot][layer]
+        )
+
+    def _lease(self, slot):
+        from memt_sglang.runtime.state.types import PhysicalSlotLease
+
+        return PhysicalSlotLease(slot, self._slots._allocated.get(slot, -1))
+
+    def read_layer(self, slot, layer):
+        return torch.stack(self.page_views(layer, slot)).unsqueeze(0)
+
+    def _versions(self, lease):
+        return {
+            layer: tuple(
+                self.page_pools[page.geometry].versions[page.physical.slot_id]
+                for page in pages
+            )
+            for layer, pages in self.bundles[lease.slot_id].items()
+        }
+
+    def _restore_versions(self, lease, versions):
+        for layer, pages in self.bundles[lease.slot_id].items():
+            for page, version in zip(pages, versions[layer], strict=True):
+                self.page_pools[page.geometry].versions[page.physical.slot_id] = version
+
+    def write_layer(self, slot, layer, value, *, owner=None):
+        if self.matrix_delegate is not None:
+            lease = self._lease(slot)
+            self.validate_slot(lease)
+            versions = self._versions(lease)
+            self.matrix_delegate.write(lease.slot_id, layer, value, owner=owner)
+            self._restore_versions(lease, versions)
+            return
+        for head, page in enumerate(self.page_views(layer, slot)):
+            if value is None:
+                page.zero_()
+            else:
+                page.copy_(value[0, head])
+
+    def page_table(self, layer, slots):
+        shape = self.geometry.layer_shapes[layer]
+        pool = self.page_pools[tuple(shape[-2:])]
+        ids = []
+        valid = []
+        for slot in slots:
+            if slot < 0:
+                ids.extend([0] * shape[1])
+                valid.extend([False] * shape[1])
+                continue
+            self.validate_slot(self._lease(slot))
+            ids.extend(page.physical.slot_id for page in self.bundles[slot][layer])
+            valid.extend([True] * shape[1])
+        indices = torch.tensor(ids, dtype=torch.int64, device=self.device)
+        mask = torch.tensor(valid, dtype=torch.bool, device=self.device)
+        return torch.where(mask, pool.addresses.index_select(0, indices), 0).view(
+            len(slots), shape[1]
+        )
+
+    def zero_slot(self, lease):
+        self.validate_access(lease)
+        owner = object()
+        self.acquire_transfer(lease, owner)
+        try:
+            for layer in self.storage:
+                self.write_layer(lease.slot_id, layer, None, owner=owner)
+        finally:
+            self._complete_mutation((lease,), owner)
+
+    def copy_slot(self, source, destination):
+        self.validate_access(source)
+        self.validate_access(destination)
+        owner = object()
+        self.acquire_transfer(source, owner)
+        try:
+            self.acquire_transfer(destination, owner)
+        except BaseException:
+            self.release_transfer(source, owner)
+            raise
+        try:
+            if self.matrix_delegate is not None:
+                versions = self._versions(destination)
+                self.matrix_delegate.copy(
+                    source.slot_id, destination.slot_id, owner=owner
+                )
+                self._restore_versions(destination, versions)
+            else:
+                for layer in self.storage:
+                    for read, write in zip(
+                        self.page_views(layer, source.slot_id),
+                        self.page_views(layer, destination.slot_id),
+                        strict=True,
+                    ):
+                        write.copy_(read)
+        finally:
+            self._complete_mutation((source, destination), owner)
+
+    def return_slot(self, lease):
+        self.zero_slot(lease)
+        if self.matrix_delegate is not None:
+            self.matrix_delegate.drop(lease.slot_id)
+        else:
+            for pages in self.bundles[lease.slot_id].values():
+                for page in pages:
+                    self.page_pools[page.geometry].release(page)
+            del self.bundles.native[lease.slot_id]
+        self._slots.return_slot(lease)

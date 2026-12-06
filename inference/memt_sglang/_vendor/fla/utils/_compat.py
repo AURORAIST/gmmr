@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 探测 Python 模块及 CUDA 编译器 nvcc 是否可用，并缓存部分探测结果。
+
 import functools
 import importlib.metadata
 import inspect

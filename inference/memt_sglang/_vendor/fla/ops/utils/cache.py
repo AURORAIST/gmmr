@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+# 支持 Triton 自动调优配置的查找与缓存，按设备和算子输入特征复用已有配置。
+
 import dataclasses
 import enum
 import json
