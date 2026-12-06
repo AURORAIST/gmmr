@@ -12,6 +12,7 @@ from gmmr import (
     MatrixDescriptor,
     Runtime,
     Region,
+    StencilOperation,
     StreamingExecutor,
     StreamingExecutionError,
     StreamingPlanError,
@@ -391,6 +392,97 @@ class Step9StreamingTests(unittest.TestCase):
             self.assertEqual(result.report.tiles_processed, 0)
             self.assertEqual(result.handle.read().shape, (0, 4))
             self.assertEqual(pool.stats().allocated_bytes, runtime.device_residency.stats().resident_bytes)
+        finally:
+            runtime.close()
+            pool.close()
+
+    def test_iter_tiles_reverse_matches_the_reversed_forward_sequence(self):
+        for axis_order in ((0, 1), (1, 0)):
+            descriptor = self.make_descriptor(
+                shape=(5, 7), page_shape=(2, 3), axis_order=axis_order
+            )
+            plan = AccessPlan.for_map(
+                (descriptor,), descriptor,
+                workspace_bytes=0,
+                pool_capacity_bytes=64,
+                residency_capacity_bytes=64,
+                alignment=1,
+            )
+            forward = [
+                (tile.coordinate, tile.region.starts, tile.region.stops,
+                 tile.input_bytes, tile.output_bytes)
+                for tile in plan.iter_tiles()
+            ]
+            backward = [
+                (tile.coordinate, tile.region.starts, tile.region.stops,
+                 tile.input_bytes, tile.output_bytes)
+                for tile in plan.iter_tiles(reverse=True)
+            ]
+            self.assertEqual(plan.tile_count, 9)
+            self.assertEqual(backward, list(reversed(forward)))
+
+    def test_iter_tiles_reverse_of_an_empty_plan_yields_nothing(self):
+        descriptor = self.make_descriptor(shape=(0, 4), page_shape=(2, 2))
+        plan = AccessPlan.for_map(
+            (descriptor,), descriptor,
+            workspace_bytes=0,
+            pool_capacity_bytes=64,
+            residency_capacity_bytes=64,
+            alignment=1,
+        )
+        self.assertEqual(plan.tile_count, 0)
+        self.assertEqual(list(plan.iter_tiles()), [])
+        self.assertEqual(list(plan.iter_tiles(reverse=True)), [])
+
+    def test_repeated_map_alternates_scan_direction_and_reduces_h2d(self):
+        # Eight 16-byte Pages with room for six of them: a forward pass over a
+        # cold or fully rotated cache misses on every Page.
+        runtime, pool = self.make_runtime(pool_bytes=160, cache_bytes=96)
+        descriptor = self.make_descriptor(shape=(4, 8), page_shape=(2, 2))
+        data = np.arange(32, dtype=np.float32).reshape(4, 8)
+        source = runtime.create_matrix(descriptor, data)
+        operation = AffineOperation(scale=2.0, bias=1.0)
+
+        def run():
+            before = runtime.stats().device_residency.upload_count
+            result = StreamingExecutor(runtime).transform(source, operation)
+            uploads = runtime.stats().device_residency.upload_count - before
+            np.testing.assert_array_equal(result.handle.read(), data * 2.0 + 1.0)
+            return uploads
+
+        try:
+            first = run()
+            second = run()
+            third = run()
+            self.assertEqual(first, descriptor.page_count)
+            self.assertLess(second, first)
+            self.assertLessEqual(third, second)
+        finally:
+            runtime.close()
+            pool.close()
+
+    def test_halo_dependency_map_keeps_forward_scan_order(self):
+        runtime, pool = self.make_runtime(pool_bytes=256, cache_bytes=192, host_bytes=64)
+        descriptor = self.make_descriptor(shape=(9, 9), page_shape=(3, 3))
+        data = np.arange(81, dtype=np.float32).reshape(9, 9)
+        source = runtime.create_matrix(descriptor, data)
+        padded = np.pad(data.astype(np.float64), 1)
+        expected = sum(
+            padded[dy:dy + 9, dx:dx + 9] for dy in range(3) for dx in range(3)
+        ) / 9.0
+
+        def run():
+            before = runtime.stats().device_residency.upload_count
+            result = StreamingExecutor(runtime).transform(source, StencilOperation())
+            uploads = runtime.stats().device_residency.upload_count - before
+            np.testing.assert_allclose(result.handle.read(), expected, rtol=1e-6)
+            return uploads
+
+        try:
+            first = run()
+            second = run()
+            self.assertEqual(first, descriptor.page_count)
+            self.assertGreaterEqual(second, first)
         finally:
             runtime.close()
             pool.close()

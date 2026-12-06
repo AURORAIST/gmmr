@@ -199,6 +199,7 @@ class Runtime:
         )
         self.snapshot_manager = SnapshotManager(self.runtime_id)
         self._metadata_lock = RLock()
+        self._scan_directions: dict = {}
         self._closed = False
         self._gc_run_count = 0
         self.device_pool = None
@@ -249,6 +250,15 @@ class Runtime:
     def _ensure_open(self):
         if self._closed:
             raise RuntimeClosed("Runtime is closed")
+
+    def _next_scan_reverse(self, key) -> bool:
+        """Return the scan direction for a repeated pass over the same sources."""
+        with self._metadata_lock:
+            reverse = self._scan_directions.pop(key, False)
+            self._scan_directions[key] = not reverse
+            if len(self._scan_directions) > 32:
+                self._scan_directions.pop(next(iter(self._scan_directions)))
+            return reverse
 
     # -- durable storage -------------------------------------------------- #
 

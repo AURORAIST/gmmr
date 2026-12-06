@@ -345,7 +345,16 @@ class OverlappedStreamingExecutor(StreamingExecutor):
                     max_host_output = max(max_host_output, nbytes)
                     tiles_processed += 1
 
-                for tile in plan.iter_tiles():
+                # Only dependency-free maps may reorder Tiles: halo and
+                # previous-output operators depend on the declared order.
+                dependencies, _dependency_mode = self._dependency_contract(operation)
+                if dependencies is None:
+                    scan_key = tuple(handle.object_id for handle in source_handles)
+                    reverse = self.runtime._next_scan_reverse(scan_key)
+                else:
+                    reverse = False
+
+                for tile in plan.iter_tiles(reverse=reverse):
                     if len(pending) >= self.pipeline_depth:
                         finalize_oldest()
 

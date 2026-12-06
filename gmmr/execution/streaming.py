@@ -223,28 +223,47 @@ class AccessPlan:
         if pool_capacity <= 0:
             raise StreamingPlanError("DevicePool capacity must be positive")
 
-    def iter_tiles(self):
-        """Yield tiles lazily in the first input descriptor's declared axis order."""
+    def iter_tiles(self, *, reverse: bool = False):
+        """Yield tiles lazily in the first input descriptor's declared axis order.
+
+        ``reverse=True`` yields the exact reverse of that sequence, decoded from
+        a descending flat index, so a repeated pass over the same sources can
+        start where the previous pass left resident Pages without materializing
+        the tile list.
+        """
         descriptor = self.input_descriptors[0]
         if self.tile_count == 0:
             return
         axes = descriptor.layout.axis_order
         ranges = [range(descriptor.page_grid[axis]) for axis in axes]
+        if reverse:
+            grid = [len(item) for item in ranges]
+            total = prod(grid)
+            for flat in range(total - 1, -1, -1):
+                remainder = flat
+                values = [0] * len(grid)
+                for index in range(len(grid) - 1, -1, -1):
+                    remainder, values[index] = divmod(remainder, grid[index])
+                yield self._tile(descriptor, axes, values)
+            return
         for ordered_coordinate in product(*ranges):
-            coordinate = [0] * descriptor.rank
-            for axis, value in zip(axes, ordered_coordinate):
-                coordinate[axis] = value
-            coordinate = tuple(coordinate)
-            region = descriptor.page_valid_region(coordinate)
-            input_bytes = tuple(
-                int(prod(region.shape) * item.itemsize)
-                for item in self.input_descriptors
-            )
-            output_bytes = (
-                int(prod(region.shape) * self.output_descriptor.itemsize)
-                if self.output_descriptor is not None else 0
-            )
-            yield TileAccess(coordinate, region, input_bytes, output_bytes)
+            yield self._tile(descriptor, axes, ordered_coordinate)
+
+    def _tile(self, descriptor, axes, values):
+        coordinate = [0] * descriptor.rank
+        for axis, value in zip(axes, values):
+            coordinate[axis] = value
+        coordinate = tuple(coordinate)
+        region = descriptor.page_valid_region(coordinate)
+        input_bytes = tuple(
+            int(prod(region.shape) * item.itemsize)
+            for item in self.input_descriptors
+        )
+        output_bytes = (
+            int(prod(region.shape) * self.output_descriptor.itemsize)
+            if self.output_descriptor is not None else 0
+        )
+        return TileAccess(coordinate, region, input_bytes, output_bytes)
 
 
 class StreamingOperation(Protocol):
@@ -969,7 +988,15 @@ class StreamingExecutor:
                 max_host_output = 0
                 tiles_processed = 0
 
-                for tile in plan.iter_tiles():
+                # Only dependency-free maps may reorder Tiles: halo and
+                # previous-output operators depend on the declared order.
+                if dependencies is None:
+                    scan_key = tuple(handle.object_id for handle in source_handles)
+                    reverse = self.runtime._next_scan_reverse(scan_key)
+                else:
+                    reverse = False
+
+                for tile in plan.iter_tiles(reverse=reverse):
                     page_leases = []
                     device_leases = []
                     buffers = []
@@ -1121,6 +1148,9 @@ class StreamingExecutor:
             peak_resident = start_residency.resident_bytes
             input_bytes_processed = 0
             tiles_processed = 0
+            # Reductions stay in forward Page order: reducers such as SumReducer
+            # accumulate in float64 by Page order, so a serpentine scan would
+            # change the result.
             for tile in plan.iter_tiles():
                 lease = None
                 workspace_buffer = None
