@@ -34,19 +34,30 @@ class VABPPlanner:
         tasks = batch.by_id()
         deps = {task_id: set(task.after) for task_id, task in tasks.items()}
 
-        # Conservative write ordering: preserve declaration order for tasks
-        # that touch the same object and where at least one task writes it.
-        previous = {}
+        # Read-only tasks on an object remain reorderable. If any task writes
+        # that object, serialize all of its accesses in batch declaration order.
+        # This is intentionally conservative until task-level version binding
+        # and write visibility barriers are integrated with Runtime execution.
+        accesses = {}
+        written_objects = set()
         for task in batch.tasks:
-            touched = {getattr(h, "object_id", id(h)) for h in task.sources}
+            read_objects = {
+                getattr(handle, "object_id", id(handle))
+                for handle in task.sources
+            }
+            for object_id in read_objects:
+                accesses.setdefault(object_id, []).append(task.task_id)
             if task.destination is not None:
-                touched.add(getattr(task.destination, "object_id", id(task.destination)))
-            writes = task.destination is not None
-            for object_id in touched:
-                prior = previous.get(object_id)
-                if prior is not None and (writes or prior[1]):
-                    deps[task.task_id].add(prior[0])
-                previous[object_id] = (task.task_id, writes)
+                object_id = getattr(task.destination, "object_id", id(task.destination))
+                accesses.setdefault(object_id, []).append(task.task_id)
+                written_objects.add(object_id)
+
+        for object_id in written_objects:
+            sequence = accesses[object_id]
+            # A task may read and write the same object; it is one access node.
+            sequence = list(dict.fromkeys(sequence))
+            for previous, current in zip(sequence, sequence[1:]):
+                deps[current].add(previous)
         return tasks, deps
 
     def plan(self, batch: BatchSpec) -> PlanReport:
