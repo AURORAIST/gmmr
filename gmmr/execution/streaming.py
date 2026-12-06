@@ -1115,13 +1115,20 @@ class StreamingExecutor:
                                 uses.enter_context(output_lease.use_on(self.stream))
                                 if workspace_lease is not None:
                                     uses.enter_context(workspace_lease.use_on(self.stream))
-                                returns = operation.process_tile(
-                                    input_views, output_view, workspace_view, tile, self.stream
-                                ) if dependencies is None else self._run_dependent_tile(
-                                    operation, dependencies, tile, source_handles,
-                                    input_descriptors, input_views, output_view,
-                                    workspace_view, snapshots=snapshots,
+                                tile_dependencies = (
+                                    () if dependencies is None else tuple(dependencies(tile))
                                 )
+                                if not tile_dependencies:
+                                    returns = operation.process_tile(
+                                        input_views, output_view, workspace_view,
+                                        tile, self.stream,
+                                    )
+                                else:
+                                    returns = self._run_dependent_tile(
+                                        operation, dependencies, tile, source_handles,
+                                        input_descriptors, input_views, output_view,
+                                        workspace_view, snapshots=snapshots,
+                                    )
                                 returned = returns
                                 if returned is not None:
                                     raise TypeError(
