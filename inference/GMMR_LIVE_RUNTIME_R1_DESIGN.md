@@ -195,7 +195,9 @@ The R1a branch now adds an opt-in `external_storage=True` mode to `PagedStatePoo
 - Slot create/drop, version updates, writes, copies, and collection are delegated to the external backend.
 - Native page views, direct layer reads, and GPU page-table access fail closed in this mode.
 - `MemoryRuntime` explicitly rejects this mode until the live execution backend is wired, preventing an accidental construction of `MatrixPoolBridge` over an empty page-pool set.
-- Focused fake-backend tests were added in `tests/state/test_state_external_storage.py`.
+- Ten focused fake-backend tests were added in `tests/state/test_state_external_storage.py`.
+- The focused validation command is `cd inference && python -m pytest tests/state/test_state_external_storage.py -q`, followed by the existing state/residency/matrix suites.
+- No GitHub Actions run or commit status was reported for this branch, so these tests are committed but **not yet verified as passing**.
 
 This is an intentionally incomplete seam, not a claim that MemT can already execute with external storage. In particular, `StateRecord` and `MemoryResidencyManager` still describe/admit the current slot as a latest GPU copy. R1b/R1d must replace that assumption with an explicit external-state binding and must not route GMMR-backed states through GPU LRU migration or native page-table execution.
 
