@@ -10,6 +10,7 @@ from gmmr import (
     Runtime,
     SumReducer,
 )
+from gmmr.adapters.reference import ReferenceAdapter
 from gmmr.planning import (
     BatchExecutionError,
     BatchSpec,
@@ -168,6 +169,43 @@ class VABPBatchExecutorTests(unittest.TestCase):
             self.assertEqual(error.committed_task_ids, ("committed-update",))
             np.testing.assert_array_equal(handle.read(), data + 5)
             self.assertEqual(runtime.stats().active_snapshot_count, 0)
+
+    def test_adapter_contract_builds_and_executes_declared_operators(self):
+        data = np.arange(16, dtype=np.float32).reshape(4, 4)
+        with open_cpu() as runtime:
+            handle = runtime.create_matrix(descriptor(), data)
+            adapter = ReferenceAdapter()
+            contract = adapter.open(handle)
+            batch = BatchSpec((
+                TaskSpec.from_adapter(
+                    "adapter-affine",
+                    contract,
+                    "reference.affine",
+                    (handle,),
+                    destination=handle,
+                ),
+                TaskSpec.from_adapter(
+                    "adapter-sum",
+                    contract,
+                    "reference.sum",
+                    (handle,),
+                    after=("adapter-affine",),
+                    read_mode="after_dependencies",
+                ),
+            ))
+
+            result = execute_batch(runtime, batch)
+            expected = data * 2 + 1
+
+            np.testing.assert_array_equal(handle.read(), expected)
+            self.assertEqual(
+                result.results["adapter-sum"].value,
+                float(expected.sum()),
+            )
+            self.assertEqual(
+                result.committed_task_ids,
+                ("adapter-affine",),
+            )
 
     def test_stale_in_place_update_mode_is_rejected_before_any_commit(self):
         data = np.arange(16, dtype=np.float32).reshape(4, 4)
