@@ -1,6 +1,6 @@
 # GMMR × MemT Live Runtime Adapter — R1 Design
 
-**Status:** Design for review; no live runtime code changed in this commit  
+**Status:** R1a code committed; local/CI execution validation pending  
 **Target:** MemT `main` at `d59a276c130cbe14557b39401d24d91601880eb9`  
 **GMMR baseline:** `AURORAIST/gmmr` `main` at `6ace0712a3ed933c084815d19605d331f936a387`  
 **Branch:** `integration/gmmr-live-runtime-r1`
@@ -184,6 +184,20 @@ For R1, reject combinations that are not yet supported:
 - `MEMT_TILED_WINDOW_BYTES > 0`;
 - native page-table bindings;
 - a second MemT HostStatePool layered on top of the GMMR backing store.
+
+### 6.4 R1a implementation checkpoint
+
+The R1a branch now adds an opt-in `external_storage=True` mode to `PagedStatePool`:
+
+- It preserves MemT's fixed-capacity slot allocator, generation checks, pins, and transfer-owner guards.
+- It returns logical `PageLayer` geometry descriptors but allocates no MemT `PagePool` objects; reported MemT page-pool bytes are zero.
+- `install_external_backend()` must run before the first slot allocation and validates the backend lifecycle surface.
+- Slot create/drop, version updates, writes, copies, and collection are delegated to the external backend.
+- Native page views, direct layer reads, and GPU page-table access fail closed in this mode.
+- `MemoryRuntime` explicitly rejects this mode until the live execution backend is wired, preventing an accidental construction of `MatrixPoolBridge` over an empty page-pool set.
+- Focused fake-backend tests were added in `tests/state/test_state_external_storage.py`.
+
+This is an intentionally incomplete seam, not a claim that MemT can already execute with external storage. In particular, `StateRecord` and `MemoryResidencyManager` still describe/admit the current slot as a latest GPU copy. R1b/R1d must replace that assumption with an explicit external-state binding and must not route GMMR-backed states through GPU LRU migration or native page-table execution.
 
 ## 7. Correctness and visibility rules
 
