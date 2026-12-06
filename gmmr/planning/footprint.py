@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from math import prod
 from typing import Iterator
@@ -376,22 +377,26 @@ class BatchBindings:
 
 
 class VersionAwareCostModel:
-    """Estimate incremental DevicePool upload bytes by immutable PageVersion.
+    """Estimate DevicePool uploads with PageVersion identity and an LRU model.
 
-    Existing residency is queried through the Runtime manager. Pages loaded by
-    earlier selected tasks are assumed reusable only while the conservative
-    model has remaining capacity. Deferred reads use a cold-byte estimate based
-    on their stable matrix descriptors; their actual PageVersion identities are
-    bound only after predecessor commits.
+    With task admissions, the model walks each GMMR AccessPlan in execution
+    order and simulates cache hits/evictions without mutating PageResidencyManager.
+    Existing LRU order is observed through its read-only snapshot hook. Unknown
+    in-flight/foreign allocations are treated as opaque occupancy, which may
+    overestimate misses rather than invent hits.
+
+    Without admissions, a compatibility estimator remains available for
+    isolated footprint inspection.
     """
 
-    def __init__(self, bindings: BatchBindings):
+    def __init__(self, bindings: BatchBindings, *, admissions=None):
         if not isinstance(bindings, BatchBindings):
             raise TypeError("bindings must be BatchBindings")
         bindings._ensure_open()
         self.bindings = bindings
         self.runtime = bindings.runtime
         self.manager = self.runtime.device_residency
+        self.admissions = admissions
         self.capacity_bytes = (
             0 if self.manager is None else self.manager.capacity_bytes
         )
@@ -400,6 +405,24 @@ class VersionAwareCostModel:
             0 if self.manager is None else self.manager.stats().resident_bytes
         )
 
+        self._lru = OrderedDict()
+        self._resident_bytes = 0
+        self._opaque_resident_bytes = 0
+        self._opaque_pool_bytes = 0
+        if self.manager is not None and admissions is not None:
+            manager_stats = self.manager.stats()
+            for page_version_id, byte_length in self.manager._lru_snapshot():
+                key = (self.runtime.runtime_id, page_version_id)
+                self._lru[key] = byte_length
+                self._resident_bytes += byte_length
+            self._opaque_resident_bytes = max(
+                0, manager_stats.resident_bytes - self._resident_bytes
+            )
+            pool_allocated = self.runtime.device_pool.stats().allocated_bytes
+            self._opaque_pool_bytes = max(
+                0, pool_allocated - manager_stats.resident_bytes
+            )
+
     def _is_resident(self, page: PageVersionFootprint) -> bool:
         if page.key in self._assumed_resident:
             return True
@@ -407,12 +430,83 @@ class VersionAwareCostModel:
             return False
         return self.manager.get_replica(page.page_version_id) is not None
 
+    def _task_capacity(self, access_plan) -> int:
+        input_live = sum(access_plan.max_input_page_bytes)
+        transient = max(0, access_plan.minimum_pool_bytes - input_live)
+        pool_available = (
+            access_plan.pool_capacity_bytes
+            - transient
+            - self._opaque_pool_bytes
+        )
+        return max(
+            0,
+            min(access_plan.residency_capacity_bytes, pool_available),
+        )
+
+    def _simulate_accesses(self, task, *, commit: bool) -> int:
+        footprint = self.bindings.footprint_for(task.task_id)
+        if footprint.deferred:
+            return footprint.estimated_cold_bytes
+        admission = self.admissions[task.task_id]
+        access_plan = admission.access_plan
+        capacity = self._task_capacity(access_plan)
+
+        lru = self._lru if commit else self._lru.copy()
+        resident_bytes = self._resident_bytes
+        transfer_bytes = 0
+
+        while self._opaque_resident_bytes + resident_bytes > capacity and lru:
+            _, reclaimed = lru.popitem(last=False)
+            resident_bytes -= reclaimed
+
+        for _, pages in footprint.iter_tile_pages(access_plan):
+            pinned = set()
+            for page in pages:
+                key = page.key
+                if key in lru:
+                    lru.move_to_end(key)
+                    pinned.add(key)
+                    continue
+
+                transfer_bytes += page.nbytes
+                if page.nbytes > capacity:
+                    continue
+
+                while (
+                    self._opaque_resident_bytes + resident_bytes + page.nbytes
+                    > capacity
+                ):
+                    victim = next(
+                        (candidate for candidate in lru if candidate not in pinned),
+                        None,
+                    )
+                    if victim is None:
+                        break
+                    reclaimed = lru.pop(victim)
+                    resident_bytes -= reclaimed
+
+                if (
+                    self._opaque_resident_bytes + resident_bytes + page.nbytes
+                    <= capacity
+                ):
+                    lru[key] = page.nbytes
+                    resident_bytes += page.nbytes
+                    pinned.add(key)
+
+        if commit:
+            self._lru = lru
+            self._resident_bytes = resident_bytes
+        return transfer_bytes
+
     def __call__(self, task, completed) -> int:
         footprint = self.bindings.footprint_for(task.task_id)
         if self.manager is None:
             return 0
         if footprint.deferred:
             return footprint.estimated_cold_bytes
+        if self.admissions is not None:
+            return self._simulate_accesses(task, commit=False)
+
         transfer_bytes = 0
         for page in footprint.iter_pages():
             if not self._is_resident(page):
@@ -420,14 +514,16 @@ class VersionAwareCostModel:
         return transfer_bytes
 
     def commit(self, task) -> None:
-        """Update the planner's conservative residency model after selection."""
+        """Update the simulated residency state after the planner selects a task."""
         if self.manager is None:
             return
         footprint = self.bindings.footprint_for(task.task_id)
         if footprint.deferred:
-            # The produced PageVersion IDs are not known until predecessor
-            # commits; do not fabricate reusable identities in the plan.
             return
+        if self.admissions is not None:
+            self._simulate_accesses(task, commit=True)
+            return
+
         for page in footprint.iter_pages():
             if self._is_resident(page):
                 continue
