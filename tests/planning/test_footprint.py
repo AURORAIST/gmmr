@@ -130,8 +130,12 @@ class VABPFootprintTests(unittest.TestCase):
                 self.assertIsNone(bindings.snapshot_for("read-after-write", handle))
                 with self.assertRaisesRegex(RuntimeError, "must be bound after predecessor commits"):
                     tuple(footprint.iter_pages())
-                with self.assertRaisesRegex(RuntimeError, "after-dependencies Snapshot is bound"):
-                    VersionAwareCostModel(bindings)(batch.by_id()["read-after-write"], frozenset())
+                self.assertEqual(
+                    VersionAwareCostModel(bindings)(
+                        batch.by_id()["read-after-write"], frozenset()
+                    ),
+                    data.nbytes,
+                )
 
     def test_bindings_reject_handles_from_another_runtime(self):
         data = np.arange(16, dtype=np.float32).reshape(4, 4)
