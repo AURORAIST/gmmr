@@ -56,12 +56,16 @@ def calculate_budget(
     private_slots = (
         config.max_inflight_commits_per_rank * candidate_slots_per_transaction()
     )
-    pool_bytes = gpu_slot_capacity(config) * session_bytes
+    pool_bytes = (
+        gpu_slot_capacity(config) + config.max_inflight_commits_per_rank
+    ) * session_bytes
     # Leave at least one byte for KV; equality is insufficient. This is an upper
     # bound before native GDN reservation, allocator rounding and min_kv_tokens.
     max_sessions = max(
         0,
-        (available_bytes - 1) // session_bytes - private_slots,
+        (available_bytes - 1) // session_bytes
+        - private_slots
+        - config.max_inflight_commits_per_rank,
     )
     return PoolBudget(pool_bytes, available_bytes - pool_bytes, max_sessions)
 
@@ -186,11 +190,13 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
         try:
             free_before = _measure_free_gib(self)
             budget_session_bytes = session_bytes
-            if config.state_layout == "paged":
-                from memt_sglang.runtime.state.geometry import head_pages
+            from memt_sglang.runtime.state.geometry import head_pages
 
-                pages, _, aligned = head_pages(shapes)
+            pages, _, aligned = head_pages(shapes)
+            if config.state_layout == "paged":
                 budget_session_bytes = aligned + pages * 8
+            else:
+                budget_session_bytes += pages * 8
             budget = calculate_budget(
                 free_gib=free_before,
                 pre_model_load_gib=self.pre_model_load_memory,
@@ -229,7 +235,8 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
                     parallel.attn_tp_group.cpu_group,
                     # Rank 0 alone appends; every rank reads the same journal.
                     log=DecisionLog(
-                        Path(directory) / f"tp-{parallel.attn_tp_group.first_rank}.jsonl"
+                        Path(directory)
+                        / f"tp-{parallel.attn_tp_group.first_rank}.jsonl"
                     )
                     if directory
                     else None,

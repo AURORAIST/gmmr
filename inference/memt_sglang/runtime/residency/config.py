@@ -68,8 +68,6 @@ def max_resident_requests(config):
 def validate_residency_server(args, config):
     from memt_sglang.runtime.features import enabled
 
-    if config.state_layout == "paged" and enabled("MEMORY_DECODE_GRAPH"):
-        raise ValueError("Paged state layout requires eager Memory execution")
     if not config.host_state_capacity:
         return
 

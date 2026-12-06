@@ -24,6 +24,8 @@ from memt_sglang.models.qwen.config import QwenMemoryConfig
 from memt_sglang.models.qwen.layer import QwenMemoryBlock
 from memt_sglang.models.qwen.ops.reference import (
     commit_scan as reference_commit_scan,
+)
+from memt_sglang.models.qwen.ops.reference import (
     reference_l2norm,
     snapshot_read,
 )

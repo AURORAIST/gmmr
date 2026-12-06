@@ -376,13 +376,32 @@ class MemTSession:
             )
 
     def save_state(self, path=None, *, overwrite=False):
-        """Replay remaining turns, export the candidate, then adopt its state."""
+        """Export published memory, or replay pending turns and adopt them."""
         if type(overwrite) is not bool:
             raise ValueError("overwrite must be a boolean")
         self._check_snapshot_identity()
         with self._operation():
             self._check_no_tools()
             with self.client.lease(self.id) as lease:
+                if not self._turns:
+                    # A lazy transaction has no readable candidate until a
+                    # commit/import writes it. With no history to replay, the
+                    # published snapshot is already the complete session state.
+                    try:
+                        result = self.client.control(
+                            self.id,
+                            "export",
+                            lease=lease,
+                            file=None if path is None else str(path),
+                            encoding=self.chat_format.encoding,
+                            overwrite=overwrite,
+                        )
+                        if not isinstance(result.get("snapshot_id"), str):
+                            raise MemTClientError("Snapshot ID was not confirmed")
+                    except Exception as error:
+                        self._record_failure(error, 0)
+                        raise
+                    return {"path": result["snapshot_id"], "publication": "published"}
                 result = None
                 try:
                     with self.client.transaction(self.id, lease=lease) as txn:

@@ -10,7 +10,9 @@ from memt_sglang.runtime.matrix.plans import UpdatePlan
 class MatrixPoolBridge:
     """Own logical pages while the supplied backend retains physical capacity."""
 
-    def __init__(self, pool, contract, groups, *, ledger=None, scratch_bytes=0):
+    def __init__(
+        self, pool, contract, groups, *, ledger=None, scratch_bytes=0, tenancy=None
+    ):
         self.contract = contract
         self.ledger = ledger
         self.groups = {group: tuple(ids) for group, ids in groups.items()}
@@ -32,7 +34,7 @@ class MatrixPoolBridge:
             ledger=ledger,
             scratch_bytes=scratch_bytes,
         )
-        self.runtime = MatrixRuntime(self.pages, ledger=ledger)
+        self.runtime = MatrixRuntime(self.pages, ledger=ledger, tenancy=tenancy)
         self.segments = self.runtime.segments
         self._bundles = {}
 
@@ -133,3 +135,4 @@ class MatrixPoolBridge:
             or any(record.references == 0 for record in self.pages.records.values())
         ):
             self.segments.collect()
+        self.runtime.sync_quarantine()

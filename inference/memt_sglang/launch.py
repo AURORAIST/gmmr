@@ -147,7 +147,11 @@ def prepare(argv):
         parser.add_argument("--" + name, type=int)
     # SSD-backed host tier: inactive states spill to this directory's file.
     parser.add_argument("--host-state-backing", type=str)
-    parser.add_argument("--state-layout", choices=("contiguous", "paged"))
+    parser.add_argument(
+        "--state-layout",
+        choices=("contiguous", "paged"),
+        help="physical page backing only; both choices use matrix execution (default: paged)",
+    )
     parser.add_argument("--json-model-override-args", default="{}")
     parser.add_argument("--config", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
@@ -298,18 +302,22 @@ def prepare(argv):
             or runtime["max_sessions_per_rank"]
             + runtime["max_inflight_commits_per_rank"],
             "gpu_bytes": (
-                runtime["gpu_state_slots"]
-                or runtime["max_sessions_per_rank"]
+                (
+                    runtime["gpu_state_slots"]
+                    or runtime["max_sessions_per_rank"]
+                    + runtime["max_inflight_commits_per_rank"]
+                )
                 + runtime["max_inflight_commits_per_rank"]
             )
             * (
-                state_bytes_per_session(memory_config.state_shapes)
-                if runtime["state_layout"] == "contiguous"
-                else (
-                    head_pages(memory_config.state_shapes)[2]
-                    + head_pages(memory_config.state_shapes)[0] * 8
+                (
+                    state_bytes_per_session(memory_config.state_shapes)
+                    if runtime["state_layout"] == "contiguous"
+                    else head_pages(memory_config.state_shapes)[2]
                 )
+                + head_pages(memory_config.state_shapes)[0] * 8
             ),
+            "cow_reserve_slots": runtime["max_inflight_commits_per_rank"],
             "host_slots": runtime["host_state_capacity"],
             "host_bytes": runtime["host_state_capacity"]
             * state_bytes_per_session(memory_config.state_shapes),

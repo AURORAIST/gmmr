@@ -27,7 +27,12 @@ def _import_state(registry, handle, snapshot_id, **options):
     try:
         try:
             result = load_snapshot(
-                pool, lease.slot_id, snapshot_id, before_write=before_write, **options
+                pool,
+                lease.slot_id,
+                snapshot_id,
+                before_write=before_write,
+                owner=owner,
+                **options,
             )
         finally:
             if owned:

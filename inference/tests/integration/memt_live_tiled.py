@@ -1,6 +1,6 @@
 """Live-path TILED routing proof on GPU.
 
-Builds a real PagedStatePool + MemoryRuntime(matrix_contract=True) and runs a
+Builds a real PagedStatePool + MemoryRuntime and runs a
 single-object query and commit through the production step lifecycle twice:
 once with MEMT_TILED_WINDOW_BYTES unset (existing FULL_WORKING_SET matrix path)
 and once with it set (new MatrixStep.run_tiled head-subset path). Asserts the
@@ -46,7 +46,7 @@ class Live:
             max_sessions_per_rank=2, max_inflight_commits_per_rank=1,
             device="cuda", gpu_slots=5,
         )
-        self.runtime = MemoryRuntime(self.pool, matrix_contract=True)
+        self.runtime = MemoryRuntime(self.pool)
         self.sessions = self.runtime.worker_sessions
         self.sessions.create("a")
 

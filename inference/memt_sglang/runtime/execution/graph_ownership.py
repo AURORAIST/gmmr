@@ -3,16 +3,30 @@
 
 class GraphPoolOwners:
     def __init__(self):
-        self.layers = {}
+        self.backends = {}
 
-    def retain(self, layer, tensor):
-        owner = self.layers.setdefault(layer, (tensor, tensor.data_ptr()))
-        if owner[0] is not tensor or owner[1] != tensor.data_ptr():
-            raise RuntimeError("Captured memory pool storage changed")
+    def retain_backend(self, pool):
+        for shape, backend in pool.page_pools.items():
+            signature = (
+                backend,
+                tuple((tensor, tensor.data_ptr()) for tensor in backend.slabs),
+            )
+            old = self.backends.setdefault(shape, signature)
+            if (
+                old[0] is not backend
+                or len(old[1]) != len(signature[1])
+                or any(
+                    a is not b or ap != bp
+                    for (a, ap), (b, bp) in zip(old[1], signature[1])
+                )
+            ):
+                raise RuntimeError("Captured memory page storage changed")
 
     def validate(self, runtime):
-        for layer in self.layers:
-            self.retain(layer, runtime.pool.storage[layer])
+        if self.backends:
+            if set(self.backends) != set(runtime.pool.page_pools):
+                raise RuntimeError("Captured memory page geometries changed")
+            self.retain_backend(runtime.pool)
 
 
 def replay_bindings(runtime):

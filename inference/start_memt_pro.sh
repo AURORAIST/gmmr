@@ -9,6 +9,7 @@ shift
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 exec "${MEMT_PYTHON:-python}" -m memt_sglang.launch \
     --model-path "$model_path" --port "${MEMT_PORT:-30000}" \
+    --state-layout paged \
     --tp-size 8 --ep 8 --dp-size 1 --max-prefill-tokens 16384 \
     --state-directory "${MEMT_STATE_DIRECTORY:-./memt-state}" \
     --max-sessions-per-rank 6 --max-inflight-commits-per-rank 2 \

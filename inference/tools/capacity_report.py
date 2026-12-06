@@ -58,7 +58,7 @@ def main(argv=None):
     parser.add_argument(
         "--state-layout",
         choices=("contiguous", "paged"),
-        default="contiguous",
+        default="paged",
     )
     parser.add_argument("--gpu-budget-gb", type=float, default=None)
     parser.add_argument("--host-budget-gb", type=float, default=None)

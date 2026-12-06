@@ -123,7 +123,12 @@ def validate_runtime_config(config, override, capacity_overrides):
     runtime.update(
         {name: value for name, value in capacity_overrides.items() if value is not None}
     )
-    return asdict(RuntimeConfig.from_hf_config({"memt_runtime": runtime}))
+    # Runtime overrides cross a JSON boundary before SGLang validates them.
+    # Canonicalize tuple-backed fields (for example tenant profiles) so the
+    # validated identity and the engine's decoded overrides compare equally.
+    return json.loads(
+        json.dumps(asdict(RuntimeConfig.from_hf_config({"memt_runtime": runtime})))
+    )
 
 
 def _validate_query_coalescing_layout(args, model):

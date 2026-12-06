@@ -5,10 +5,20 @@ from types import SimpleNamespace
 import torch
 
 from memt_sglang.runtime.state.device import StatePool
+from memt_sglang.runtime.state.paged import PagedStatePool
 
 
 def pool():
     return StatePool(
+        {2: (1, 1, 2, 2), 5: (1, 1, 2, 2)},
+        max_sessions_per_rank=3,
+        max_inflight_commits_per_rank=2,
+        device="cpu",
+    )
+
+
+def execution_pool():
+    return PagedStatePool(
         {2: (1, 1, 2, 2), 5: (1, 1, 2, 2)},
         max_sessions_per_rank=3,
         max_inflight_commits_per_rank=2,
@@ -49,6 +59,9 @@ def slot(sessions, handle):
 class Compute:
     """Read the old snapshot, then update only each sample's own candidate."""
 
+    def named_parameters(self):
+        return ()
+
     def packed(self, hidden, states, *, lengths, commit, write_states):
         rows, finals, offset = [], [], 0
         for i, length in enumerate(lengths):
@@ -57,9 +70,3 @@ class Compute:
             finals.append(write_states[i] + sample.sum() if commit else states[i])
             offset += length
         return torch.cat(rows), torch.stack(finals) if commit else None
-
-    def packed_query_slots(self, hidden, state_pool, slots, *, lengths):
-        states = state_pool.index_select(0, slots.clamp_min(0))
-        return self.packed(
-            hidden, states, lengths=lengths, commit=False, write_states=states
-        )

@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.server.shutdown import install_state_shutdown
-from tests.fixtures.state_fixtures import pool
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 
 class StateShutdownTests(unittest.TestCase):

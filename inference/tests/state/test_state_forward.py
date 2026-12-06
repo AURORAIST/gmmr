@@ -9,8 +9,9 @@ from memt_sglang.protocol import CapacityError, ReceiptStatus, SessionError
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.execution.memory_graph import replay_slots
 from memt_sglang.runtime.session.prepared import prepare_group
-from memt_sglang.runtime.state.device import StatePool
-from tests.fixtures.state_fixtures import Compute, batch, pool, slot
+from memt_sglang.runtime.state.paged import PagedStatePool
+from tests.fixtures.state_fixtures import Compute, batch, slot
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 
 class ForwardTests(unittest.TestCase):
@@ -19,8 +20,12 @@ class ForwardTests(unittest.TestCase):
         self.sessions = self.runtime.worker_sessions
         for name, value in (("a", 10), ("b", 20), ("c", 30)):
             self.sessions.create(name)
-            for storage in self.runtime.pool.storage.values():
-                storage[slot(self.sessions, self.sessions.sessions[name])].fill_(value)
+            for layer in self.runtime.pool.storage:
+                self.runtime.pool.write_layer(
+                    slot(self.sessions, self.sessions.sessions[name]),
+                    layer,
+                    torch.full((1, 1, 2, 2), float(value)),
+                )
 
     def test_begin_resolution_failure_is_atomic(self):
         self.sessions.prepare("memt|a|query|q")
@@ -33,7 +38,7 @@ class ForwardTests(unittest.TestCase):
         self.assertFalse(self.runtime._prepared_groups)
 
     def test_materialization_budget_fails_admission_without_corruption(self):
-        gpu = StatePool(
+        gpu = PagedStatePool(
             {2: (1, 1, 2, 2), 5: (1, 1, 2, 2)},
             max_sessions_per_rank=8,
             max_inflight_commits_per_rank=1,
@@ -49,9 +54,7 @@ class ForwardTests(unittest.TestCase):
             sessions.prepare(rid)
             runtime.begin(batch([rid]))
             for layer in (2, 5):
-                runtime.run_layer(
-                    layer, torch.ones(1, 2), torch.empty(1, 2), Compute()
-                )
+                runtime.run_layer(layer, torch.ones(1, 2), torch.empty(1, 2), Compute())
             runtime.finish(True)
             sessions.fence(name)
         sessions.prepare("memt|c|query|q")
@@ -102,11 +105,16 @@ class ForwardTests(unittest.TestCase):
         for layer in (2, 5):
             self.runtime.run_layer(layer, hidden, torch.empty(2, 2), Compute())
             self.assertTrue(
-                torch.all(self.runtime.pool.storage[layer][bound.slot_id] == 20)
+                torch.all(self.runtime.pool.read_layer(bound.slot_id, layer) == 20)
             )
-            self.assertTrue(
-                torch.all(self.runtime.pool.storage[layer][bound.write_slot_id] == 36)
+            writer = self.runtime._matrix_step._writers[bound.write_slot_id]
+            key = next(
+                key
+                for key in writer.transaction.owned
+                if key.matrix_id == f"layer.{layer}.head.0"
             )
+            candidate_page = writer.segments.pages._view(writer.transaction.owned[key])
+            self.assertTrue(torch.all(candidate_page == 36))
         self.runtime.finish(True)
         record = self.sessions.states.inspect(candidate)
         self.assertFalse(record.destination)
@@ -166,11 +174,18 @@ class ForwardTests(unittest.TestCase):
                 self.assertEqual(
                     self.sessions.states.resolve(candidate).content_version, 1
                 )
-                for storage in self.runtime.pool.storage.values():
+                for layer in self.runtime.pool.storage:
                     self.assertTrue(
-                        torch.all(storage[slot(self.sessions, candidate)] == 42)
+                        torch.all(
+                            self.runtime.pool.read_layer(
+                                slot(self.sessions, candidate), layer
+                            )
+                            == 42
+                        )
                     )
-                    self.assertTrue(torch.all(storage[1] == 20))
+                    self.assertTrue(
+                        torch.all(self.runtime.pool.read_layer(1, layer) == 20)
+                    )
                 self.assertFalse(self.runtime._resolved_states)
                 self.assertFalse(self.runtime._prepared_groups)
 
@@ -272,7 +287,7 @@ class ForwardTests(unittest.TestCase):
         self.assertIn(candidate, self.sessions.states.reclaimer.retired)
         self.runtime.finish(False)
         self.assertNotIn(candidate, self.sessions.states.records)
-        self.assertTrue(torch.all(self.runtime.pool.storage[2][0] == 10))
+        self.assertTrue(torch.all(self.runtime.pool.read_layer(0, 2) == 10))
 
     def test_reset_with_query_pin_retains_old_state_until_gpu_completion(self):
         from memt_sglang.runtime.residency.types import ResidencyRequest
@@ -320,10 +335,10 @@ class ForwardTests(unittest.TestCase):
                     physical = self.sessions.states.resolve(candidate).physical.slot_id
                     self.assertTrue(
                         torch.all(
-                            self.runtime.pool.storage[2][physical] == 12 + 2 * step
+                            self.runtime.pool.read_layer(physical, 2) == 12 + 2 * step
                         )
                     )
-                    self.assertTrue(torch.all(self.runtime.pool.storage[2][0] == 10))
+                    self.assertTrue(torch.all(self.runtime.pool.read_layer(0, 2) == 10))
                 self.sessions.publish("a", "t")
                 self.assertEqual(self.sessions.sessions["a"], candidate)
                 self.runtime.close()

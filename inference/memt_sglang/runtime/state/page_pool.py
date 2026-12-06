@@ -16,7 +16,7 @@ class PageLease:
 
 
 class PagePool:
-    def __init__(self, geometry, capacity, device, *, slab_bytes=2 << 20):
+    def __init__(self, geometry, capacity, device, *, slab_bytes=2 << 20, tensors=None):
         self.identity = object()
         self.geometry = tuple(geometry)
         self.capacity = capacity
@@ -26,7 +26,7 @@ class PagePool:
         self.slabs = []
         self.views = []
         addresses = []
-        for start in range(0, capacity, per_slab):
+        for start in range(0, capacity if tensors is None else 0, per_slab):
             count = min(per_slab, capacity - start)
             slab = torch.zeros(count * self.pitch, device=device, dtype=torch.float32)
             self.slabs.append(slab)
@@ -36,6 +36,14 @@ class PagePool:
                 ].view(*geometry)
                 self.views.append(view)
                 addresses.append(view.data_ptr())
+        if tensors is not None:
+            self.slabs = list(tensors)
+            self.views = [
+                page for tensor in self.slabs for page in tensor.view(-1, *geometry)
+            ]
+            if len(self.views) != capacity:
+                raise ValueError("Contiguous backend capacity does not match its pages")
+            addresses = [view.data_ptr() for view in self.views]
         self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
         self.versions = [None] * capacity
         self.slots = SlotAllocator(capacity, lease_type=PhysicalSlotLease)

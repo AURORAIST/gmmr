@@ -302,7 +302,7 @@ executor.finish(success)
 
 本节设计基准为 **General Dynamic Matrix Memory State Management V1.2**。§7.1–7.8 记录 MemT 现有分页实现，§7.9 起给出目标与验收。V1.2 的通用核心已在 `runtime/matrix/` 落地，并成为 MemT paged-contract 路径的逻辑页映射与更新事务权威（见下“实现现状”）；流式执行和统一成本账本仍待完成。
 
-第一阶段已实现 GPU 真分页，通过 `memt_runtime.state_layout="paged"` 启用；默认保持 `contiguous`。分页路径按页分配并直接寻址 GPU 状态，事务、HTTP 与完整 safetensors v1 格式沿用现有协议。当前仍在 Forward 前准入全部所需状态；逐层窗口、跨层复用与预取属于后续阶段。
+GPU 状态默认使用真分页 `PagedStatePool`。`state_layout` 仅选择 slab 或连续 backing 的物理分配方式；两者均由 `PagedStatePool` 提供页资源，经同一 matrix 编排执行。事务、HTTP 与完整 safetensors v1 格式沿用现有协议。当前仍在 Forward 前准入全部所需状态；逐层窗口、跨层复用与预取属于后续阶段。
 
 #### 实现现状（V1.2，2026-12-06）
 
@@ -315,9 +315,9 @@ executor.finish(success)
 - **执行侧**：`execution.py` 的 `MatrixRuntime` 按 Contract 执行 Adapter；`MatrixBindings` 提供 `read` / `write` / `write_sparse`，以及 `read_page_table` / `write_page_table`——把逻辑 Tile 映射为物理地址表，供原生 kernel 直接消费。`MatrixStep` 跨层持有读快照和候选事务，`MatrixBatchBindings` 支持混合对象及 padding 行；CUDA 页引用由 completion event 延迟释放，不为只读 Query 额外同步整条 stream。
 - **现有池桥接**：`pool.py` 的 `MatrixPoolBridge` 复用 `PagedStatePool` 已分配的 `PagePool`，不重复分配 slab；按 Segment Root 缓存当前物理租约视图，Root 变化即失效。
 
-**权威边界（避免两套管理系统）**：通用核心是 A/B/C 等矩阵记忆的**唯一**逻辑页映射 / Segment / Transaction 权威。MemT 通过 `models/common/matrix_adapter.py` 接入：paged + `matrix_contract` 路径保留原生 Reader/Writer kernel，由 `MatrixStep` 固定跨层读快照、创建私有候选并在完成后发布；`StateRegistry / WorkerSessions` 继续负责会话与控制面，`PagePool / SlotAllocator / DMA` 继续负责物理资源与在途保护。`matrix_contract=False` 保留原生路径作为数值与性能对照。通用核心不得导入任何 `models/` 算法模块，有单测强制。
+**权威边界（避免两套管理系统）**：通用核心是 A/B/C 等矩阵记忆的**唯一**逻辑页映射 / Segment / Transaction 权威。MemT 通过 `models/common/matrix_adapter.py` 接入：paged 路径统一保留原生 Reader/Writer kernel，由 `MatrixStep` 固定跨层读快照、创建私有候选并在完成后发布；`StateRegistry / WorkerSessions` 继续负责会话与控制面，`PagePool / SlotAllocator / DMA` 继续负责物理资源与在途保护。C1–C4 已删除 paged 直连与 contiguous slot 执行路径、`matrix_contract` 开关及各模型的 slot 数值入口。Factory 恒用 `PagedStatePool`；`state_layout` 仅选择物理 backing，不改变编排和事务。通用核心不得导入任何 `models/` 算法模块，有单测强制。
 
-**测试**：`tests/matrix/` 覆盖 A/B/C 共用管理器、COW、回滚、克隆结构共享、兼容性保守失效、核心零 MemT 依赖、页表桥接（CPU + CUDA）；`tests/integration/matrix_contract_regression.py` 在 CUDA 上验证 A/B/C 共用管理器且实测 HBM 峰值不超过声明预算；`tests/integration/state_batch_regression.py --page-interface contract --compare <native>` 与原生路径逐张量对比。
+**测试**：`tests/matrix/` 覆盖 A/B/C 共用管理器、COW、回滚、克隆结构共享、兼容性保守失效、核心零 MemT 依赖、页表桥接（CPU + CUDA）；`tests/integration/matrix_contract_regression.py` 在 CUDA 上验证 A/B/C 共用管理器且实测 HBM 峰值不超过声明预算；`tests/integration/state_batch_regression.py --state-layout paged --eager-only --compare <contiguous-eager>` 与 contiguous eager 路径逐张量对比；`tests/integration/path_equivalence.py` 验证两种物理 backing 的 matrix 执行与独立稠密数值基线的输出、最终状态差值均为零。`convergence_smoke.py` 用同一个 Qwen checkpoint 和相同参数通过三个启动脚本验证完整 HTTP 生命周期、快照哈希和生成分数。
 
 ### 7.1 Segment 与 Page 的职责
 
@@ -330,7 +330,7 @@ MemT 的状态由模型几何决定，Commit 对固定大小矩阵执行稠密�
 | Physical Page | 几何桶内独立的 `PageLease` | 池身份、Generation、Pin、传输所有权和 GPU 副本版本 |
 | Bundle Lease | 兼容现有准入协议的整段租约 | 记录各层 head 到物理页的映射，不持有整段 GPU 张量 |
 
-Published 的页在 Commit 中保持只读。原生 `matrix_contract=False` 路径首次 Commit 使用独立 Candidate 页，后续 Commit 可在已确认的私有 Candidate 上原地累积；通用 paged-contract 路径则为每次稠密 Commit 分配新的完整 Candidate 页集，不预复制或清零将被完整覆盖的旧页。两条路径都只在全部层成功且写入完成后 Publish，Abort 在计算和传输完成后回收本次 Candidate，已发布状态保持不变。
+Published 的页在 Commit 中保持只读。paged 路径通过通用矩阵编排为每次稠密 Commit 分配新的完整 Candidate 页集，不预复制或清零将被完整覆盖的旧页。只有全部层成功且写入完成后才 Publish，Abort 在计算和传输完成后回收本次 Candidate，已发布状态保持不变。
 
 ### 7.2 页形状与几何桶
 
@@ -353,7 +353,7 @@ S_next[h,k,v] = 2**g_last[h,k] * S[h,k,v] + sum_t kg[t,h,k] * v_new[t,h,v]
 
 ### 7.3 页表与版本确认
 
-`PagedStatePool.storage` 保存层描述符，用于几何和设备检查。原生路径调用 `page_table(layer, slots)` 得到 `[samples,H]` 的 GPU int64 地址表；通用 paged-contract 路径由 `MatrixStep` 持有跨层读快照和 Candidate 事务，经 `MatrixBatchBindings` 从逻辑 PageRef 生成读写地址表。两种地址表都由真实页租约生成，Padding 使用零地址并在内核中掩码，Step 结束即清除临时绑定。
+`PagedStatePool.storage` 保存层描述符，用于几何和设备检查。所有前向由 `MatrixStep` 持有跨层读快照和 Candidate 事务，经 `MatrixBatchBindings` 从逻辑 PageRef 生成 `[samples,H]` 的 GPU int64 读写地址表。Padding 使用零地址并在内核中掩码，Step 结束即清除临时绑定。`page_table()` 仅用于物理后端和独立内核诊断，不是第二条执行路径。
 
 每页保存自己的 Generation、执行 Pin、传输所有权和 GPU 副本版本。整段租约的 Pin/传输操作会覆盖该段全部页。`StateRegistry.inspect` 检查有效 GPU 副本中所有页的版本，版本不一致直接拒绝使用。通用 CUDA 路径用 completion event 保护地址表实际引用的页：Query 可以异步释放引用而不额外同步整条 stream；Commit 必须在事件确认写完后才能原子发布，失败或取消同样在确认后关闭绑定并回收引用。
 
@@ -379,11 +379,11 @@ GPU 热命中保留驻留页，重复 Query 不发起 H2D。脏 GPU 副本必须
 
 ### 7.6 CUDA Graph 与逐层窗口边界
 
-分页模式使用 eager Memory 执行，启动校验和 `MemoryRuntime` 构造均拒绝与 `MEMORY_DECODE_GRAPH` 组合。连续布局的既有 Memory Graph 路径继续独立维护。
+`MEMORY_DECODE_GRAPH` 使用与 eager 相同的 `MemTMatrixAdapter` 页读取入口。捕获只固定页表缓冲区和物理 slab 的所有权；回放前用当批 `MatrixStep` 快照生成地址，检查代际和内容版本。缓存键包含实际页指针，因此同一逻辑槽号在 COW 后也会刷新，查询 pin 与快照保持到 completion event 完成。
 
 逐层流式驻留尚未实现。它需要 Step/Layer Lease、按层准入、跨 rank 的层执行协商、页级操作汇总，以及计算/DMA 事件确认后的窗口复用。单纯将 I/O 切成小页不会减少完整工作集的 HBM 占用。
 
-后续 Graph 接入还需要固定描述符/地址更新协议、依赖事件和 frame 复用边界；在跨层复用、Publish、Reset、迟到事件和 Generation 变化的回放测试完成前保持拒绝。
+已覆盖 Publish、Reset、槽代际复用、同槽 COW 换页和 Host 驻留换入的 CUDA Graph 回归。TILED 的跨层工作集复用和预取仍属于后续范围。
 
 ### 7.7 容量与性能口径
 
@@ -399,7 +399,7 @@ gpu_state_bytes       = sum_bucket(page_capacity * physical_page_bytes)
 
 本阶段实现物理页独立分配、寻址与保护。仍按完整工作集预留 GPU 容量，没有逐层流式驻留带来的峰值 HBM 收益。一次稠密 Commit 会改写全部页，完整快照也继续传输整段数据；不声明增量快照或少传输收益。
 
-通用 paged-contract 的稠密 COW 在一个 Commit 内同时保留 Published 来源页和完整 Candidate 页集，因此比原生私有 Candidate 的后续原地累积多需要一份写入工作集；批量提交按不同目标 Segment 累加。上述静态公式只报告已配置的物理页容量，不会自动追加这份预算。部署时必须把并发 Candidate、仍受事件或传输保护的页及隔离页计入物理 `gpu_slots` / page capacity；容量不足会明确报 `CapacityError`，不会静默扩容。
+稠密 COW 在读取旧 Candidate 时需要一份新的完整 Candidate 页集。物理页容量按 `gpu_slots + max_inflight_commits_per_rank` 预留完整 head 页集；逻辑 bundle 槽数仍为 `gpu_slots`。这份预留已统一计入 factory、容量报告、launcher identity 和 SGLang 状态预算。连续 backing 同样包含页地址元数据。事件保护或隔离页超出声明容量时明确报 `CapacityError`，不会静默扩容。
 
 ### 7.8 当前实现与 V1.1 的差距
 
@@ -408,9 +408,9 @@ gpu_state_bytes       = sum_bucket(page_capacity * physical_page_bytes)
 | MemT 完整 head 页与 Kernel 寻址 | 已实现；碎片布局、连续 Commit、padding、Host 往返和完整快照已有回归 | `state/page_pool.py`、`paged.py`、`models/common/page_access.py` |
 | Extent 与传输批次分离 | 已有 slab、页视图、通用二维 Tile 和相邻页 I/O 合并；尚无完整的独立页迁移完成记录 | `runtime/matrix/descriptor.py`、`state/copy_validation.py`、`transfer*.py` |
 | 副本与租约 | 已有整段 GPU/Host 版本、通用 PageRef、页 Generation、Pin 和传输保护；尚无完整的多副本独立迁移协议 | `runtime/matrix/`、`state/versions.py`、`residency/` |
-| Segment 与事务 | 通用 paged-contract 已由持久化 Manifest、私有 Candidate 和原子发布接管；原生对照路径仍保留 Handle / Base Version 协议及复制式 Clone | `runtime/matrix/`、`state/storage.py`、`session/worker_sessions.py` |
+| Segment 与事务 | 通用 paged-contract 已由持久化 Manifest、私有 Candidate 和原子发布接管；会话控制面保留 Handle / Base Version 协议及完整快照 Clone | `runtime/matrix/`、`state/storage.py`、`session/worker_sessions.py` |
 | 通用矩阵与更新 | 已实现二维 Tile、持久化 Manifest、通用 Read/Write Set、全量/局部/稀疏/追加/缩小更新与原子提交；A/B/C 共用同一核心 | `runtime/matrix/`、`tests/matrix/` |
-| 有界工作集执行 | 通用核心强制 GPU 池 + scratch 预算硬上限（峰值不得超过声明预算）；当前仅支持 FULL_WORKING_SET，TILED/流式为保守回退待实现 | `runtime/matrix/pages.py`、`execution.py` |
+| 有界工作集执行 | 通用核心强制 GPU 池 + scratch 预算硬上限（峰值不得超过声明预算）；已支持 FULL_WORKING_SET 和单对象 head 子集 TILED；多对象流式、双缓冲、跨层复用仍待验收 | `runtime/matrix/pages.py`、`execution.py` |
 | 兼容性、公平与账本 | 已实现 CompatibilityDescriptor / Policy（未知默认保守失效）与传输/复制字节计数；多用户公平与 tenant 配额不在研究范围内 | `runtime/matrix/compatibility.py` |
 
 已有回归证明的是对应实现路径的正确性，不证明通用 V1.1 已完成，也不证明峰值 HBM 已降低。以下计划替代此前“先逐层窗口，再预取，最后 V 切片”的待办顺序。
@@ -421,7 +421,7 @@ gpu_state_bytes       = sum_bucket(page_capacity * physical_page_bytes)
 
 V1 管理二维稠密矩阵及矩阵集合，覆盖固定形状、行列追加、缩小、局部和稀疏坐标更新。首个 GPU 集成为 MemT，首个状态后端保持 FP32；Descriptor 显式记录 dtype，未验收的类型不能隐式转换后使用。固定 Tile Shape 在一个 Layout Epoch 内不变。任意 reshape 创建新 Layout Epoch，transpose 只有在布局和执行后端明确支持时才可仅改映射。
 
-新核心先按单进程、单 GPU + pageable Host + 有界 pinned staging 实现。SSD、跨进程持久恢复、通用分布式矩阵、多写者、Delta 执行、自适应 Tile 和 Memory Graph 不纳入该运行时版本。现有 MemT 多 rank、mmap、快照和决策日志路径保留；它们的已有能力不能自动作为新核心的验收证据。流式模式通过独立显式能力配置接入，不能把现有 `state_layout=paged` 静默改成新模式；新模式启动时拒绝未经验证的多 rank 和 Memory Graph 组合。
+新核心先按单进程、单 GPU + pageable Host + 有界 pinned staging 实现。SSD、跨进程持久恢复、通用分布式矩阵、多写者、Delta 执行和自适应 Tile 不纳入该通用流式版本。MemT 的完整页读取 Memory Graph 已接入当前 matrix 快照；TILED 图回放仍待独立验收。现有 MemT 多 rank、mmap、快照和决策日志路径保留；它们的已有能力不能自动作为新核心的验收证据。流式模式通过独立显式能力配置接入，不能把现有 `state_layout=paged` 静默改成新模式；新模式启动时拒绝未经验证的多 rank 和 Memory Graph 组合。
 
 | 模块 | 提供的契约 | 不承担的职责 |
 | --- | --- | --- |
@@ -512,7 +512,7 @@ V1 每个对象单写者、多读者。读请求持有不可变 Root 和模型�
 | Published 原地更新 | V1 不开放；没有读者仍不足以保证失败恢复，需另有 Undo/Shadow 协议才能引入 |
 | Delta | 保留带操作语义的策略接口，V1 不执行 Delta Log；后续必须规定长度、读放大、合并期限和失败回滚 |
 
-MemT 原生对照路径保留首次 Commit 的 Published→Candidate 直接计算和后续私有 Candidate 累积；通用 paged-contract 路径的每次稠密 Commit 都创建新的完整 Candidate 页集。私有 Draft 在快照或其他版本继续引用其页期间不能独占修改。事务内一次 Commit 的失败使整个事务不可发布；V1 不承诺恢复失败 Commit 之前的私有中间状态。
+MemT 统一通过 matrix 编排，每次稠密 Commit 都创建新的完整 Candidate 页集。私有 Draft 在快照或其他版本继续引用其页期间不能独占修改。事务内一次 Commit 的失败使整个事务不可发布；V1 不承诺恢复失败 Commit 之前的私有中间状态。
 
 跨对象 `MatrixStep` writer 以 source 的已持有快照为内容基线，同时登记 target 当前 Root 作为冲突基线；Candidate 分配或执行失败、主动 Abort 都不改变 target 的 Active Root。Commit 再次确认 target 基线未变化后才发布新 Root，并释放旧 target 根引用；source 的 Active Root 保持不变。
 

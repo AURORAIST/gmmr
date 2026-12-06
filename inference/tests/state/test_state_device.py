@@ -96,8 +96,8 @@ class PagedDeviceTests(unittest.TestCase):
             registry.resolve(handle)
         bucket.versions[page.physical.slot_id] = record.gpu_version
         gauges = runtime.metrics_snapshot()["gauges"]
-        self.assertEqual(gauges["memt_gpu_pages_total"], 4)
-        self.assertEqual(gauges["memt_gpu_pages_free"], 2)
+        self.assertEqual(gauges["memt_gpu_pages_total"], 6)
+        self.assertEqual(gauges["memt_gpu_pages_free"], 4)
         self.assertEqual(gauges["memt_gpu_state_allocated_bytes"], runtime.pool.nbytes)
         registry.release(handle)
 
@@ -118,7 +118,7 @@ class PagedDeviceTests(unittest.TestCase):
             pool.take_slot()
         pages = pool.bundles[leases[0].slot_id][2]
         bucket = pool.page_pools[pages[0].geometry]
-        self.assertEqual(len(bucket.slabs), 9)
+        self.assertEqual(len(bucket.slabs), 12)
         self.assertIsNot(
             bucket.views[pages[0].physical.slot_id].untyped_storage(),
             bucket.views[pages[1].physical.slot_id].untyped_storage(),
@@ -141,7 +141,7 @@ class PagedDeviceTests(unittest.TestCase):
             shapes, sessions=2, inflight_commits=1, state_layout="paged"
         )
         self.assertEqual(report.gpu_bytes, pool.nbytes)
-        self.assertEqual(report.gpu_pages, 9)
+        self.assertEqual(report.gpu_pages, 12)
         for lease in (fresh, *leases[1:]):
             pool.return_slot(lease)
         self.assertEqual(bucket.slots.free_slots, bucket.capacity)

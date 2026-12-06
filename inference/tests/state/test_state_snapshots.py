@@ -13,7 +13,7 @@ from memt_sglang.protocol import SessionError
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.server.control import WorkerControl
 from memt_sglang.runtime.state.snapshot import import_state
-from tests.fixtures.state_fixtures import pool
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 
 class SnapshotTests(unittest.TestCase):
@@ -54,8 +54,12 @@ class SnapshotTests(unittest.TestCase):
         candidate = self.sessions.transactions["a"].candidate
         self.sessions.states.materialize_destination(candidate)
         state = self.sessions.states.resolve(candidate)
-        for storage in self.runtime.pool.storage.values():
-            storage[state.physical.slot_id].fill_(17)
+        for layer in self.runtime.pool.storage:
+            self.runtime.pool.write_layer(
+                state.physical.slot_id,
+                layer,
+                torch.full(self.runtime.pool.geometry.layer_shapes[layer], 17.0),
+            )
         self.sessions.states.mark_commit_applied(candidate)
         self.control._export(self.envelope(transaction="t"))
         self.sessions.abort("a", "t")
@@ -80,8 +84,12 @@ class SnapshotTests(unittest.TestCase):
         candidate = self.sessions.transactions["a"].candidate
         self.sessions.states.materialize_destination(candidate)
         state = self.sessions.states.resolve(candidate)
-        for storage in self.runtime.pool.storage.values():
-            storage[state.physical.slot_id].fill_(17)
+        for layer in self.runtime.pool.storage:
+            self.runtime.pool.write_layer(
+                state.physical.slot_id,
+                layer,
+                torch.full(self.runtime.pool.geometry.layer_shapes[layer], 17.0),
+            )
         self.sessions.states.mark_commit_applied(candidate)
         self.sessions.fence("a")
         self.sessions.publish("a", "t")
@@ -98,8 +106,12 @@ class SnapshotTests(unittest.TestCase):
         record = self.sessions.states.resolve(target)
         self.assertTrue(record.has_memory)
         self.assertEqual(record.content_version, 1)
-        for storage in self.runtime.pool.storage.values():
-            self.assertTrue(torch.all(storage[record.physical.slot_id] == 17))
+        for layer in self.runtime.pool.storage:
+            self.assertTrue(
+                torch.all(
+                    self.runtime.pool.read_layer(record.physical.slot_id, layer) == 17
+                )
+            )
 
     def test_empty_import_and_invalid_snapshots(self):
         self.control._export(self.envelope("empty.safetensors"))
@@ -142,7 +154,7 @@ class SnapshotTests(unittest.TestCase):
         self.sessions.states.materialize_destination(candidate)
         record = self.sessions.states.resolve(candidate)
         valid = {
-            f"memory.{layer}": torch.ones_like(storage[0])
+            f"memory.{layer}": torch.ones(storage.shape[1:])
             for layer, storage in self.runtime.pool.storage.items()
         }
         cases = [
@@ -163,9 +175,12 @@ class SnapshotTests(unittest.TestCase):
                 )
             self.assertEqual(record.content_version, 0)
             self.assertFalse(record.has_memory)
-            for storage in self.runtime.pool.storage.values():
+            for layer in self.runtime.pool.storage:
                 self.assertEqual(
-                    torch.count_nonzero(storage[record.physical.slot_id]), 0
+                    torch.count_nonzero(
+                        self.runtime.pool.read_layer(record.physical.slot_id, layer)
+                    ),
+                    0,
                 )
             self.assertIsNone(record.pending)
             self.assertEqual(record.operation_sequence, 0)
@@ -181,7 +196,7 @@ class SnapshotTests(unittest.TestCase):
         from memt_sglang.protocol import SNAPSHOT_FORMAT
 
         tensors = {
-            f"memory.{layer}": torch.full_like(storage[0], 17)
+            f"memory.{layer}": torch.full(storage.shape[1:], 17.0)
             for layer, storage in self.runtime.pool.storage.items()
         }
         save_file(
@@ -194,15 +209,14 @@ class SnapshotTests(unittest.TestCase):
         self.sessions.states.materialize_destination(candidate)
         record = self.sessions.states.resolve(candidate)
         lease = record.physical
-        fail_pointer = self.runtime.pool.storage[5][lease.slot_id].data_ptr()
-        original = torch.Tensor.copy_
+        original = self.runtime.pool.write_layer
 
-        def fail_second(tensor, source, *args, **kwargs):
-            if tensor.data_ptr() == fail_pointer:
+        def fail_second(slot, layer, value, **options):
+            if layer == 5:
                 raise RuntimeError("injected import copy failure")
-            return original(tensor, source, *args, **kwargs)
+            return original(slot, layer, value, **options)
 
-        with patch.object(torch.Tensor, "copy_", new=fail_second):
+        with patch.object(self.runtime.pool, "write_layer", new=fail_second):
             with self.assertRaisesRegex(RuntimeError, "injected import"):
                 self.control._import(
                     self.envelope("valid.safetensors", transaction="t")
@@ -210,7 +224,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(record.poisoned)
         self.assertIsNone(record.gpu_version)
         self.assertEqual(record.content_version, 0)
-        self.assertTrue(torch.all(self.runtime.pool.storage[2][lease.slot_id] == 17))
+        self.assertTrue(torch.all(self.runtime.pool.read_layer(lease.slot_id, 2) == 17))
         with self.assertRaises(SessionError):
             self.control._export(self.envelope(transaction="t"))
         with self.assertRaises(SessionError):

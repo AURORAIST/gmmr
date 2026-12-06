@@ -12,7 +12,6 @@ from state_batch_regression import Mode
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.rank.agreement import RankAgreement
 from memt_sglang.runtime.rank.control import dispatch_rank_control
-from memt_sglang.runtime.state.device import StatePool
 from memt_sglang.runtime.state.geometry import state_bytes_per_session
 from memt_sglang.runtime.state.host import HostStatePool
 from memt_sglang.runtime.state.host_budget import HostPoolConfig
@@ -28,13 +27,12 @@ class RankCudaFixture:
     def __init__(self, checkpoint, directory, rank, group, state_layout="contiguous"):
         self.config, self.blocks = load_memory_blocks(checkpoint)
         shapes = {layer: self.config.state_shapes[layer] for layer in self.blocks}
-        pool_class = PagedStatePool if state_layout == "paged" else StatePool
-        gpu = pool_class(
+        gpu = PagedStatePool(
             shapes,
             max_sessions_per_rank=3,
             max_inflight_commits_per_rank=1,
             gpu_slots=3,
-            device="cuda",
+            device="cuda", backend_layout=state_layout,
         )
         host = HostStatePool(
             shapes, config=HostPoolConfig(4, 4 * state_bytes_per_session(shapes))

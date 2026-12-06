@@ -93,8 +93,7 @@ class MemTMatrixAdapter:
 
     def _build_plan(self, commit):
         regions = tuple(
-            descriptor.region
-            for descriptor in self.contract.descriptors.values()
+            descriptor.region for descriptor in self.contract.descriptors.values()
         )
         writes = regions if commit else ()
         access = AccessPlan(regions, writes)
@@ -110,9 +109,7 @@ class MemTMatrixAdapter:
         byte budget and raises ``MemoryError`` before pinning when even a single
         stage does not fit.
         """
-        regions = tuple(
-            self.contract.descriptors[mid].region for mid in self._head_ids
-        )
+        regions = tuple(self.contract.descriptors[mid].region for mid in self._head_ids)
         per_head_bytes = self._head_rows * self._head_cols * 4  # FP32 state pages
         head_bytes = per_head_bytes * (2 if commit else 1)
         heads_per_stage = max(1, self._tiled_window_bytes // head_bytes)
@@ -145,7 +142,7 @@ class MemTMatrixAdapter:
 
     def _bind_parameters(self):
         """Cache the static parameter structure for cheap per-layer checks."""
-        self._parameters = tuple(self.block.named_parameters())
+        self._parameters = tuple(getattr(self.block, "named_parameters", lambda: ())())
         self._parameter_versions = tuple(
             None if value.is_inference() else value._version
             for _, value in self._parameters
@@ -155,7 +152,7 @@ class MemTMatrixAdapter:
     def _verify_parameters(self):
         if id(self.block) != self._block_id:
             raise RuntimeError("Native model parameters changed after contract binding")
-        current = tuple(self.block.named_parameters())
+        current = tuple(getattr(self.block, "named_parameters", lambda: ())())
         if len(current) != len(self._parameters):
             raise RuntimeError("Native model parameters changed after contract binding")
         for (name, value), (cached_name, cached), version in zip(
@@ -229,8 +226,12 @@ class MemTMatrixAdapter:
             read = read.unsqueeze(0)
         if self._tiled_read is None:
             self._tiled_read = torch.empty(
-                1, read.shape[1], block.num_heads, block.head_dim,
-                device=device, dtype=read.dtype,
+                1,
+                read.shape[1],
+                block.num_heads,
+                block.head_dim,
+                device=device,
+                dtype=read.dtype,
             )
         self._tiled_read[:, :, h0:h1, :] = read
         if request.commit:
@@ -333,6 +334,11 @@ class MemTMatrixAdapter:
 
     def execute(self, bindings, request):
         self._verify_parameters()
+        if not isinstance(bindings, NativePageBindings) and (
+            request.hidden.device.type == "cpu"
+            or not hasattr(self.block, "packed_query_pages")
+        ):
+            return self._execute_reference(bindings, request)
         native = isinstance(bindings, NativePageBindings)
         if native:
             read_pages = bindings.read_pages
@@ -364,3 +370,43 @@ class MemTMatrixAdapter:
         if request.commit and not native:
             bindings.mark_written(self._keys)
         return result
+
+    def _execute_reference(self, bindings, request):
+        """Use the same snapshots and transactions with CPU reference algebra."""
+        if isinstance(bindings, NativePageBindings):
+            raise ValueError("CPU reference execution requires managed matrix bindings")
+        states = []
+        for reader in bindings.readers:
+            heads = []
+            for key in self._keys:
+                if reader is None:
+                    value = torch.zeros(
+                        self._head_rows, self._head_cols, device=request.hidden.device
+                    )
+                else:
+                    value = reader.segments.pages._view(reader.snapshot.table.get(key))
+                heads.append(value)
+            states.append(torch.stack(heads))
+        state = torch.stack(states)
+        residual, final = self.block.packed(
+            request.hidden,
+            state,
+            lengths=request.lengths,
+            commit=request.commit,
+            write_states=state,
+        )
+        if request.commit:
+            for index, writer in enumerate(bindings.writers):
+                for head, descriptor in enumerate(self.contract.matrices):
+                    writer.write(descriptor.region, final[index, head])
+            bindings.mark_written(self._keys)
+        else:
+            mask = torch.tensor(
+                [reader is not None for reader in bindings.readers],
+                dtype=torch.bool,
+                device=request.hidden.device,
+            ).repeat_interleave(
+                torch.tensor(request.lengths, device=request.hidden.device)
+            )
+            residual = torch.where(mask[:, None], residual, 0)
+        return residual, None

@@ -3,7 +3,7 @@
 import torch
 
 from memt_sglang.runtime.execution.executor import MemoryRuntime
-from memt_sglang.runtime.state.device import StatePool
+from memt_sglang.runtime.state.paged import PagedStatePool
 from tests.fixtures.state_fixtures import Compute, batch
 from tests.fixtures.state_host_fixtures import PinnedHardwareTestCase, host_pool
 
@@ -13,7 +13,7 @@ SHAPES = {2: (1, 1, 2, 2), 5: (1, 1, 2, 2)}
 class HostLifecycleTestCase(PinnedHardwareTestCase):
     def setUp(self):
         self.host = host_pool(6, SHAPES)
-        self.gpu = StatePool(
+        self.gpu = PagedStatePool(
             SHAPES,
             max_sessions_per_rank=4,
             max_inflight_commits_per_rank=2,

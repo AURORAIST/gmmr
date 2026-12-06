@@ -7,7 +7,8 @@ import torch
 
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.tracing import RuntimeTracer, default_tracer
-from tests.fixtures.state_fixtures import Compute, batch, pool
+from tests.fixtures.state_fixtures import Compute, batch
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 LAYERS = (2, 5)
 

@@ -12,7 +12,6 @@ from memt_sglang.runtime.residency.config import (
     materialized_state_capacity,
 )
 from memt_sglang.runtime.state.capacity import format_report, plan_capacity
-from memt_sglang.runtime.state.device import StatePool
 from memt_sglang.runtime.state.host import HostStatePool
 from memt_sglang.runtime.state.host_budget import HostPoolConfig
 from memt_sglang.runtime.state.paged import PagedStatePool
@@ -25,6 +24,38 @@ def _device_budget(device):
     if torch.device(device).type != "cuda":
         return None
     return torch.cuda.mem_get_info(device)[1]
+
+
+def _tenant_pool(config):
+    """Build the opt-in tenant gate; ``tenants`` empty keeps single-tenant mode."""
+    if not config.tenants:
+        return None
+    from memt_sglang.runtime.tenancy import Resource, TenantPool, TenantQuota
+
+    categories = (
+        Resource.HBM,
+        Resource.STAGING,
+        Resource.CANDIDATE,
+        Resource.DOUBLE_BUFFER,
+        Resource.METADATA,
+        Resource.QUARANTINE,
+    )
+    pool = TenantPool(
+        {category: config.tenant_budget_bytes for category in categories},
+        quotas=[
+            TenantQuota(
+                tenant_id,
+                reserved=tuple((category, reserved) for category in categories),
+                borrow_limit_bytes=borrow_limit,
+                borrow_timeout_seconds=timeout,
+            )
+            for tenant_id, reserved, borrow_limit, timeout in config.tenants
+        ],
+        default_tenant=config.tenant_default_id,
+    )
+    for session_id, tenant_id in config.tenant_sessions:
+        pool.bind_session(session_id, tenant_id)
+    return pool
 
 
 def create_state_runtime(shapes, config, device):
@@ -62,15 +93,15 @@ def create_state_runtime(shapes, config, device):
     )
     logger.info("MemT capacity plan:\n%s", format_report(report))
     report.require()
-    pool_type = PagedStatePool if config.state_layout == "paged" else StatePool
-    gpu = pool_type(
+    gpu = PagedStatePool(
         shapes,
         max_sessions_per_rank=config.max_sessions_per_rank,
         max_inflight_commits_per_rank=config.max_inflight_commits_per_rank,
         device=device,
         gpu_slots=gpu_slot_capacity(config),
+        backend_layout=config.state_layout,
     )
-    runtime = MemoryRuntime(gpu, host_pool=host)
+    runtime = MemoryRuntime(gpu, host_pool=host, tenancy=_tenant_pool(config))
     atexit.register(runtime.close)
     logger.info(
         "MemT state capacity: mode=%s GPU slots=%d bytes=%d Host slots=%d bytes=%d "

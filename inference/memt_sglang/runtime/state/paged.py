@@ -37,7 +37,12 @@ class PageLayer:
 class PagedStatePool(StatePool):
     state_layout = "paged"
 
-    def __init__(self, *args, page_slab_bytes=2 << 20, **kwargs):
+    def __init__(
+        self, *args, page_slab_bytes=2 << 20, backend_layout="paged", **kwargs
+    ):
+        if backend_layout not in ("paged", "contiguous"):
+            raise ValueError("Unknown physical page backend layout")
+        self.backend_layout = backend_layout
         self.page_slab_bytes = page_slab_bytes
         self.page_pools = {}
         self.matrix_delegate = None
@@ -49,16 +54,33 @@ class PagedStatePool(StatePool):
         super().__init__(*args, **kwargs)
 
     def _allocate_storage(self):
-        if self.device.type != "cuda":
-            raise ValueError("Paged state execution requires CUDA")
         counts = {}
+        tensors = {}
         for shape in self.geometry.layer_shapes.values():
             if len(shape) != 4 or shape[0] != 1:
                 raise ValueError("Paged state expects local layer shape [1,H,K,V]")
             key = tuple(shape[-2:])
-            counts[key] = counts.get(key, 0) + self.capacity * shape[1]
+            # Dense COW commits need a new candidate while the prior candidate
+            # is still the readable source. Reserve physical pages separately
+            # from logical state slots, including fully occupied session pools.
+            count = (self.capacity + self.max_commits) * shape[1]
+            counts[key] = counts.get(key, 0) + count
+            if self.backend_layout == "contiguous":
+                tensors.setdefault(key, []).append(
+                    torch.zeros(
+                        (self.capacity + self.max_commits, *shape),
+                        device=self.device,
+                        dtype=torch.float32,
+                    )
+                )
         self.page_pools = {
-            key: PagePool(key, count, self.device, slab_bytes=self.page_slab_bytes)
+            key: PagePool(
+                key,
+                count,
+                self.device,
+                slab_bytes=self.page_slab_bytes,
+                tensors=tensors.get(key),
+            )
             for key, count in counts.items()
         }
         return {
@@ -71,7 +93,9 @@ class PagedStatePool(StatePool):
         return sum(pool.nbytes for pool in self.page_pools.values())
 
     def install_matrix_delegate(self, delegate):
-        if self._slots._allocated or self.matrix_delegate is not None:
+        if self._slots._allocated or (
+            self.matrix_delegate is not None and self.matrix_delegate.pages.records
+        ):
             raise RuntimeError("Matrix delegation must precede state allocation")
         self.matrix_delegate = delegate
 
@@ -303,10 +327,11 @@ class PagedStatePool(StatePool):
             self._complete_mutation((source, destination), owner)
 
     def return_slot(self, lease):
-        self.zero_slot(lease)
         if self.matrix_delegate is not None:
+            self.validate_access(lease)
             self.matrix_delegate.drop(lease.slot_id)
         else:
+            self.zero_slot(lease)
             for pages in self.bundles[lease.slot_id].values():
                 for page in pages:
                     self.page_pools[page.geometry].release(page)

@@ -17,7 +17,8 @@ from memt_sglang.protocol import CapacityError, SessionError, TransactionStatus
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.rank.agreement import RankAgreement, WorkerGroupLost
 from memt_sglang.runtime.rank.control import dispatch_rank_control
-from tests.fixtures.state_fixtures import Compute, batch, pool
+from tests.fixtures.state_fixtures import Compute, batch
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 
 def run_worker(rank, directory, recovery):
@@ -61,16 +62,22 @@ def run_worker(rank, directory, recovery):
         command("import", file="confirmed.safetensors", encoding="test")
         command("publish")
         record = sessions.states.resolve(sessions.sessions["a"])
-        for tensor in runtime.pool.storage.values():
-            check.assertTrue(torch.all(tensor[record.physical.slot_id] == 2))
+        for layer in runtime.pool.storage:
+            check.assertTrue(
+                torch.all(runtime.pool.read_layer(record.physical.slot_id, layer) == 2)
+            )
         # A replaced snapshot can have the same model identity, shapes and name.
         # Each worker must agree on the contents it actually imported.
         split_directory = Path(directory) / f"replica-{rank}"
         os.environ["MEMT_STATE_DIRECTORY"] = str(split_directory)
         from memt_sglang.runtime.state.snapshot import export_state
 
-        for tensor in runtime.pool.storage.values():
-            tensor[record.physical.slot_id].fill_(rank + 1)
+        for layer in runtime.pool.storage:
+            runtime.pool.write_layer(
+                record.physical.slot_id,
+                layer,
+                torch.full(runtime.pool.geometry.layer_shapes[layer], float(rank + 1)),
+            )
         export_state(
             sessions.states,
             record.handle,

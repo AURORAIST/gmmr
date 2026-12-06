@@ -9,7 +9,7 @@ from memt_sglang.models.qwen.config import QwenMemoryConfig
 from memt_sglang.models.qwen.layer import QwenMemoryBlock
 from memt_sglang.models.qwen.ops.reference import reference_l2norm
 from memt_sglang.runtime.execution.executor import MemoryRuntime
-from memt_sglang.runtime.state.device import StatePool
+from memt_sglang.runtime.state.paged import PagedStatePool
 from tests.fixtures.state_fixtures import batch
 from tests.fixtures.state_host_fixtures import PinnedHardwareTestCase
 
@@ -98,7 +98,7 @@ def sequential_state(memory, hidden, state):
 class CpuExecutionTests(unittest.TestCase):
     def setUp(self):
         self.memory = make_block()
-        self.pool = StatePool(
+        self.pool = PagedStatePool(
             {0: (1, HEADS, DIM, DIM)},
             max_sessions_per_rank=2,
             max_inflight_commits_per_rank=1,
@@ -109,7 +109,7 @@ class CpuExecutionTests(unittest.TestCase):
         self.sessions.create("a")
         torch.manual_seed(5)
         self.published = torch.randn(1, HEADS, DIM, DIM)
-        self.pool.storage[0][self.slot("a")] = self.published
+        self.pool.write_layer(self.slot("a"), 0, self.published)
 
     def slot(self, session):
         handle = self.sessions.sessions[session]
@@ -118,7 +118,7 @@ class CpuExecutionTests(unittest.TestCase):
         return lease.slot_id
 
     def state(self, session="a"):
-        return self.pool.storage[0][self.slot(session)][0]
+        return self.pool.read_layer(self.slot(session), 0)[0]
 
     def query(self, hidden, rid="memt|a|query|q1"):
         self.sessions.prepare(rid)
@@ -148,7 +148,7 @@ class CpuExecutionTests(unittest.TestCase):
         )
 
     def test_query_zero_state_reads_nothing(self):
-        self.pool.storage[0][self.slot("a")] = 0
+        self.pool.write_layer(self.slot("a"), 0, None)
         output = self.query(torch.randn(2, HIDDEN))
         self.assertTrue(torch.all(output == 0))
 
@@ -187,19 +187,22 @@ class CpuExecutionTests(unittest.TestCase):
             expected_output(self.memory, read, hidden),
         )
 
-    def test_slot_query_masks_padded_rows(self):
+    def test_matrix_query_masks_padded_rows(self):
+        self.runtime.padded_decode_query = self.runtime.slot_read = True
+        self.sessions.create("b")
+        self.pool.write_layer(self.slot("b"), 0, self.published)
+        rids = ["memt|a|query|mask0", "retired", "memt|b|query|mask2"]
+        for rid in (rids[0], rids[2]):
+            self.sessions.prepare(rid)
+        self.runtime.begin(batch(rids, decode=True))
         hidden = torch.randn(3, HIDDEN)
-        state_pool = self.pool.storage[0][:, 0]
-        slots = torch.tensor([self.slot("a"), -1, self.slot("a")], dtype=torch.int64)
-        read, final = self.memory.packed_query_slots(
-            hidden, state_pool, slots, lengths=[1, 1, 1]
-        )
-        self.assertIsNone(final)
-        self.assertTrue(torch.all(read[1] == 0))
+        output = torch.empty_like(hidden)
+        self.runtime.run_layer(0, hidden, output, self.memory)
+        self.runtime.finish(True)
+        self.assertTrue(torch.all(output[1] == 0))
         expected = expected_read(self.memory, hidden[:1], self.published[0])
         torch.testing.assert_close(
-            read[0],
-            expected_output(self.memory, expected, hidden[:1])[0],
+            output[0], expected_output(self.memory, expected, hidden[:1])[0]
         )
 
     def test_reference_rejects_mismatched_state_geometry(self):
@@ -212,31 +215,20 @@ class CpuExecutionTests(unittest.TestCase):
                 write_states=None,
             )
 
-    def test_slot_entries_write_the_candidate_in_place(self):
-        hidden = torch.randn(6, HIDDEN)
+    def test_matrix_commit_preserves_the_source_snapshot(self):
         source = self.state().clone()
-        state_pool = self.pool.storage[0][:, 0]
-        read_slots = torch.tensor([self.slot("a")], dtype=torch.int64)
-        candidate = self.pool.take_slot()
-        write_slots = torch.tensor([candidate.slot_id], dtype=torch.int64)
-        self.pool.storage[0][candidate.slot_id] = source.clone()
-        residual, final = self.memory.packed_commit_slots(
-            hidden, state_pool, read_slots, write_slots, lengths=[len(hidden)]
-        )
-        self.assertIsNone(final)
+        hidden = torch.randn(6, HIDDEN)
+        output = self.commit(hidden)
         expected = sequential_state(self.memory, hidden, source)
         torch.testing.assert_close(
-            state_pool[candidate.slot_id].double(), expected, rtol=1e-5, atol=1e-6
+            self.state().double(), expected, rtol=1e-5, atol=1e-6
         )
-        # The readable source is untouched by an in-place candidate write.
-        torch.testing.assert_close(state_pool[read_slots[0]], source)
         torch.testing.assert_close(
-            residual,
+            output,
             expected_output(
                 self.memory, expected_read(self.memory, hidden, source), hidden
             ),
         )
-        self.pool.return_slot(candidate)
 
 
 class CrossBackendTests(PinnedHardwareTestCase):

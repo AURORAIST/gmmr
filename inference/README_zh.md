@@ -137,7 +137,7 @@ Nano 和 Pro 必须关闭 DP attention。Flash 开启 DP attention，并要求 `
 
 Host 驻留支持单节点、DP/EP/PP 均为 1 的部署，TP 范围遵循模型适配器。使用串行调度、关闭 Prefill Graph。Decode 可选择 eager，或同时启用 `MEMT_EXPERIMENT_DECODE_GRAPH=1` 和 `MEMT_EXPERIMENT_MEMORY_DECODE_GRAPH=1`。只读回放会固定本批物理槽直到 GPU 完成。Writer 在 eager 路径直接更新事务私有的 Candidate。
 
-分页可在 checkpoint 顶层 `memt_runtime` 中设置 `"state_layout": "paged"`，或使用 `--state-layout paged` 覆盖。该模式仍在前向前准入完整工作集，使用 eager Memory，拒绝 `MEMT_EXPERIMENT_MEMORY_DECODE_GRAPH=1`；逐层流式驻留尚未实现。Host/mmap backing 和完整 safetensors 快照沿用现有接口。容量规划使用 `python tools/capacity_report.py --state-layout paged`，会计入对齐和常驻页地址表。实现范围见[架构 §7](ARCHITECTURE_zh.md#7-page--segment记忆状态的存储与驻留设计)。
+状态默认使用 `PagedStatePool`，所有查询和提交统一通过 `MatrixStep → MemTMatrixAdapter`。`state_layout` 只选择物理分配：默认 `paged` 使用对齐 slab；兼容值 `contiguous` 使用连续 backing 的 head 视图，两者共用页表、版本和事务。Memory decode graph 也从本批 matrix 快照上传页地址，发布或复用后刷新地址，并将页引用保留到 GPU 完成。Host/mmap backing 和完整 safetensors 快照沿用现有接口。容量规划使用 `python tools/capacity_report.py`，会计入对齐、常驻页地址表和每个并发提交的一份 COW 页预留。实现范围见[架构 §7](ARCHITECTURE_zh.md#7-page--segment记忆状态的存储与驻留设计)。
 
 ### 环境变量
 
@@ -150,7 +150,7 @@ Host 驻留支持单节点、DP/EP/PP 均为 1 的部署，TP 范围遵循模型
 | `MEMT_API_KEY` | CLI 和示例读取的 API key，以 `Authorization: Bearer ...` 发送；该变量不配置服务端的 API key。 |
 | `SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES` | 必须保持关闭，开启时会拒绝启动。 |
 | `MEMT_EXPERIMENT_METADATA_CACHE` | 跨记忆层复用 token/slot 元数据，默认 `1`。 |
-| `MEMT_EXPERIMENT_SLOT_READ` | 按 slot 直接读取状态，默认 `0`。 |
+| `MEMT_EXPERIMENT_SLOT_READ` | 兼容的分组元数据开关，默认 `0`；不再选择独立 slot 数值入口。 |
 | `MEMT_EXPERIMENT_PREFILL_GRAPH` | Prefill CUDA Graph，默认 `0`。 |
 | `MEMT_EXPERIMENT_DECODE_GRAPH` | Decode CUDA Graph，默认 `0`。 |
 | `MEMT_EXPERIMENT_MEMORY_DECODE_GRAPH` | 把只读记忆读取纳入 breakable decode graph；Nano 直接可用，Flash 需要先应用 `sglang-decode-owners.patch`。隐含 slot read 与 padded decode query。默认 `0`。 |
@@ -198,7 +198,7 @@ Overlap、query 分块和 query 合并为可选功能，默认关闭，不属于
 
 | 配套开关 | 图开启时的默认 | 作用 |
 | --- | --- | --- |
-| `MEMT_EXPERIMENT_SLOT_READ` | `1` | 通过 slot 读取记忆，替代 eager gather |
+| `MEMT_EXPERIMENT_SLOT_READ` | `1` | 使用与图回放一致的分组元数据，数值执行统一使用页表 |
 | `MEMT_EXPERIMENT_PADDED_DECODE_QUERY` | `1` | 重放单一 padding 查询形状，而非按 batch 各一档 |
 | `MEMT_EXPERIMENT_C4_STABLE_TOPK` | `1` | 稳定精确的 C4 top-k 定序 |
 | `SGLANG_DSV4_PIN_DECODE_INTERMEDIATES` | `1` | 让捕获的张量在重放间保持存活 |

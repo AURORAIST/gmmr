@@ -8,7 +8,6 @@ from torch.nn import functional as F
 
 from memt_sglang.models.common.packed import validate_packed_inputs
 from memt_sglang.models.common.page_access import validate_page_inputs
-from memt_sglang.models.common.slot_writer import validate_slot_writer
 from memt_sglang.models.qwen.ops.normalization import l2norm
 from memt_sglang.models.qwen.ops.packed import token_memory_packed
 from memt_sglang.models.qwen.ops.query_plan import query_plan
@@ -22,7 +21,6 @@ from memt_sglang.models.qwen.ops.reference import (
     validate_reference_inputs,
 )
 from memt_sglang.models.qwen.ops.slot_read import (
-    slot_query_supported,
     slot_snapshot_read,
 )
 
@@ -195,24 +193,6 @@ class QwenMemoryBlock(nn.Module):
         output = self.o_norm(read.reshape(-1, dim), output_gate.reshape(-1, dim))
         return output.view(len(read), self.value_dim)
 
-    @torch.no_grad()
-    def _reference_slots(
-        self, hidden_states, state_pool, read_slots, write_slots, *, lengths, commit
-    ):
-        """Answer the slot entry points from the FP32 pool without Triton.
-
-        Gather the confirmed source before scattering the result into Candidate.
-        Later commits may use that same private Candidate for both operations.
-        """
-        states = state_pool.index_select(0, read_slots.clamp_min(0))
-        residual, final = self._reference_packed(
-            hidden_states, states, lengths=lengths, commit=commit
-        )
-        if commit:
-            state_pool.index_copy_(0, write_slots, final)
-            return residual, None
-        return torch.where((read_slots >= 0)[:, None], residual, 0.0), None
-
     def _compute_packed(
         self,
         hidden_states,
@@ -285,31 +265,6 @@ class QwenMemoryBlock(nn.Module):
         return output.view(len(hidden_states), self.value_dim), next_state
 
     @torch.no_grad()
-    def packed_commit_slots(
-        self, hidden_states, state_pool, read_slots, write_slots, *, lengths
-    ):
-        if hidden_states.device.type != "cuda":
-            return self._reference_slots(
-                hidden_states,
-                state_pool,
-                read_slots,
-                write_slots,
-                lengths=lengths,
-                commit=True,
-            )
-        validate_slot_writer(self, hidden_states, state_pool, read_slots, lengths)
-        validate_slot_writer(self, hidden_states, state_pool, write_slots, lengths)
-        return self._compute_packed(
-            hidden_states,
-            state_pool,
-            lengths=lengths,
-            commit=True,
-            write_states=state_pool,
-            read_slots=read_slots,
-            write_slots=write_slots,
-        )
-
-    @torch.no_grad()
     def packed_commit_pages(self, hidden_states, read_pages, write_pages, *, lengths):
         validate_page_inputs(self, hidden_states, read_pages, lengths, write_pages)
         return self._compute_packed(
@@ -339,48 +294,6 @@ class QwenMemoryBlock(nn.Module):
     def query_capture_constants(self, lengths):
         """Strong graph owners outlive the bounded per-stream plan cache."""
         return (query_plan(lengths, self.in_proj.weight.device),)
-
-    @torch.no_grad()
-    def packed_query_slots(
-        self,
-        hidden_states,
-        state_pool,
-        slots,
-        *,
-        lengths,
-    ):
-        if hidden_states.device.type != "cuda":
-            return self._reference_slots(
-                hidden_states, state_pool, slots, None, lengths=lengths, commit=False
-            )
-        if not slot_query_supported(self, hidden_states, state_pool, slots, lengths):
-            states = state_pool.index_select(0, slots)
-            return self.packed(
-                hidden_states,
-                states,
-                lengths=lengths,
-                commit=False,
-                write_states=states,
-            )
-        # Intentionally mirror public packed()'s full QKV GEMM and view layout.
-        # A q-only projection changes BF16 rounding despite discarding K and V.
-        hidden_batch = hidden_states.unsqueeze(0)
-        weight, dim = self.in_proj.weight, self.head_dim
-        q, k, v = F.linear(hidden_batch, weight[: self.qkv_width]).split(
-            self.qkv_rows, dim=-1
-        )
-        q, k, v = [
-            projection.view(1, len(hidden_states), self.num_heads, dim)
-            for projection in (q, k, v)
-        ]
-        output_gate = self.g_down(F.linear(hidden_batch, weight[-self.gate_rank :]))
-        q = l2norm(q.contiguous())
-        plan = query_plan(lengths, hidden_states.device)
-        read = slot_snapshot_read(
-            q, state_pool, plan, self.read_scale, out_dtype=v.dtype, state_slots=slots
-        )
-        output = self.o_norm(read.reshape(-1, dim), output_gate.reshape(-1, dim))
-        return output.view(len(hidden_states), self.value_dim), None
 
     def forward(self, hidden_states, initial_state, *, commit):
         """Single-request entry; serving calls packed() for batched samples."""

@@ -2,9 +2,8 @@
 
 """Read-only memory CUDA nodes sharing SGLang's decode capture lifecycle.
 
-Only device slot *values* change at replay. Session planning and publication
-remain outside capture. Invalid/padded rows use slot -1, which both readers
-mask before loading state. No transaction writes are captured.
+Only device page-table values change at replay. Session planning, MatrixStep
+snapshots and publication remain outside capture. Invalid rows use null pages.
 """
 
 import logging
@@ -25,6 +24,7 @@ class MemoryDecodeGraph:
         self.hooks = hooks
         self.capture_active = False
         self.slots = None
+        self.page_tables = {}
         self.residuals = {}
         self.constants = {}
         self.pool_owners = GraphPoolOwners()
@@ -89,15 +89,28 @@ class MemoryDecodeGraph:
         self.constants[constant_key] = owners
         if key not in self.residuals:
             self.residuals[key] = hidden.new_empty((rows, block.value_dim))
-        self.pool_owners.retain(layer, runtime.pool.storage[layer])
-        slots = self.slots[:rows]
-        value, final = block.packed_query_slots(
-            hidden, runtime.pool.storage[layer][:, 0], slots, lengths=(1,) * rows
+        from memt_sglang.models.common.matrix_adapter import (
+            NativePageBindings,
+            NativeRequest,
+        )
+
+        self.pool_owners.retain_backend(runtime.pool)
+        if layer not in self.page_tables:
+            self.page_tables[layer] = torch.zeros(
+                (self.slots.numel(), block.num_heads),
+                dtype=torch.int64,
+                device=hidden.device,
+            )
+        adapter = runtime.matrix_adapter(layer, block)
+        pages = self.page_tables[layer][:rows]
+        value, final = adapter.execute(
+            NativePageBindings(pages),
+            NativeRequest(hidden, (1,) * rows, False),
         )
         if final is not None:
             raise RuntimeError("Read-only capture produced a state update")
         # Explicitly zero padding, retired, memory-disabled and idle rows.
-        self.residuals[key].copy_(torch.where(slots[:, None] >= 0, value, 0))
+        self.residuals[key].copy_(torch.where(pages[:, :1] != 0, value, 0))
         self.prepared.add(key)
         self.capture_buckets.add(rows)
         return self.residuals[key]
@@ -113,21 +126,55 @@ class MemoryDecodeGraph:
         self._replay_stream = stream
         self.pool_owners.validate(runtime)
         values = replay_slots(runtime, self.slots.numel())
-        if values != self._last_slots:
+        if runtime._matrix_step is None:
+            raise RuntimeError("Memory graph requires admitted matrix snapshots")
+        bindings = runtime._matrix_step.bindings(values)
+        pointers = {}
+        for layer in self.page_tables:
+            keys = runtime._matrix_adapters[layer]._keys
+            pointers[layer] = tuple(
+                address
+                for reader in bindings.readers
+                for address in (
+                    [0] * len(keys)
+                    if reader is None
+                    else reader._addresses(keys, write=False)
+                )
+            )
+        signature = (values, tuple(pointers.items()))
+        if signature != self._last_slots:
             # Never rewrite pinned storage while a prior asynchronous upload
             # consumes it. Reuse completed buffers, allocate another otherwise.
-            item = next((x for x in self._host_buffers if x[1].query()), None)
+            count = len(values) + sum(len(table) for table in pointers.values())
+            item = next(
+                (
+                    x
+                    for x in self._host_buffers
+                    if x[0].numel() == count and x[1].query()
+                ),
+                None,
+            )
             if item is None:
                 item = (
-                    torch.empty(len(values), dtype=torch.int64, pin_memory=True),
+                    torch.empty(count, dtype=torch.int64, pin_memory=True),
                     torch.cuda.Event(),
                 )
                 self._host_buffers.append(item)
             host, done = item
-            host.copy_(torch.tensor(values, dtype=torch.int64))
-            self.slots.copy_(host, non_blocking=True)
+            metadata = list(values)
+            for table in pointers.values():
+                metadata.extend(table)
+            host.copy_(torch.tensor(metadata, dtype=torch.int64))
+            self.slots.copy_(host[: len(values)], non_blocking=True)
+            offset = len(values)
+            for layer, table in pointers.items():
+                self.page_tables[layer].copy_(
+                    host[offset : offset + len(table)].view_as(self.page_tables[layer]),
+                    non_blocking=True,
+                )
+                offset += len(table)
             done.record()
-            self._last_slots = values
+            self._last_slots = signature
             self.uploads += 1
         self.replays += 1
 

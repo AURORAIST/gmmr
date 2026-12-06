@@ -49,7 +49,8 @@ from memt_sglang.runtime.rank.supervisor import (  # noqa: E402
     Restore,
 )
 from memt_sglang.runtime.state.decisions import DecisionLog  # noqa: E402
-from tests.fixtures.state_fixtures import Compute, batch, pool  # noqa: E402
+from tests.fixtures.state_fixtures import Compute, batch  # noqa: E402
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 IDENTITY = "multiprocess-recovery"
 WORLD_SIZE = 2
@@ -106,7 +107,7 @@ def digest(tensor):
 def handle_hashes(runtime, handle):
     record = runtime.worker_sessions.states.resolve(handle)
     return {
-        str(layer): digest(tensor[record.physical.slot_id])
+        str(layer): digest(runtime.pool.read_layer(record.physical.slot_id, layer))
         for layer, tensor in runtime.pool.storage.items()
     }
 

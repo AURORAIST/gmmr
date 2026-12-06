@@ -1,5 +1,6 @@
 """Compatible opt-in configuration and explicit physical capacity limits."""
 
+import json
 import unittest
 from dataclasses import asdict, replace
 from types import SimpleNamespace
@@ -16,6 +17,19 @@ from memt_sglang.validation import validate_runtime_config
 
 
 class ResidencyConfigTests(unittest.TestCase):
+    def test_runtime_overrides_are_canonical_json(self):
+        for fields in (
+            {},
+            dict(
+                tenant_budget_bytes=1000,
+                tenants=(("a", 500, 100, None),),
+                tenant_default_id="a",
+            ),
+        ):
+            config = RuntimeConfig(**fields)
+            runtime = validate_runtime_config({"memt_runtime": asdict(config)}, {}, {})
+            self.assertEqual(runtime, json.loads(json.dumps(runtime)))
+
     def config(self):
         return RuntimeConfig(
             max_sessions_per_rank=4,
@@ -46,7 +60,7 @@ class ResidencyConfigTests(unittest.TestCase):
         config = RuntimeConfig.from_hf_config({"memt_runtime": old})
         self.assertEqual(gpu_slot_capacity(config), 6)
         self.assertEqual(config.host_state_capacity, 0)
-        self.assertEqual(config.state_layout, "contiguous")
+        self.assertEqual(config.state_layout, "paged")
         with self.assertRaises(ValueError):
             RuntimeConfig.from_hf_config({"memt_runtime": {"min_kv_tokens": 1}})
 
@@ -61,8 +75,9 @@ class ResidencyConfigTests(unittest.TestCase):
             paged = replace(config, state_layout="paged")
             validate_residency_server(self.args(), paged)
             with patch.dict("os.environ", {"MEMT_EXPERIMENT_MEMORY_DECODE_GRAPH": "1"}):
-                with self.assertRaisesRegex(ValueError, "eager Memory"):
-                    validate_residency_server(self.args(), paged)
+                args = self.args()
+                args.cuda_graph_config["decode"]["backend"] = "breakable"
+                validate_residency_server(args, paged)
 
     def test_materialized_report_handles_overprovisioned_and_serialized_pools(self):
         self.assertEqual(
@@ -112,7 +127,7 @@ class ResidencyConfigTests(unittest.TestCase):
             session_bytes=1024,
             config=config,
         )
-        self.assertEqual(budget.pool_bytes, 2048)
+        self.assertEqual(budget.pool_bytes, 4096)
         self.assertEqual(gpu_slot_capacity(config), 2)
 
     def test_host_attention_tp_and_owned_decode_graph(self):

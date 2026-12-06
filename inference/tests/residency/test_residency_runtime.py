@@ -9,7 +9,8 @@ from memt_sglang.protocol import SessionError
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.residency.events import ImmediateCompletion
 from tests.fixtures.residency_fixtures import ControlledCompletion
-from tests.fixtures.state_fixtures import Compute, batch, pool
+from tests.fixtures.state_fixtures import Compute, batch
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 
 class RuntimeResidencyTests(unittest.TestCase):

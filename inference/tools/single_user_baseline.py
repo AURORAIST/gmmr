@@ -24,12 +24,12 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from memt_sglang.runtime.execution.executor import MemoryRuntime  # noqa: E402
-from memt_sglang.runtime.state.device import StatePool  # noqa: E402
 from memt_sglang.runtime.state.geometry import (  # noqa: E402
     state_bytes_per_session,
 )
 from memt_sglang.runtime.state.host import HostStatePool  # noqa: E402
 from memt_sglang.runtime.state.host_budget import HostPoolConfig  # noqa: E402
+from memt_sglang.runtime.state.paged import PagedStatePool  # noqa: E402
 
 
 class _Mode:
@@ -121,7 +121,7 @@ class Harness:
             self.value_dim = self.blocks[next(iter(self.blocks))].value_dim
             self.dtype = torch.bfloat16
         self.state_bytes = state_bytes_per_session(self.shapes)
-        self.pool = StatePool(
+        self.pool = PagedStatePool(
             self.shapes,
             max_sessions_per_rank=1,
             max_inflight_commits_per_rank=1,
@@ -194,13 +194,14 @@ class Harness:
         if baseline:
             hidden = self._hidden(1)
             slot = self.sessions.states.resolve(self.sessions.sessions["a"]).physical
-            for _, storage, block in self._layers():
+            for layer, _, block in self._layers():
+                state = self.pool.read_layer(slot.slot_id, layer)
                 block.packed(
                     hidden,
-                    storage[slot.slot_id],
+                    state,
                     lengths=(1,),
                     commit=False,
-                    write_states=storage[slot.slot_id],
+                    write_states=state,
                 )
             self.sessions.fence("a", rid)
             return
@@ -216,13 +217,14 @@ class Harness:
         if baseline:
             hidden = self._hidden(tokens)
             slot = self.sessions.states.resolve(self.sessions.sessions["a"]).physical
-            for _, storage, block in self._layers():
+            for layer, _, block in self._layers():
+                state = self.pool.read_layer(slot.slot_id, layer)
                 block.packed(
                     hidden,
-                    storage[slot.slot_id],
+                    state,
                     lengths=(tokens,),
                     commit=True,
-                    write_states=storage[slot.slot_id],
+                    write_states=state,
                 )
             return
         self.sessions.begin("a", transaction)

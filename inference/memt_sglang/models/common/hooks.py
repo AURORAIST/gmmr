@@ -175,7 +175,6 @@ class MemoryHooks:
         server_args = runner.server_args
         decode = _warmup_decode_batches(server_args, dp)
         prefill = _warmup_prefill_lengths(server_args)
-        runtime = self.model.memt_runtime
         with torch.no_grad():
             for layer, block in self.blocks.items():
                 parameter = next(block.parameters())
@@ -187,25 +186,13 @@ class MemoryHooks:
                         device=parameter.device,
                         dtype=parameter.dtype,
                     )
-                    if runtime.pool.state_layout == "paged":
-                        # Startup owns no live bundles. Masked pages compile the
-                        # reader without borrowing or materializing a session.
-                        pages = torch.zeros(
-                            (len(lengths), block.num_heads),
-                            device=parameter.device,
-                            dtype=torch.int64,
-                        )
-                        block.packed_query_pages(hidden, pages, lengths=lengths)
-                    else:
-                        slots = torch.zeros(
-                            len(lengths), device=parameter.device, dtype=torch.int64
-                        )
-                        block.packed_query_slots(
-                            hidden,
-                            runtime.pool.storage[layer][:, 0],
-                            slots,
-                            lengths=lengths,
-                        )
+                    # Capture warmup never borrows a live session's state.
+                    pages = torch.zeros(
+                        (len(lengths), block.num_heads),
+                        device=parameter.device,
+                        dtype=torch.int64,
+                    )
+                    block.packed_query_pages(hidden, pages, lengths=lengths)
             torch.cuda.synchronize()
         logging.getLogger(__name__).info(
             "MemT tensor warmup complete: decode batches=%s, prefill lengths=%s, "

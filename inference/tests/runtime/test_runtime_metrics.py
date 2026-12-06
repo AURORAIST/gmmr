@@ -10,7 +10,8 @@ from memt_sglang.runtime.state.capacity import (
     plan_capacity,
 )
 from memt_sglang.runtime.state.host_budget import HostPoolConfig
-from tests.fixtures.state_fixtures import Compute, batch, pool
+from tests.fixtures.state_fixtures import Compute, batch
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 
 class MetricsTests(unittest.TestCase):
@@ -124,7 +125,7 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(code, 0)
         report = json.loads(stdout.getvalue())
         self.assertEqual(report["pages_per_session"], 4)
-        self.assertEqual(report["gpu_bytes"], 2 * 4 * (256 + 8))
+        self.assertEqual(report["gpu_bytes"], 3 * 4 * (256 + 8))
         self.assertEqual(report["staging_bytes"], 0)
 
     def test_plan_counts_sessions_plus_commits(self):
@@ -136,7 +137,7 @@ class CapacityTests(unittest.TestCase):
             staging_bytes=1 << 20,
         )
         self.assertEqual(report.state_bytes_per_session, 32 * 4)
-        self.assertEqual((report.gpu_slots, report.gpu_bytes), (6, 6 * 128))
+        self.assertEqual((report.gpu_slots, report.gpu_bytes), (6, 8 * 2 * (256 + 8)))
         self.assertEqual((report.host_slots, report.host_bytes), (6, 6 * 128))
         self.assertTrue(report.problems() == [])
         report.require()
@@ -185,10 +186,10 @@ class CapacityTests(unittest.TestCase):
             inflight_commits=1,
             gpu_slots=2,
             host_slots=1001,
-            gpu_budget_bytes=256,
+            gpu_budget_bytes=3 * 2 * (256 + 8),
         )
         report.require()
-        self.assertEqual(report.gpu_bytes, 256)
+        self.assertEqual(report.gpu_bytes, 3 * 2 * (256 + 8))
         self.assertEqual(report.gpu_slots, 2)
 
     def test_report_states_where_gpu_slots_came_from(self):
@@ -211,7 +212,7 @@ class CapacityTests(unittest.TestCase):
         report = plan_capacity(
             {2: (1, 2, 4, 4)}, sessions=1000, materialized=8, inflight_commits=2
         )
-        self.assertEqual((report.gpu_slots, report.gpu_bytes), (10, 10 * 128))
+        self.assertEqual((report.gpu_slots, report.gpu_bytes), (10, 12 * 2 * (256 + 8)))
         with self.assertRaises(ValueError):
             plan_capacity(
                 {2: (1, 2, 4, 4)}, sessions=4, materialized=5, inflight_commits=1
@@ -304,7 +305,7 @@ class CapacityTests(unittest.TestCase):
                 patch("torch.distributed.get_rank", return_value=1),
                 patch(
                     "memt_sglang.runtime.server.factory._device_budget",
-                    return_value=256,
+                    return_value=3 * 2 * (256 + 8),
                 ),
             ):
                 runtime = create_state_runtime({2: (1, 2, 4, 4)}, cfg, "cuda")

@@ -12,6 +12,16 @@ from memt_sglang.runtime.matrix.reuse import (
     ReusingTransactionManager,
 )
 from memt_sglang.runtime.matrix.window import WindowBindings
+from memt_sglang.runtime.tenancy import Resource
+
+
+def _step_bytes(access):
+    """Bytes one execution admits before it allocates any page."""
+    amounts = {Resource.STAGING: access.scratch_bytes + access.window_bytes}
+    candidate = sum(region.shape[0] * region.shape[1] * 4 for region in access.writes)
+    if candidate:
+        amounts[Resource.CANDIDATE] = candidate
+    return amounts
 
 
 class _ImmediateCompletion:
@@ -153,14 +163,19 @@ class MatrixStep:
         self._writers = {}
         self._sources = {}
         self._transactions = []
+        self._tenant_tickets = []
+        self._staging_admitted = False
+        self._double_buffered = set()
         self._closed = False
         self._completion = (
             _DeferredCompletion() if runtime.pages.device.type == "cuda" else None
         )
 
-    def add_reader(self, object_id, *, consumer=None):
+    def add_reader(self, object_id, *, consumer=None, tenant_id=None):
         if object_id in self._readers:
             return
+        self._bind_tenant(object_id, tenant_id)
+        self._admit_staging(tenant_id)
         snapshot = self._stack.enter_context(
             self.runtime.segments.snapshot(
                 object_id, consumer=consumer, fence=self._completion is None
@@ -177,13 +192,16 @@ class MatrixStep:
         self._readers[object_id] = bindings
         self._binding_stack.callback(bindings.close)
 
-    def add_writer(self, source, target, plan, *, consumer=None, owner=None):
+    def add_writer(self, source, target, plan, *, consumer=None, owner=None,
+                   tenant_id=None):
         if target in self._writers:
             if source != self._sources[target]:
                 raise RuntimeError("Conflicting source for a candidate writer")
             return
         self._sources[target] = source
-        self.add_reader(source, consumer=consumer)
+        self._admit_staging(tenant_id)
+        self.add_reader(source, consumer=consumer, tenant_id=tenant_id)
+        self._admit(plan, source, target, tenant_id)
         transaction = self._stack.enter_context(
             self.runtime.transactions.begin_from(
                 source,
@@ -261,6 +279,82 @@ class MatrixStep:
             finally:
                 window.close()
 
+    def _tenant(self, tenant_id):
+        tenancy = getattr(self.runtime, "tenancy", None)
+        if tenancy is None:
+            return None
+        return tenant_id or tenancy.default_tenant
+
+    def _bind_tenant(self, object_id, tenant_id):
+        tenant = self._tenant(tenant_id)
+        if tenant is None:
+            return tenant
+        tenancy = self.runtime.tenancy
+        tenancy.bind_object(object_id, tenant)
+        ledger = getattr(self.runtime, "ledger", None)
+        if ledger is not None:
+            ledger.bind_tenant(object_id, tenant)
+        return tenant
+
+    def _admit_staging(self, tenant_id):
+        if getattr(self, "_staging_admitted", False):
+            return
+        staging = self.access.scratch_bytes + self.access.window_bytes
+        if not staging:
+            return
+        tenancy = getattr(self.runtime, "tenancy", None)
+        if tenancy is None:
+            return
+        self._tenant_tickets.append(
+            tenancy.admit(
+                self._tenant(tenant_id),
+                {Resource.STAGING: staging},
+                request_id=self.request_id,
+            )
+        )
+        self._staging_admitted = True
+
+    def _admit(self, plan, source, object_id, tenant_id):
+        """Charge the candidate, its source buffer and metadata before allocation.
+
+        The source snapshot is pinned while the destination is written, so its
+        bytes are a real second live buffer (``DOUBLE_BUFFER``), not an estimate.
+        Everything returns on commit or close.
+        """
+        tenancy = getattr(self.runtime, "tenancy", None)
+        if tenancy is None:
+            return
+        amounts = {}
+        candidate = sum(
+            region.shape[0] * region.shape[1] * 4 for region in plan.writes
+        )
+        if candidate:
+            amounts[Resource.CANDIDATE] = candidate
+            if source not in self._double_buffered:
+                table = self._readers[source].snapshot.table
+                second = sum(
+                    self.runtime.pages.nbytes_of(ref) for _, ref in table.items()
+                )
+                if second:
+                    amounts[Resource.DOUBLE_BUFFER] = second
+                    self._double_buffered.add(source)
+        descriptors = self.runtime.segments.active[source].descriptors
+        metadata = sum(len(descriptor.tiles()) * 8 for descriptor in descriptors.values())
+        if metadata:
+            amounts[Resource.METADATA] = metadata
+        tenant = self._tenant(tenant_id)
+        self._tenant_tickets.append(
+            tenancy.admit(tenant, amounts, request_id=self.request_id)
+        )
+        ledger = getattr(self.runtime, "ledger", None)
+        if ledger is not None:
+            ledger.bind_tenant(object_id, tenant)
+
+    def _release_admissions(self):
+        tickets, self._tenant_tickets = self._tenant_tickets, []
+        for ticket in tickets:
+            ticket.release()
+
     def _set_completion(self, event):
         if self._completion is None:
             return
@@ -280,6 +374,8 @@ class MatrixStep:
         self._binding_stack.close()
         for transaction in self._transactions:
             transaction.commit(fence=not fenced)
+        self._release_admissions()
+        self.runtime.sync_quarantine()
 
     def close(self, completion=None):
         if self._closed:
@@ -289,19 +385,84 @@ class MatrixStep:
         try:
             self._binding_stack.close()
         finally:
+            self._release_admissions()
             self._stack.close()
+            self.runtime.sync_quarantine()
 
 
 class MatrixRuntime:
-    def __init__(self, pages, segments=None, *, ledger=None):
+    def __init__(self, pages, segments=None, *, ledger=None, tenancy=None):
         self.pages = pages
         if ledger is None:
             ledger = getattr(pages, "_ledger", None)
         self.ledger = ledger
+        self.tenancy = tenancy
         self.segments = segments or ReusingSegmentManager(pages, ledger=ledger)
         if self.segments.pages is not pages:
             raise ValueError("Segment and execution page managers differ")
         self.transactions = ReusingTransactionManager(self.segments)
+        self._quarantine_tickets = {}
+
+    def admission(self, access, request_id, *, tenant_id=None, object_id=None,
+                  source=None):
+        """Admit staging, candidate and second-buffer bytes before allocation."""
+        if self.tenancy is None:
+            return None
+        tenant = tenant_id or self.tenancy.tenant_for_request(request_id)
+        amounts = _step_bytes(access)
+        if source is not None:
+            second = sum(
+                self.pages.nbytes_of(ref) for _, ref in source.table.items()
+            )
+            if second:
+                amounts[Resource.DOUBLE_BUFFER] = second
+        ticket = self.tenancy.admit(tenant, amounts, request_id=request_id)
+        if object_id is not None:
+            self.tenancy.bind_object(object_id, tenant)
+            if self.ledger is not None:
+                self.ledger.bind_tenant(object_id, tenant)
+        return ticket
+
+    def quarantine_bytes(self):
+        """Actual bytes held in quarantine, keyed by attributed object."""
+        result = {}
+        for source in (
+            self.pages.quarantine_bytes(),
+            self.segments.quarantined_bytes(),
+        ):
+            for object_id, nbytes in source.items():
+                result[object_id] = result.get(object_id, 0) + nbytes
+        return result
+
+    def sync_quarantine(self):
+        """Charge quarantined bytes to their tenant and refund collected ones."""
+        if self.tenancy is None:
+            return
+        current = self.quarantine_bytes()
+        for object_id, nbytes in current.items():
+            ticket = self._quarantine_tickets.get(object_id)
+            if ticket is not None and ticket.nbytes == nbytes:
+                continue
+            if ticket is not None:
+                # Pop before releasing so a failing charge can never leave a
+                # released ticket in the ledger to be released twice.
+                self._quarantine_tickets.pop(object_id).release()
+            tenant = (
+                self.tenancy.default_tenant
+                if object_id is None
+                else self.tenancy.tenant_for_object(object_id)
+            )
+            self._quarantine_tickets[object_id] = self.tenancy.charge(
+                tenant, {Resource.QUARANTINE: nbytes}
+            )
+        for object_id in tuple(self._quarantine_tickets):
+            if object_id not in current:
+                self._quarantine_tickets.pop(object_id).release()
+
+    def collect(self):
+        """Finish pending releases, then refund every quarantine charge."""
+        self.segments.collect()
+        self.sync_quarantine()
 
     def execute(self, object_id, adapter, request, *, request_id=None):
         contract = adapter.contract
@@ -315,50 +476,65 @@ class MatrixRuntime:
             plan.access.validate(source.descriptors, target)
             if plan.access.mode not in contract.modes:
                 raise ValueError("Adapter did not declare this execution capability")
-            if plan.access.mode == ExecutionMode.TILED:
+            ticket = self.admission(
+                plan.access,
+                request_id,
+                object_id=object_id,
+                # Only a commit holds a second buffer: the source snapshot stays
+                # pinned while the candidate pages are written.
+                source=source if plan.update is not None else None,
+            )
+            try:
+                if plan.access.mode == ExecutionMode.TILED:
+                    if plan.access.scratch_bytes > self.pages.scratch_capacity:
+                        raise MemoryError("TILED execution exceeds its scratch budget")
+                    if (
+                        plan.access.window_bytes + plan.access.scratch_bytes
+                        > self.pages.max_bytes
+                    ):
+                        raise MemoryError(
+                            "TILED window and scratch exceed the managed byte budget"
+                        )
+                    # Compatibility is checked again when acquiring the writer snapshot.
+                    require_compatible(
+                        self.segments.policy, source.compatibility,
+                        contract.compatibility,
+                    )
+                    return self._run_tiled(
+                        object_id, adapter, request, source, plan, request_id=request_id
+                    )
+                if plan.access.mode != ExecutionMode.FULL_WORKING_SET:
+                    raise ValueError("This executor only supports full working sets")
                 if plan.access.scratch_bytes > self.pages.scratch_capacity:
-                    raise MemoryError("TILED execution exceeds its scratch budget")
-                if (
-                    plan.access.window_bytes + plan.access.scratch_bytes
-                    > self.pages.max_bytes
-                ):
                     raise MemoryError(
-                        "TILED window and scratch exceed the managed byte budget"
+                        "Full-working-set execution exceeds its scratch budget"
                     )
                 # Compatibility is checked again when acquiring the writer snapshot.
                 require_compatible(
-                    self.segments.policy, source.compatibility, contract.compatibility
+                    self.segments.policy, source.compatibility,
+                    contract.compatibility,
                 )
-                return self._run_tiled(
-                    object_id, adapter, request, source, plan, request_id=request_id
-                )
-            if plan.access.mode != ExecutionMode.FULL_WORKING_SET:
-                raise ValueError("This executor only supports full working sets")
-            if plan.access.scratch_bytes > self.pages.scratch_capacity:
-                raise MemoryError(
-                    "Full-working-set execution exceeds its scratch budget"
-                )
-            # Compatibility is checked again when acquiring the writer snapshot.
-            require_compatible(
-                self.segments.policy, source.compatibility, contract.compatibility
-            )
-            if plan.update is None:
-                return self._run(
-                    object_id, adapter, request, source, plan.access,
+                if plan.update is None:
+                    return self._run(
+                        object_id, adapter, request, source, plan.access,
+                        request_id=request_id,
+                    )
+                with self.transactions.begin(
+                    object_id, plan.update, consumer=contract.compatibility,
                     request_id=request_id,
-                )
-            with self.transactions.begin(
-                object_id, plan.update, consumer=contract.compatibility,
-                request_id=request_id,
-            ) as transaction:
-                if transaction.base is not source:
-                    raise RuntimeError("Plan base changed before write admission")
-                result = self._run(
-                    object_id, adapter, request, source, plan.access, transaction,
-                    request_id=request_id,
-                )
-                transaction.commit()
-                return result
+                ) as transaction:
+                    if transaction.base is not source:
+                        raise RuntimeError("Plan base changed before write admission")
+                    result = self._run(
+                        object_id, adapter, request, source, plan.access, transaction,
+                        request_id=request_id,
+                    )
+                    transaction.commit()
+                    return result
+            finally:
+                if ticket is not None:
+                    ticket.release()
+                self.sync_quarantine()
 
     def _run(
         self, object_id, adapter, request, source, access, transaction=None,

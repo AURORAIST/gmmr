@@ -126,10 +126,11 @@ class SsdBackingConfigTests(unittest.TestCase):
     def test_runtime_gauges_report_the_backing(self):
         with tempfile.TemporaryDirectory() as directory:
             from memt_sglang.runtime.execution.executor import MemoryRuntime
-            from memt_sglang.runtime.state.device import StatePool
 
             host = HostStatePool(SHAPES, config=pool_config(directory))
-            pool = StatePool(
+            from memt_sglang.runtime.state.paged import PagedStatePool
+
+            pool = PagedStatePool(
                 SHAPES,
                 max_sessions_per_rank=1,
                 max_inflight_commits_per_rank=1,

@@ -19,7 +19,7 @@ from memt_sglang.runtime.residency.types import ResidencyRequest
 from memt_sglang.runtime.session.plan import StepPlan
 from memt_sglang.runtime.session.prepared import ResolvedStateBinding, prepare_group
 from memt_sglang.runtime.session.worker_sessions import WorkerSessions
-from memt_sglang.runtime.state.device import StatePool
+from memt_sglang.runtime.state.paged import PagedStatePool
 from memt_sglang.runtime.state.registry import state_locked
 from memt_sglang.runtime.tracing import RuntimeTracer
 
@@ -32,19 +32,21 @@ def _metadata_stream(device):
 class MemoryRuntime:
     def __init__(
         self,
-        pool: StatePool,
+        pool: PagedStatePool,
         *,
         host_pool=None,
         transfer_engine=None,
         ranks=None,
         metrics=None,
         tracer=None,
-        matrix_contract=True,
+        tenancy=None,
     ):
         self.pool = pool
-        if pool.state_layout == "paged" and enabled("MEMORY_DECODE_GRAPH"):
-            raise ValueError("Paged state layout requires eager Memory execution")
+        if not isinstance(pool, PagedStatePool):
+            raise TypeError("MemoryRuntime requires a paged state backend")
         self.host_pool = host_pool
+        # Optional per-tenant admission gate; ``None`` keeps single-tenant mode.
+        self.tenancy = tenancy
         self.metrics = metrics or RuntimeMetrics()
         self.tracer = tracer or RuntimeTracer()
         self.ranks = ranks if ranks is not None else RankAgreement()
@@ -70,56 +72,54 @@ class MemoryRuntime:
         self._prepared_groups = {}
         self._resolved_states: dict[str, ResolvedStateBinding] = {}
         self._write_operations = {}
-        self.matrix_contract = matrix_contract
         self._matrix_adapters = {}
         # Opt-in TILED head-subset streaming window budget (bytes). 0 disables
         # it and keeps the FULL_WORKING_SET path byte-for-byte unchanged.
-        self._tiled_window_bytes = int(os.environ.get("MEMT_TILED_WINDOW_BYTES", "0") or 0)
+        self._tiled_window_bytes = int(
+            os.environ.get("MEMT_TILED_WINDOW_BYTES", "0") or 0
+        )
         self._matrix_bridge = None
         self._matrix_contract = None
         self._matrix_step = None
         self._matrix_ledger = None
-        if matrix_contract and pool.state_layout == "paged":
-            from memt_sglang.runtime.matrix.compatibility import (
-                CompatibilityDescriptor,
-            )
-            from memt_sglang.runtime.matrix.contract import MemoryContract
-            from memt_sglang.runtime.matrix.descriptor import MatrixDescriptor
-            from memt_sglang.runtime.matrix.ledger import Ledger
-            from memt_sglang.runtime.matrix.pool import MatrixPoolBridge
+        from memt_sglang.runtime.matrix.compatibility import (
+            CompatibilityDescriptor,
+        )
+        from memt_sglang.runtime.matrix.contract import MemoryContract
+        from memt_sglang.runtime.matrix.descriptor import MatrixDescriptor
+        from memt_sglang.runtime.matrix.ledger import Ledger
+        from memt_sglang.runtime.matrix.pool import MatrixPoolBridge
 
-            self._matrix_ledger = Ledger()
-
-            descriptors = []
-            groups = {}
-            for layer, shape in pool.geometry.layer_shapes.items():
-                _, width, rows, columns = shape
-                groups[layer] = tuple(
-                    f"layer.{layer}.head.{head}" for head in range(width)
-                )
-                descriptors.extend(
-                    MatrixDescriptor(matrix_id, (rows, columns), (rows, columns))
-                    for matrix_id in groups[layer]
-                )
-            self._matrix_contract = MemoryContract(
-                tuple(descriptors),
-                CompatibilityDescriptor(
-                    "MemT",
-                    "native-matrix-fp32-v1",
-                    "native-packed-memory-v1",
-                    (("memory_runtime", "native-page-contract-v1"),),
-                ),
+        self._matrix_ledger = Ledger()
+        descriptors = []
+        groups = {}
+        for layer, shape in pool.geometry.layer_shapes.items():
+            _, width, rows, columns = shape
+            groups[layer] = tuple(f"layer.{layer}.head.{head}" for head in range(width))
+            descriptors.extend(
+                MatrixDescriptor(matrix_id, (rows, columns), (rows, columns))
+                for matrix_id in groups[layer]
             )
-            self._matrix_bridge = MatrixPoolBridge(
-                pool,
-                self._matrix_contract,
-                groups,
-                ledger=self._matrix_ledger,
-                # TILED windows read stage tiles through the shared scratch pool;
-                # size it to the configured window budget (0 when TILED is off).
-                scratch_bytes=self._tiled_window_bytes * 16,
-            )
-            pool.install_matrix_delegate(self._matrix_bridge)
+        self._matrix_contract = MemoryContract(
+            tuple(descriptors),
+            CompatibilityDescriptor(
+                "MemT",
+                "native-matrix-fp32-v1",
+                "native-packed-memory-v1",
+                (("memory_runtime", "native-page-contract-v1"),),
+            ),
+        )
+        self._matrix_bridge = MatrixPoolBridge(
+            pool,
+            self._matrix_contract,
+            groups,
+            ledger=self._matrix_ledger,
+            # TILED windows read stage tiles through the shared scratch pool;
+            # size it to the configured window budget (0 when TILED is off).
+            scratch_bytes=self._tiled_window_bytes * 16,
+            tenancy=self.tenancy,
+        )
+        pool.install_matrix_delegate(self._matrix_bridge)
 
     @state_locked
     def begin(self, forward_batch, *, graph=False) -> StepPlan:
@@ -222,7 +222,7 @@ class MemoryRuntime:
                             handle, owner=lease.owner
                         )
                     )
-            if self._matrix_bridge is not None:
+            if plan.samples:
                 from memt_sglang.runtime.matrix.plans import AccessPlan, UpdatePlan
 
                 regions = tuple(
@@ -233,25 +233,32 @@ class MemoryRuntime:
                 )
                 access = AccessPlan(regions, regions if commits else ())
                 update = UpdatePlan(regions) if commits else None
-                batch_request_id = ",".join(
-                    sample.request.rid for sample in plan.samples
-                ) or None
+                batch_request_id = (
+                    ",".join(sample.request.rid for sample in plan.samples) or None
+                )
                 matrix_step = self._matrix_bridge.step(
                     access, request_id=batch_request_id
                 )
                 for sample in plan.samples:
                     binding = resolved[sample.request.rid]
+                    tenant_id = (
+                        None
+                        if self.tenancy is None
+                        else self.tenancy.tenant_for_session(sample.request.session)
+                    )
                     if sample.request.operation == "commit":
                         matrix_step.add_writer(
                             binding.slot_id,
                             binding.write_slot_id,
                             update,
                             consumer=self._matrix_contract.compatibility,
+                            tenant_id=tenant_id,
                         )
                     else:
                         matrix_step.add_reader(
                             binding.slot_id,
                             consumer=self._matrix_contract.compatibility,
+                            tenant_id=tenant_id,
                         )
         except BaseException:
             # No model layer has started, so cancellation can preserve contents.
@@ -319,9 +326,7 @@ class MemoryRuntime:
         if self._matrix_bridge is not None and self._matrix_ledger is not None:
             matrix_ledger_snapshot = self._matrix_ledger.snapshot()
             totals = matrix_ledger_snapshot["totals"]
-            gauges["memt_ledger_hbm_byte_seconds"] = totals[
-                "logical_hbm_byte_seconds"
-            ]
+            gauges["memt_ledger_hbm_byte_seconds"] = totals["logical_hbm_byte_seconds"]
             gauges["memt_ledger_physical_hbm_byte_seconds"] = totals[
                 "physical_hbm_byte_seconds"
             ]
@@ -418,75 +423,18 @@ class MemoryRuntime:
                 if group.span is not None
                 else hidden.index_select(0, group.indices)
             )
-            slot_reader = getattr(compute, "packed_query_slots", None)
-            writer = getattr(compute, "packed_commit_slots", None)
-            paged = self.pool.state_layout == "paged"
-            in_place = commit and (paged or callable(writer))
-            if paged:
-                if commit and len(set(group.write_slot_ids)) != len(
-                    group.write_slot_ids
-                ):
-                    raise SessionError("Each writer requires exclusive candidate pages")
-                if self._matrix_step is not None:
-                    residual, final = self._execute_matrix(
-                        layer,
-                        compute,
-                        rows,
-                        group.slot_ids,
-                        group.lengths,
-                        group.write_slot_ids if commit else None,
-                    )
-                else:
-                    read_pages = self._page_table(layer, group.slot_ids, hidden.device)
-                    write_pages = (
-                        self._page_table(layer, group.write_slot_ids, hidden.device)
-                        if commit
-                        else None
-                    )
-                    residual, final = self._execute_pages(
-                        layer, compute, rows, read_pages, group.lengths, write_pages
-                    )
-                if final is not None:
-                    raise RuntimeError("Paged execution returned a dense final state")
-            elif in_place:
-                if len(set(group.write_slot_ids)) != len(group.write_slot_ids):
-                    raise SessionError(
-                        "Each writer requires an exclusive candidate slot"
-                    )
-                residual, final = writer(
-                    rows,
-                    self.pool.storage[layer][:, 0],
-                    group.slots,
-                    group.write_slots,
-                    lengths=group.lengths,
-                )
-                if final is not None:
-                    raise RuntimeError("In-place writer returned a final state")
-            elif not commit and self.slot_read and callable(slot_reader):
-                residual, final = slot_reader(
-                    rows,
-                    self.pool.storage[layer][:, 0],
-                    group.slots,
-                    lengths=group.lengths,
-                )
-            else:
-                # Writers read the confirmed transaction source and scatter into
-                # their private candidate. Queries may share one published snapshot,
-                # which readers never mutate.
-                states = (
-                    self.pool.storage[layer][group.slot_ids[0]]
-                    if not baseline_layout and not commit and len(group.slot_ids) == 1
-                    else torch.cat(
-                        [self.pool.storage[layer][slot] for slot in group.slot_ids]
-                    )
-                )
-                residual, final = compute.packed(
-                    rows,
-                    states,
-                    lengths=list(group.lengths) if baseline_layout else group.lengths,
-                    commit=commit,
-                    write_states=states,
-                )
+            if commit and len(set(group.write_slot_ids)) != len(group.write_slot_ids):
+                raise SessionError("Each writer requires exclusive candidate pages")
+            residual, final = self._execute_matrix(
+                layer,
+                compute,
+                rows,
+                group.slot_ids,
+                group.lengths,
+                group.write_slot_ids if commit else None,
+            )
+            if final is not None:
+                raise RuntimeError("Matrix execution returned a dense final state")
             if (
                 residual.shape != (group.token_count, output.shape[1])
                 or residual.dtype != output.dtype
@@ -496,41 +444,10 @@ class MemoryRuntime:
                 output[slice(*group.span)].copy_(residual)
             else:
                 output.index_copy_(0, group.indices, residual)
-            if commit and not in_place:
-                self.pool.storage[layer].index_copy_(
-                    0, group.write_slots, final.unsqueeze(1)
-                )
 
-    def _execute_pages(
-        self, layer, compute, rows, read_pages, lengths, write_pages=None
-    ):
-        if not self.matrix_contract:
-            if write_pages is None:
-                return compute.packed_query_pages(rows, read_pages, lengths=lengths)
-            return compute.packed_commit_pages(
-                rows, read_pages, write_pages, lengths=lengths
-            )
+    def matrix_adapter(self, layer, compute):
         from memt_sglang.models.common.matrix_adapter import (
             MemTMatrixAdapter,
-            NativePageBindings,
-            NativeRequest,
-        )
-
-        adapter = self._matrix_adapters.get(layer)
-        if adapter is None or adapter.block is not compute:
-            adapter = MemTMatrixAdapter(self.pool, layer, compute)
-            self._matrix_adapters[layer] = adapter
-        return adapter.execute(
-            NativePageBindings(read_pages, write_pages),
-            NativeRequest(rows, tuple(lengths), write_pages is not None),
-        )
-
-    def _execute_matrix(
-        self, layer, compute, rows, read_slots, lengths, write_slots=None
-    ):
-        from memt_sglang.models.common.matrix_adapter import (
-            MemTMatrixAdapter,
-            NativeRequest,
         )
         from memt_sglang.runtime.matrix.contract import MemoryContract
 
@@ -556,6 +473,14 @@ class MemoryRuntime:
                 tiled_window_bytes=self._tiled_window_bytes,
             )
             self._matrix_adapters[layer] = adapter
+        return adapter
+
+    def _execute_matrix(
+        self, layer, compute, rows, read_slots, lengths, write_slots=None
+    ):
+        from memt_sglang.models.common.matrix_adapter import NativeRequest
+
+        adapter = self.matrix_adapter(layer, compute)
         request = NativeRequest(rows, tuple(lengths), write_slots is not None)
         if (
             adapter._tiled_enabled
@@ -568,15 +493,6 @@ class MemoryRuntime:
             return adapter.take_tiled_output()
         bindings = self._matrix_step.bindings(read_slots, write_slots)
         return adapter.execute(bindings, request)
-
-    def _page_table(self, layer, slots, device):
-        key = ("pages", layer, slots, _metadata_stream(device))
-        if not self.metadata_cache or key not in self._prepared_groups:
-            table = self.pool.page_table(layer, slots)
-            if self.metadata_cache:
-                self._prepared_groups[key] = table
-            return table
-        return self._prepared_groups[key]
 
     def _run_padded_query(self, layer, hidden, output, compute):
         """Keep the native decode row geometry in the compiled reference too."""
@@ -596,62 +512,22 @@ class MemoryRuntime:
             group = self._prepared_groups[key]
         if group is None:
             return
-        if self.pool.state_layout == "paged":
-            ids = [-1] * len(hidden)
-            live = iter(group.slot_ids)
-            for sample in self.plan.samples:
-                if self.worker_sessions.memory_read[sample.request.session]:
-                    ids[sample.start] = next(live)
-            if self._matrix_step is not None:
-                residual, final = self._execute_matrix(
-                    layer, compute, hidden, ids, (1,) * len(hidden)
-                )
-                mask = torch.tensor(ids, device=hidden.device)[:, None] >= 0
-            else:
-                pages = self._page_table(layer, tuple(ids), hidden.device)
-                residual, final = self._execute_pages(
-                    layer, compute, hidden, pages, (1,) * len(hidden)
-                )
-                mask = pages[:, :1] != 0
-            if (
-                final is not None
-                or residual.shape != output.shape
-                or residual.dtype != output.dtype
-            ):
-                raise RuntimeError("Paged padded query invariant violated")
-            output.copy_(torch.where(mask, residual, 0))
-            return
-        reader = getattr(compute, "packed_query_slots", None)
-        if not callable(reader):
-            raise RuntimeError("Padded decode query requires a masked slot reader")
-        slot_key = (
-            "padded_decode",
-            hidden.device,
-            len(hidden),
-            _metadata_stream(hidden.device),
-        )
-        if not self.metadata_cache or slot_key not in self._prepared_groups:
-            slots = torch.full(
-                (len(hidden),), -1, dtype=torch.int64, device=hidden.device
-            )
-            if group.span is not None:
-                slots[slice(*group.span)].copy_(group.slots)
-            else:
-                slots.index_copy_(0, group.indices, group.slots)
-            if self.metadata_cache:
-                self._prepared_groups[slot_key] = slots
-        else:
-            slots = self._prepared_groups[slot_key]
-        residual, final = reader(
-            hidden, self.pool.storage[layer][:, 0], slots, lengths=(1,) * len(hidden)
+        ids = [-1] * len(hidden)
+        live = iter(group.slot_ids)
+        for sample in self.plan.samples:
+            if self.worker_sessions.memory_read[sample.request.session]:
+                ids[sample.start] = next(live)
+        residual, final = self._execute_matrix(
+            layer, compute, hidden, ids, (1,) * len(hidden)
         )
         if (
             final is not None
             or residual.shape != output.shape
             or residual.dtype != output.dtype
         ):
-            raise RuntimeError("Padded read-only decode invariant violated")
-        output.copy_(torch.where(slots[:, None] >= 0, residual, 0))
+            raise RuntimeError("Matrix padded query invariant violated")
+        mask = torch.tensor(ids, device=hidden.device)[:, None] >= 0
+        output.copy_(torch.where(mask, residual, 0))
 
     @state_locked
     def finish(self, success: bool) -> None:
@@ -800,6 +676,9 @@ class MemoryRuntime:
         self._resolved_states = {}
         self._write_operations = {}
         self._residency_lease = None
+        # Matrix rollback releases candidate ownership after residency unpins.
+        # Retry retirement now that both ownership layers have closed.
+        self.residency.poll()
 
     @state_locked
     def close(self):

@@ -66,7 +66,9 @@ def save_memory(pool, slot, path, *, identity, overwrite=False, has_memory=True)
     return {"file": path.name, "format": metadata["format"], "has_memory": has_memory}
 
 
-def load_memory(pool, slot, path, *, identity, before_write=None, verify_contents=None):
+def load_memory(
+    pool, slot, path, *, identity, before_write=None, verify_contents=None, owner=None
+):
     from safetensors import SafetensorError, safe_open
 
     try:
@@ -102,7 +104,10 @@ def load_memory(pool, slot, path, *, identity, before_write=None, verify_content
     if before_write is not None:
         before_write()
     for layer in pool.storage:
-        pool.write_layer(slot, layer, tensors.get(layer))
+        if getattr(pool, "state_layout", None) == "paged":
+            pool.write_layer(slot, layer, tensors.get(layer), owner=owner)
+        else:
+            pool.write_layer(slot, layer, tensors.get(layer))
     return bool(tensors)
 
 
@@ -131,6 +136,7 @@ def load_snapshot(
     identity,
     before_write=None,
     verify_contents=None,
+    owner=None,
 ):
     """Resolve a storage key and validate before changing the candidate state."""
     path = snapshot_path(directory, snapshot_id)
@@ -141,6 +147,7 @@ def load_snapshot(
         identity=identity,
         before_write=before_write,
         verify_contents=verify_contents,
+        owner=owner,
     )
     return {
         "snapshot_id": snapshot_id,

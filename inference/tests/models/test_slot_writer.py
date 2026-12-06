@@ -152,12 +152,11 @@ class SlotWriterTests(PinnedHardwareTestCase):
         from memt_sglang.models.qwen.config import QwenMemoryConfig
         from memt_sglang.models.qwen.layer import QwenMemoryBlock
         from memt_sglang.runtime.execution.executor import MemoryRuntime
-        from memt_sglang.runtime.state.device import StatePool
         from memt_sglang.runtime.state.paged import PagedStatePool
         from tests.fixtures.state_fixtures import batch
 
-        for pool_class in (StatePool, PagedStatePool):
-            with self.subTest(layout=pool_class.state_layout):
+        for layout in ("contiguous", "paged"):
+            with self.subTest(layout=layout):
                 config = QwenMemoryConfig(
                     hidden_size=64,
                     num_heads=2,
@@ -172,18 +171,12 @@ class SlotWriterTests(PinnedHardwareTestCase):
                     layer: QwenMemoryBlock(config, device="cuda")
                     for layer in config.layers
                 }
-                pool = pool_class(
+                pool = PagedStatePool(
                     {layer: (1, 2, 32, 32) for layer in blocks},
                     max_sessions_per_rank=1,
                     max_inflight_commits_per_rank=1,
                     device="cuda",
-                    **(
-                        # Generic COW needs one private candidate working set in
-                        # addition to the published and accumulating states.
-                        {"page_slab_bytes": 4096, "gpu_slots": 3}
-                        if pool_class is PagedStatePool
-                        else {}
-                    ),
+                    backend_layout=layout, page_slab_bytes=4096,
                 )
                 runtime = MemoryRuntime(pool)
                 self.addCleanup(runtime.close)
@@ -263,8 +256,11 @@ class SlotWriterTests(PinnedHardwareTestCase):
                         atol=0,
                     )
                 sessions.abort("a", "rollback")
+                # Failed forwards retain pins until their CUDA event completes.
+                torch.cuda.current_stream().synchronize()
+                runtime.residency.poll()
                 self.assertEqual(pool.free_slots, pool.capacity - 1)
-                if pool_class is PagedStatePool:
+                if pool.matrix_delegate is not None:
                     self.assertEqual(
                         pool.matrix_delegate.pages.metrics()["pages_live"],
                         sum(shape[1] for shape in pool.geometry.layer_shapes.values()),

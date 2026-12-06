@@ -92,7 +92,9 @@ class VersionedCopyTests(PinnedHardwareTestCase):
         host.return_slot(host_lease)
 
     def test_actual_gpu_partial_forward_can_be_aborted_without_changing_published(self):
-        gpu = StatePool(
+        from memt_sglang.runtime.state.paged import PagedStatePool
+
+        gpu = PagedStatePool(
             {2: (1, 1, 2, 2), 5: (1, 1, 2, 2)},
             max_sessions_per_rank=1,
             max_inflight_commits_per_rank=1,
@@ -120,9 +122,9 @@ class VersionedCopyTests(PinnedHardwareTestCase):
         runtime.residency.poll()
         record = sessions.states.inspect(candidate)
         self.assertTrue(record.poisoned)
-        self.assertTrue(torch.all(gpu.storage[2][record.gpu_slot.slot_id] == 2))
-        for tensor in gpu.storage.values():
-            self.assertEqual(torch.count_nonzero(tensor[published.slot_id]), 0)
+        self.assertTrue(torch.all(gpu.read_layer(record.gpu_slot.slot_id, 2) == 0))
+        for layer in gpu.storage:
+            self.assertEqual(torch.count_nonzero(gpu.read_layer(published.slot_id, layer)), 0)
         sessions.abort("a", "t")
         sessions.reset("a", close=True)
         self.assertEqual(gpu.free_slots, gpu.capacity)

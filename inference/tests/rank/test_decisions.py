@@ -22,14 +22,15 @@ from memt_sglang.runtime.state.decisions import (
     DecisionLogError,
 )
 from memt_sglang.runtime.state.snapshot import export_state
-from tests.fixtures.state_fixtures import Compute, batch, pool
+from tests.fixtures.state_fixtures import Compute, batch
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 IDENTITY = "decision-journal"
 
 
 def content(pool, slot):
     return {
-        layer: tensor[slot].clone()
+        layer: pool.read_layer(slot, layer).clone()
         for layer, tensor in pool.storage.items()
     }
 

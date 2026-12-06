@@ -56,8 +56,15 @@ class RuntimeConfig:
     host_state_max_bytes: int = 0
     host_state_reserve_bytes: int = 1 << 30
     host_state_backing: str = ""
-    state_layout: str = "contiguous"
+    # Physical allocation only; both layouts execute through MatrixStep.
+    state_layout: str = "paged"
     decision_log_directory: str = ""
+    # Per-tenant resource profile. Empty ``tenants`` keeps the single-tenant
+    # default: no admission gate and no accounting change.
+    tenant_budget_bytes: int = 0
+    tenants: tuple[tuple[str, int, int, float | None], ...] = ()
+    tenant_sessions: tuple[tuple[str, str], ...] = ()
+    tenant_default_id: str = ""
 
     def __post_init__(self):
         if self.state_layout not in ("contiguous", "paged"):
@@ -72,9 +79,58 @@ class RuntimeConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"memt_runtime.{name} must be a positive integer")
+        self._validate_tenants()
         from memt_sglang.runtime.residency.config import validate_residency_config
 
         validate_residency_config(self)
+
+    def _validate_tenants(self):
+        if type(self.tenant_budget_bytes) is not int or self.tenant_budget_bytes < 0:
+            raise ValueError(
+                "memt_runtime.tenant_budget_bytes must be a nonnegative integer"
+            )
+        tenants = tuple(tuple(entry) for entry in self.tenants)
+        if any(
+            len(entry) != 4
+            or not isinstance(entry[0], str)
+            or not entry[0]
+            or type(entry[1]) is not int
+            or entry[1] < 0
+            or type(entry[2]) is not int
+            or entry[2] < 0
+            or (
+                entry[3] is not None
+                and (type(entry[3]) not in (int, float) or entry[3] <= 0)
+            )
+            for entry in tenants
+        ):
+            raise ValueError(
+                "memt_runtime.tenants requires (id, reserved, borrow_limit, timeout)"
+            )
+        identities = [entry[0] for entry in tenants]
+        if len(set(identities)) != len(identities):
+            raise ValueError("memt_runtime.tenants requires unique identities")
+        if tenants and (
+            self.tenant_budget_bytes <= 0 or self.tenant_default_id not in identities
+        ):
+            raise ValueError(
+                "Tenants require tenant_budget_bytes and a registered "
+                "tenant_default_id"
+            )
+        sessions = tuple(tuple(entry) for entry in self.tenant_sessions)
+        if any(
+            len(entry) != 2
+            or not all(isinstance(value, str) and value for value in entry)
+            or entry[1] not in identities
+            for entry in sessions
+        ):
+            raise ValueError(
+                "memt_runtime.tenant_sessions requires (session, registered tenant)"
+            )
+        if len({entry[0] for entry in sessions}) != len(sessions):
+            raise ValueError("memt_runtime.tenant_sessions requires unique sessions")
+        object.__setattr__(self, "tenants", tenants)
+        object.__setattr__(self, "tenant_sessions", sessions)
 
     @classmethod
     def from_hf_config(cls, hf_config) -> "RuntimeConfig":

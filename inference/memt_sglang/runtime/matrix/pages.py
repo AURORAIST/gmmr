@@ -367,7 +367,7 @@ class PageManager:
             try:
                 self.fence()
             except BaseException:
-                self._scratch_quarantine.append((tensor, count))
+                self._scratch_quarantine.append((tensor, count, attribution))
                 raise
             with self._lock:
                 self.scratch_live -= count
@@ -416,9 +416,26 @@ class PageManager:
                     else:
                         del self.records[ref]
                         self.cleanup_errors.pop(ref, None)
-            for _, count in self._scratch_quarantine:
-                self.scratch_live -= count
+            for item in self._scratch_quarantine:
+                self.scratch_live -= item[1]
             self._scratch_quarantine.clear()
+
+    def quarantine_bytes(self):
+        """Bytes whose accesses cannot be confirmed, keyed by object id.
+
+        ``None`` groups pages that were never attributed to a logical object.
+        These bytes stay resident until :meth:`collect` succeeds, so they are
+        the real quarantine charge rather than a derived estimate.
+        """
+        with self._lock:
+            result = {}
+            for ref, record in self.records.items():
+                if record.references == 0:
+                    result[None] = result.get(None, 0) + self.nbytes_of(ref)
+            for _tensor, count, attribution in self._scratch_quarantine:
+                object_id = None if attribution is None else attribution[0]
+                result[object_id] = result.get(object_id, 0) + count
+            return result
 
     def metrics(self):
         return dict(

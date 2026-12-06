@@ -305,12 +305,16 @@ class TransactionManager:
             if source == object_id and base is not target_base:
                 raise RuntimeError("Base root changed before write admission")
             if consumer is not None:
+                ledger = getattr(self.segments, "_ledger", None)
                 try:
                     require_compatible(
-                        self.segments.policy, base.compatibility, consumer
+                        self.segments.policy,
+                        base.compatibility,
+                        consumer,
+                        ledger=ledger,
+                        object_id=object_id,
                     )
                 except Exception as error:
-                    ledger = getattr(self.segments, "_ledger", None)
                     if ledger is not None:
                         ledger.record_invalidation(object_id, str(error))
                     raise

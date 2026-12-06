@@ -6,7 +6,7 @@ from threading import RLock
 from types import MappingProxyType
 
 from memt_sglang.runtime.matrix.compatibility import (
-    ExactCompatibility,
+    DependencyClosureCompatibility,
     require_compatible,
 )
 from memt_sglang.runtime.matrix.page_table import PageTable
@@ -23,7 +23,7 @@ class Segment:
 class SegmentManager:
     def __init__(self, pages, *, compatibility_policy=None, ledger=None):
         self.pages = pages
-        self.policy = compatibility_policy or ExactCompatibility()
+        self.policy = compatibility_policy or DependencyClosureCompatibility()
         self._lock = RLock()
         self.active = {}
         self.writers = set()
@@ -133,7 +133,13 @@ class SegmentManager:
             segment = self.active[object_id]
             if consumer is not None:
                 try:
-                    require_compatible(self.policy, segment.compatibility, consumer)
+                    require_compatible(
+                        self.policy,
+                        segment.compatibility,
+                        consumer,
+                        ledger=self._ledger,
+                        object_id=object_id,
+                    )
                 except Exception as error:
                     if self._ledger is not None:
                         self._ledger.record_invalidation(object_id, str(error))
@@ -146,7 +152,7 @@ class SegmentManager:
                 try:
                     self.pages.fence()
                 except BaseException as error:
-                    self.quarantined_snapshots.append((segment, error))
+                    self.quarantined_snapshots.append((object_id, segment, error))
                     raise
             with self._lock:
                 self._release(segment.table.root, fence=False)
@@ -217,7 +223,18 @@ class SegmentManager:
     def collect(self):
         with self._lock:
             self.pages.fence()
-            for segment, _ in tuple(self.quarantined_snapshots):
+            for _object_id, segment, _error in tuple(self.quarantined_snapshots):
                 self._release(segment.table.root)
             self.quarantined_snapshots.clear()
             self.pages.collect()
+
+    def quarantined_bytes(self):
+        """Retained snapshot bytes per object after an unconfirmed fence."""
+        with self._lock:
+            result = {}
+            for object_id, segment, _error in self.quarantined_snapshots:
+                total = sum(
+                    self.pages.nbytes_of(ref) for _, ref in segment.table.items()
+                )
+                result[object_id] = result.get(object_id, 0) + total
+            return result

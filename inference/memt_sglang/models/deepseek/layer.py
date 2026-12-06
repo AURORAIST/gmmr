@@ -7,7 +7,6 @@ from torch import nn
 
 from memt_sglang.models.common.packed import validate_packed_inputs
 from memt_sglang.models.common.page_access import validate_page_inputs
-from memt_sglang.models.common.slot_writer import validate_slot_writer
 from memt_sglang.models.deepseek.config import DeepSeekMemoryConfig
 from memt_sglang.models.deepseek.ops.compiled_tensor_ops import (
     grouped_epsilon,
@@ -168,22 +167,6 @@ class DeepSeekMemoryBlock(nn.Module):
         )
 
     @torch.no_grad()
-    def packed_commit_slots(
-        self, hidden_states, state_pool, read_slots, write_slots, *, lengths
-    ):
-        validate_slot_writer(self, hidden_states, state_pool, read_slots, lengths)
-        validate_slot_writer(self, hidden_states, state_pool, write_slots, lengths)
-        return self._compute_packed(
-            hidden_states,
-            state_pool,
-            lengths=lengths,
-            commit=True,
-            write_states=state_pool,
-            read_slots=read_slots,
-            write_slots=write_slots,
-        )
-
-    @torch.no_grad()
     def packed_commit_pages(self, hidden_states, read_pages, write_pages, *, lengths):
         validate_page_inputs(self, hidden_states, read_pages, lengths, write_pages)
         return self._compute_packed(
@@ -212,40 +195,6 @@ class DeepSeekMemoryBlock(nn.Module):
         return (
             grouped_epsilon(self.k_group_norm_eps, self.in_proj.weight),
             grouped_epsilon(self.v_group_norm_eps, self.in_proj.weight),
-        )
-
-    @torch.no_grad()
-    def packed_query_slots(self, hidden_states, state_pool, slots, *, lengths):
-        from memt_sglang.models.deepseek.ops.slot_read import gather_bf16
-
-        if (
-            hidden_states.ndim != 2
-            or hidden_states.shape[1] != self.hidden_size
-            or (not hidden_states.is_cuda)
-            or (hidden_states.dtype != torch.bfloat16)
-            or (not lengths)
-            or any((type(length) is not int or length < 1 for length in lengths))
-            or (sum(lengths) != len(hidden_states))
-        ) or (
-            state_pool.shape[1:] != (self.num_heads, self.head_dim, self.head_dim)
-            or state_pool.device != hidden_states.device
-            or slots.numel() != len(lengths)
-        ):
-            states = state_pool.index_select(0, slots)
-            return self.packed(
-                hidden_states,
-                states,
-                lengths=lengths,
-                commit=False,
-                write_states=states,
-            )
-        read_states = gather_bf16(state_pool, slots)
-        return self._compute_packed(
-            hidden_states,
-            read_states,
-            lengths=lengths,
-            commit=False,
-            write_states=None,
         )
 
     def _compute_packed(

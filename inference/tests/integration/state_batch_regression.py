@@ -18,7 +18,6 @@ from checkpoint_fixture import load_memory_blocks
 
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.execution.memory_graph import MemoryDecodeGraph
-from memt_sglang.runtime.state.device import StatePool
 from memt_sglang.runtime.state.paged import PagedStatePool
 
 
@@ -39,9 +38,8 @@ class Mode:
 def run(
     checkpoint,
     *,
-    state_layout="contiguous",
+    state_layout="paged",
     eager_only=False,
-    matrix_contract=True,
     measurements=None,
 ):
     torch.set_num_threads(4)
@@ -55,18 +53,14 @@ def run(
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             runtime = MemoryRuntime(
-                (PagedStatePool if state_layout == "paged" else StatePool)(
+                PagedStatePool(
                     {layer: config.state_shapes[layer] for layer in layers},
                     max_sessions_per_rank=3,
                     max_inflight_commits_per_rank=1,
                     device="cuda",
-                    **(
-                        {"gpu_slots": 5}
-                        if state_layout == "paged" and matrix_contract
-                        else {}
-                    ),
+                    backend_layout=state_layout,
+                    gpu_slots=4,
                 ),
-                matrix_contract=matrix_contract,
             )
             runtime.metadata_cache, runtime.slot_read, runtime.padded_decode_query = (
                 cache,
@@ -171,7 +165,7 @@ def run(
                 measurements.append(
                     dict(
                         arm=arm,
-                        page_interface="contract" if matrix_contract else "native",
+                        page_interface="contract",
                         pool_bytes=runtime.pool.nbytes,
                         host_bytes=0
                         if runtime.host_pool is None
@@ -184,19 +178,20 @@ def run(
             runtime.close()
             runtime = sessions = None
             gc.collect()
-    if state_layout == "contiguous" and not eager_only:
-        result.update(check_graph_replay(config, blocks))
+    if not eager_only:
+        result.update(check_graph_replay(config, blocks, state_layout))
     return result
 
 
-def check_graph_replay(config, blocks):
-    """Replay after Publish and slot reuse, retaining the captured pool address."""
+def check_graph_replay(config, blocks, backend_layout="paged"):
+    """Replay after publish, slot reuse and page replacement in the same slot."""
     runtime = MemoryRuntime(
-        StatePool(
+        PagedStatePool(
             {layer: config.state_shapes[layer] for layer in blocks},
             max_sessions_per_rank=3,
             max_inflight_commits_per_rank=1,
             device="cuda",
+            backend_layout=backend_layout,
         )
     )
     sessions = runtime.worker_sessions
@@ -210,8 +205,10 @@ def check_graph_replay(config, blocks):
 
     for n, name in enumerate(("a", "b", "c")):
         sessions.create(name)
-        for storage in runtime.pool.storage.values():
-            storage[physical(name)].fill_(0.01 * (n + 1))
+        for layer, shape in runtime.pool.geometry.layer_shapes.items():
+            runtime.pool.write_layer(
+                physical(name), layer, torch.full(shape, 0.01 * (n + 1))
+            )
     sessions.set_memory_read("b", False)
     manager = MemoryDecodeGraph(
         SimpleNamespace(model=SimpleNamespace(memt_runtime=runtime))
@@ -230,26 +227,33 @@ def check_graph_replay(config, blocks):
         for layer, block in blocks.items():
             manager.read(layer, hidden, block)
     result = {}
-    for phase in range(3):
+    for phase in range(4):
         torch.cuda.current_stream().synchronize()
         runtime.residency.poll()
         if phase == 1:
             sessions.begin("a", "swap")
             transaction = sessions.transactions["a"]
+            sessions.states.materialize_destination(transaction.candidate)
             candidate = (
                 sessions.states.resolve(transaction.candidate).physical.slot_id
                 if logical
                 else transaction.slot
             )
-            for storage in runtime.pool.storage.values():
-                storage[candidate].fill_(0.04)
+            for layer, shape in runtime.pool.geometry.layer_shapes.items():
+                runtime.pool.write_layer(candidate, layer, torch.full(shape, 0.04))
+            sessions.states.mark_commit_applied(transaction.candidate)
             sessions.publish("a", "swap")
             sessions.reset("c", close=True)
             sessions.create("c")
-            for storage in runtime.pool.storage.values():
-                storage[physical("c")].fill_(0.05)
+            for layer, shape in runtime.pool.geometry.layer_shapes.items():
+                runtime.pool.write_layer(physical("c"), layer, torch.full(shape, 0.05))
         elif phase == 2:
             sessions.reset("a")
+        elif phase == 3:
+            # Logical slot/generation stay fixed while COW replaces its pages.
+            # A graph upload keyed only by slot IDs would read stale memory.
+            for layer, shape in runtime.pool.geometry.layer_shapes.items():
+                runtime.pool.write_layer(physical("c"), layer, torch.full(shape, 0.07))
         rids = [
             f"memt|c|query|g{phase}",
             "retired",
@@ -269,11 +273,20 @@ def check_graph_replay(config, blocks):
         )
         for layer, block in blocks.items():
             observed = manager.residuals[layer, 6].clone()
-            expected, _ = block.packed_query_slots(
+            expected_states = torch.cat(
+                [
+                    runtime.pool.read_layer(int(slot), layer)
+                    if slot >= 0
+                    else torch.zeros(config.state_shapes[layer], device="cuda")
+                    for slot in expected_slots.tolist()
+                ]
+            )
+            expected, _ = block.packed(
                 hidden,
-                runtime.pool.storage[layer][:, 0],
-                expected_slots,
+                expected_states,
                 lengths=(1,) * 6,
+                commit=False,
+                write_states=expected_states,
             )
             expected = torch.where(expected_slots[:, None] >= 0, expected, 0)
             if not torch.equal(observed, expected):
@@ -290,7 +303,7 @@ def check_graph_replay(config, blocks):
         runtime.finish(True)
         for name in ("a", "b", "c"):
             sessions.fence(name)
-    if manager.replays != 3 or manager.uploads != 2:
+    if manager.replays != 4 or manager.uploads != 4:
         raise RuntimeError("Unexpected replay metadata upload count")
     torch.cuda.synchronize()
     runtime.residency.poll()
@@ -305,12 +318,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compare", type=Path)
     parser.add_argument(
-        "--state-layout", choices=("contiguous", "paged"), default="contiguous"
+        "--state-layout", choices=("contiguous", "paged"), default="paged"
     )
     parser.add_argument("--eager-only", action="store_true")
-    parser.add_argument(
-        "--page-interface", choices=("native", "contract"), default="contract"
-    )
     parser.add_argument("--resources", type=Path)
     args = parser.parse_args()
     measurements = []
@@ -319,7 +329,6 @@ def main():
             args.checkpoint,
             state_layout=args.state_layout,
             eager_only=args.eager_only,
-            matrix_contract=args.page_interface == "contract",
             measurements=measurements,
         )
     args.output.parent.mkdir(parents=True, exist_ok=True)

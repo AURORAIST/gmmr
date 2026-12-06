@@ -1,18 +1,12 @@
-"""C0 path-equivalence baseline: the three live execution paths must agree.
+"""C0 numerical anchor after C2: managed layouts vs the original dense algebra.
 
-Before any convergence work deletes a path, pin down that all three produce
-identical residuals and identical published memory state for the same block,
-initial state and inputs:
-
-  P1  StatePool   (contiguous) + slot addressing      -> packed_*_slots
-  P2  PagedStatePool + matrix_contract=False          -> packed_*_pages (direct)
-  P3  PagedStatePool + matrix_contract=True (FULL)    -> adapter -> packed_*_pages
-
-Each run: create session -> seed state -> commit -> read state -> query.
-All three must match with max_abs_diff == 0.0.
+Both physical backends use MatrixStep -> MemTMatrixAdapter. The independent
+block.packed oracle preserves the original initial state, inputs and exact-zero
+assertions after removal of the old slot and direct-page executor paths.
 
 Run: PYTHONPATH=. CUDA_VISIBLE_DEVICES=0 python tests/integration/path_equivalence.py
 """
+
 import json
 import os
 
@@ -21,7 +15,6 @@ import torch
 from memt_sglang.models.qwen.config import QwenMemoryConfig
 from memt_sglang.models.qwen.layer import QwenMemoryBlock
 from memt_sglang.runtime.execution.executor import MemoryRuntime
-from memt_sglang.runtime.state.device import StatePool
 from memt_sglang.runtime.state.paged import PagedStatePool
 from tests.fixtures.state_fixtures import batch
 
@@ -31,8 +24,13 @@ HEADS, DIM, HIDDEN, CHUNK = 2, 4, 8, 4
 def make_block(seed=11):
     torch.manual_seed(seed)
     cfg = QwenMemoryConfig(
-        hidden_size=HIDDEN, num_heads=HEADS, head_dim=DIM, layers=(0,),
-        rms_norm_eps=1e-6, chunk_tokens=CHUNK, output_gate_softcap=20.0,
+        hidden_size=HIDDEN,
+        num_heads=HEADS,
+        head_dim=DIM,
+        layers=(0,),
+        rms_norm_eps=1e-6,
+        chunk_tokens=CHUNK,
+        output_gate_softcap=20.0,
     )
     return QwenMemoryBlock(cfg, device="cuda").eval()
 
@@ -40,25 +38,27 @@ def make_block(seed=11):
 class Run:
     """One live execution path, driven through the production step lifecycle."""
 
-    def __init__(self, block, *, paged, matrix_contract):
+    def __init__(self, block, *, paged):
         # P3 must stay on the FULL path; TILED is exercised elsewhere.
         os.environ.pop("MEMT_TILED_WINDOW_BYTES", None)
         self.block = block
-        pool_type = PagedStatePool if paged else StatePool
-        self.pool = pool_type(
+        self.pool = PagedStatePool(
             {0: (1, HEADS, DIM, DIM)},
             max_sessions_per_rank=2,
             max_inflight_commits_per_rank=1,
             device="cuda",
             gpu_slots=5,
+            backend_layout="paged" if paged else "contiguous",
         )
-        self.runtime = MemoryRuntime(self.pool, matrix_contract=matrix_contract)
+        self.runtime = MemoryRuntime(self.pool)
         self.sessions = self.runtime.worker_sessions
         self.sessions.create("a")
 
     def slot(self):
         self.sessions.states.materialize(self.sessions.sessions["a"])
-        return self.sessions.states.resolve(self.sessions.sessions["a"]).physical.slot_id
+        return self.sessions.states.resolve(
+            self.sessions.sessions["a"]
+        ).physical.slot_id
 
     def write_state(self, value):
         self.runtime.pool.write_layer(self.slot(), 0, value)
@@ -68,8 +68,9 @@ class Run:
 
     def _run(self, rid, hidden, commit):
         self.runtime.begin(batch([rid], [len(hidden)]))
-        output = torch.empty(len(hidden), self.block.value_dim,
-                             dtype=hidden.dtype, device=hidden.device)
+        output = torch.empty(
+            len(hidden), self.block.value_dim, dtype=hidden.dtype, device=hidden.device
+        )
         self.runtime.run_layer(0, hidden, output, self.block)
         self.runtime.finish(True)
         return output
@@ -89,7 +90,7 @@ class Run:
         return self._run(rid, hidden, False)
 
     def path_label(self):
-        layout = self.pool.state_layout
+        layout = self.pool.backend_layout
         bridged = self.runtime._matrix_bridge is not None
         return f"{layout}/{'+matrix' if bridged else 'direct'}"
 
@@ -108,12 +109,32 @@ def main():
     q_hidden = torch.randn(3, HIDDEN, dtype=torch.bfloat16, device="cuda")
 
     configs = [
-        ("P1_contiguous_slots", dict(paged=False, matrix_contract=True)),
-        ("P2_paged_direct", dict(paged=True, matrix_contract=False)),
-        ("P3_paged_matrix", dict(paged=True, matrix_contract=True)),
+        ("contiguous_backend_matrix", dict(paged=False)),
+        ("paged_backend_matrix", dict(paged=True)),
     ]
 
-    results = {}
+    commit_out, state = block.packed(
+        c_hidden,
+        init.clone(),
+        lengths=(len(c_hidden),),
+        commit=True,
+        write_states=init.clone(),
+    )
+    query_out, _ = block.packed(
+        q_hidden,
+        state,
+        lengths=(len(q_hidden),),
+        commit=False,
+        write_states=state,
+    )
+    results = {
+        "dense_algebra_oracle": {
+            "path": "block.packed/reference",
+            "commit_out": commit_out.clone(),
+            "state": state.clone(),
+            "query_out": query_out.clone(),
+        }
+    }
     for name, kwargs in configs:
         run = Run(block, **kwargs)
         run.write_state(init)
@@ -128,14 +149,23 @@ def main():
         }
         run.close()
 
-    base = results["P1_contiguous_slots"]
+    base = results["dense_algebra_oracle"]
     report = {}
     for name, item in results.items():
         report[name] = {
             "path": item["path"],
-            "commit_out_diff": (item["commit_out"].float() - base["commit_out"].float()).abs().max().item(),
-            "state_diff": (item["state"].float() - base["state"].float()).abs().max().item(),
-            "query_out_diff": (item["query_out"].float() - base["query_out"].float()).abs().max().item(),
+            "commit_out_diff": (item["commit_out"].float() - base["commit_out"].float())
+            .abs()
+            .max()
+            .item(),
+            "state_diff": (item["state"].float() - base["state"].float())
+            .abs()
+            .max()
+            .item(),
+            "query_out_diff": (item["query_out"].float() - base["query_out"].float())
+            .abs()
+            .max()
+            .item(),
         }
 
     passed = all(

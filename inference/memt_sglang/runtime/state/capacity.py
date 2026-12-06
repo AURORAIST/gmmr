@@ -29,7 +29,8 @@ class CapacityReport:
     staging_bytes: int
     gpu_budget_bytes: int | None
     host_budget_bytes: int | None
-    state_layout: str = "contiguous"
+    state_layout: str = "paged"
+    cow_reserve_slots: int = 0
     pages_per_session: int = 0
     gpu_pages: int = 0
     gpu_metadata_bytes: int = 0
@@ -83,7 +84,7 @@ def plan_capacity(
     materialized=None,
     host_slots=0,
     gpu_slots=None,
-    state_layout="contiguous",
+    state_layout="paged",
     staging_bytes=0,
     gpu_budget_bytes=None,
     host_budget_bytes=None,
@@ -110,14 +111,15 @@ def plan_capacity(
     if type(gpu_slots) is not int or gpu_slots < 1:
         raise ValueError("GPU slot count must be a positive integer")
     pages, alignment, metadata = 0, 0, 0
-    gpu_bytes = gpu_slots * state_bytes
-    if state_layout == "paged":
-        pages, payload, aligned = head_pages(layer_shapes)
-        alignment = gpu_slots * (aligned - payload)
-        metadata = gpu_slots * pages * 8
-        gpu_bytes = gpu_slots * aligned + metadata
-    elif state_layout != "contiguous":
+    if state_layout not in ("paged", "contiguous"):
         raise ValueError("Unknown state layout")
+    physical_slots = gpu_slots + inflight_commits
+    pages, payload, aligned = head_pages(layer_shapes)
+    if state_layout == "contiguous":
+        aligned = payload
+    alignment = physical_slots * (aligned - payload)
+    metadata = physical_slots * pages * 8
+    gpu_bytes = physical_slots * aligned + metadata
     return CapacityReport(
         state_bytes_per_session=state_bytes,
         sessions=sessions,
@@ -133,7 +135,8 @@ def plan_capacity(
         host_budget_bytes=host_budget_bytes,
         state_layout=state_layout,
         pages_per_session=pages,
-        gpu_pages=pages * gpu_slots,
+        gpu_pages=pages * physical_slots,
+        cow_reserve_slots=inflight_commits,
         gpu_metadata_bytes=metadata,
         gpu_alignment_bytes=alignment,
     )
@@ -156,8 +159,9 @@ def format_report(report):
         f"Host: {report.host_slots} slots = {report.host_bytes} bytes "
         f"({report.host_bytes / GIB:.3f} GiB)",
         f"Host staging: {report.staging_bytes} bytes",
+        f"COW reserve: {report.cow_reserve_slots} full-state page sets (included in GPU bytes)",
     ]
-    if report.state_layout == "paged":
+    if report.pages_per_session:
         lines.append(
             f"GPU pages: {report.gpu_pages}, address table={report.gpu_metadata_bytes} bytes, alignment={report.gpu_alignment_bytes} bytes"
         )

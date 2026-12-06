@@ -9,7 +9,8 @@ from memt_sglang.protocol import ReceiptStatus, SessionError
 from memt_sglang.runtime.execution.executor import MemoryRuntime
 from memt_sglang.runtime.state.types import ResidencyStatus
 from memt_sglang.runtime.state.versions import residency_status
-from tests.fixtures.state_fixtures import Compute, batch, pool
+from tests.fixtures.state_fixtures import Compute, batch
+from tests.fixtures.state_fixtures import execution_pool as pool
 
 
 class StateWriteFailureTests(unittest.TestCase):
@@ -76,8 +77,8 @@ class StateWriteFailureTests(unittest.TestCase):
         ):
             with self.assertRaises(SessionError):
                 action()
-        for storage in self.runtime.pool.storage.values():
-            self.assertEqual(torch.count_nonzero(storage[published_slot]), 0)
+        for layer in self.runtime.pool.storage:
+            self.assertEqual(torch.count_nonzero(self.runtime.pool.read_layer(published_slot, layer)), 0)
         self.assertFalse(self.sessions.status("a")["has_memory"])
         lease = record.gpu_slot
         self.sessions.fence("a")
