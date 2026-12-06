@@ -95,7 +95,7 @@ class ExternalPagedStatePoolTests(unittest.TestCase):
 
     def test_external_backend_contract_is_checked(self):
         pool = make_pool()
-        with self.assertRaisesRegex(TypeError, "missing required methods"):
+        with self.assertRaisesRegex(TypeError, "does not satisfy MemoryStatePool"):
             pool.install_external_backend(object())
         self.assertEqual(pool.free_slots, pool.capacity)
 
