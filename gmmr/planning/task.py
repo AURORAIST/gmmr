@@ -61,7 +61,7 @@ class TaskSpec:
             sources=tuple(sources),
             operation=operator,
             destination=destination,
-            after=tuple(after),
+            after=after,
             read_mode=read_mode,
             adapter_contract=contract,
         )
