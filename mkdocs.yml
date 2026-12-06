@@ -28,6 +28,7 @@ nav:
       - VABP Step 2: implementation/VABP_Step2_PageVersion_Footprints.md
       - VABP Step 3: implementation/VABP_Step3_Serial_Batch_Executor.md
       - VABP Step 4: implementation/VABP_Step4_Adapter_SPI.md
+      - VABP Step 5: implementation/VABP_Step5_AccessPlan_Preflight.md
 markdown_extensions:
   - admonition
   - tables
