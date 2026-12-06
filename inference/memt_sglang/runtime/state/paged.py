@@ -20,10 +20,14 @@ class _PageBundles(Mapping):
         return delegate.bundle(slot) if delegate is not None else self.native[slot]
 
     def __iter__(self):
+        if self.pool.external_storage:
+            return iter(self.pool._slots._allocated)
         delegate = self.pool.matrix_delegate
         return iter(delegate.object_ids if delegate is not None else self.native)
 
     def __len__(self):
+        if self.pool.external_storage:
+            return len(self.pool._slots._allocated)
         delegate = self.pool.matrix_delegate
         return len(delegate.object_ids if delegate is not None else self.native)
 
@@ -47,10 +51,20 @@ class PagedStatePool(StatePool):
         matrix_host_bytes=0,
         matrix_window_bytes=0,
         matrix_buffers=1,
+        external_storage=False,
         **kwargs,
     ):
         if backend_layout not in ("paged", "contiguous"):
             raise ValueError("Unknown physical page backend layout")
+        if type(external_storage) is not bool:
+            raise TypeError("external_storage must be a boolean")
+        if external_storage and any(
+            (matrix_hbm_bytes, matrix_host_bytes, matrix_window_bytes)
+        ):
+            raise ValueError(
+                "External storage cannot be combined with MemT HBM/Host page budgets"
+            )
+        self.external_storage = external_storage
         self.backend_layout = backend_layout
         self.matrix_hbm_bytes = matrix_hbm_bytes
         self.matrix_host_bytes = matrix_host_bytes
@@ -72,6 +86,7 @@ class PagedStatePool(StatePool):
         self.bundles = _PageBundles(self)
         self._transfer_pages = {}
         self._pinned_pages = {}
+        self._external_versions = {}
         if type(page_slab_bytes) is not int or page_slab_bytes < 1:
             raise ValueError("Page slab bytes must be a positive integer")
         super().__init__(*args, **kwargs)
@@ -80,6 +95,14 @@ class PagedStatePool(StatePool):
         counts = {}
         tensors = {}
         page_device = "cpu" if self.host_backed else self.device
+        if self.external_storage:
+            for shape in self.geometry.layer_shapes.values():
+                if len(shape) != 4 or shape[0] != 1:
+                    raise ValueError("Paged state expects local layer shape [1,H,K,V]")
+            return {
+                layer: PageLayer((self.capacity, *shape), self.device)
+                for layer, shape in self.geometry.layer_shapes.items()
+            }
         if self.host_backed:
             required = 2 * self.matrix_buffers * self.matrix_window_bytes
             count = sum(
@@ -133,12 +156,16 @@ class PagedStatePool(StatePool):
 
     @property
     def nbytes(self):
+        if self.external_storage:
+            return 0
         if self.host_backed:
             return self.matrix_buffers * self.matrix_window_bytes
         return sum(pool.nbytes for pool in self.page_pools.values())
 
     @property
     def host_nbytes(self):
+        if self.external_storage:
+            return 0
         return (
             sum(pool.nbytes for pool in self.page_pools.values())
             if self.host_backed
@@ -146,17 +173,47 @@ class PagedStatePool(StatePool):
         )
 
     def install_matrix_delegate(self, delegate):
+        if self.external_storage:
+            raise RuntimeError(
+                "Use install_external_backend() for externally owned state storage"
+            )
         if self._slots._allocated or (
             self.matrix_delegate is not None and self.matrix_delegate.pages.records
         ):
             raise RuntimeError("Matrix delegation must precede state allocation")
         self.matrix_delegate = delegate
 
+    def install_external_backend(self, backend):
+        """Install the authoritative state backend before allocating any slots.
+
+        Unlike MatrixPoolBridge, an external backend owns payload allocation and
+        versions; this pool retains only logical slot leases and access guards.
+        """
+        if not self.external_storage:
+            raise RuntimeError("external_storage=True is required")
+        if self._slots._allocated or self.matrix_delegate is not None:
+            raise RuntimeError("External backend installation must precede state allocation")
+        required = (
+            "create", "drop", "collect", "set_version", "write",
+            "copy", "bundle", "step",
+        )
+        missing = [name for name in required if not callable(getattr(backend, name, None))]
+        if missing:
+            raise TypeError(
+                "External backend is missing required methods: " + ", ".join(missing)
+            )
+        self.matrix_delegate = backend
+
     def take_slot(self):
         bundle = self._slots.take_slot()
+        if self.external_storage and self.matrix_delegate is None:
+            self._slots.return_slot(bundle)
+            raise RuntimeError("Install an external backend before allocating state slots")
         if self.matrix_delegate is not None:
             try:
                 self.matrix_delegate.create(bundle.slot_id)
+                if self.external_storage:
+                    self._external_versions[(bundle.slot_id, bundle.generation)] = None
             except BaseException:
                 self._slots.return_slot(bundle)
                 raise
@@ -182,12 +239,20 @@ class PagedStatePool(StatePool):
 
     def validate_slot(self, lease):
         super().validate_slot(lease)
+        if self.external_storage:
+            if (lease.slot_id, lease.generation) not in self._external_versions:
+                from memt_sglang.protocol import SessionError
+
+                raise SessionError("External state slot has no owned backend object")
+            return
         for pages in self.bundles[lease.slot_id].values():
             for page in pages:
                 self.page_pools[page.geometry].validate(page)
 
     def _pages(self, lease):
         self.validate_slot(lease)
+        if self.external_storage:
+            raise RuntimeError("External state storage has no MemT PagePool pages")
         return tuple(
             page for pages in self.bundles[lease.slot_id].values() for page in pages
         )
@@ -195,6 +260,8 @@ class PagedStatePool(StatePool):
     def validate_access(self, lease, *, owner=None):
         self.validate_slot(lease)
         super().validate_access(lease, owner=owner)
+        if self.external_storage:
+            return
         for page in self._pages(lease):
             self.page_pools[page.geometry].slots.validate_access(
                 page.physical, owner=owner
@@ -203,11 +270,17 @@ class PagedStatePool(StatePool):
     def validate_read(self, lease):
         self.validate_slot(lease)
         super().validate_read(lease)
+        if self.external_storage:
+            return
         for page in self._pages(lease):
             self.page_pools[page.geometry].slots.validate_read(page.physical)
 
     def acquire_transfer(self, lease, owner):
         self.validate_access(lease)
+        if self.external_storage:
+            super().acquire_transfer(lease, owner)
+            self._transfer_pages[lease, owner] = ()
+            return
         pages = self._pages(lease)
         super().acquire_transfer(lease, owner)
         acquired = []
@@ -237,6 +310,9 @@ class PagedStatePool(StatePool):
 
     def pin_slot(self, lease, owner):
         super().pin_slot(lease, owner)
+        if self.external_storage:
+            self._pinned_pages[lease, owner] = ()
+            return
         pages = self._pages(lease)
         acquired = []
         try:
@@ -260,6 +336,11 @@ class PagedStatePool(StatePool):
             self.matrix_delegate.collect()
 
     def set_content_version(self, lease, version):
+        if self.external_storage:
+            self.validate_slot(lease)
+            self.matrix_delegate.set_version(lease.slot_id, version)
+            self._external_versions[(lease.slot_id, lease.generation)] = version
+            return
         if self.matrix_delegate is not None:
             self.validate_slot(lease)
             self.matrix_delegate.set_version(lease.slot_id, version)
@@ -270,6 +351,11 @@ class PagedStatePool(StatePool):
     def validate_content_version(self, lease, version):
         from memt_sglang.protocol import SessionError
 
+        if self.external_storage:
+            self.validate_slot(lease)
+            if self._external_versions[(lease.slot_id, lease.generation)] != version:
+                raise SessionError("External state version does not match the logical state")
+            return
         for page in self._pages(lease):
             if (
                 self.page_pools[page.geometry].versions[page.physical.slot_id]
@@ -280,6 +366,8 @@ class PagedStatePool(StatePool):
                 )
 
     def page_views(self, layer, slot):
+        if self.external_storage:
+            raise RuntimeError("External state storage does not expose native page views")
         lease = self._lease(slot)
         self.validate_slot(lease)
         return tuple(
@@ -292,6 +380,10 @@ class PagedStatePool(StatePool):
         return PhysicalSlotLease(slot, self._slots._allocated.get(slot, -1))
 
     def read_layer(self, slot, layer):
+        if self.external_storage:
+            raise RuntimeError(
+                "External state reads must use the active MemoryStep bindings"
+            )
         return torch.stack(self.page_views(layer, slot)).unsqueeze(0)
 
     def _versions(self, lease):
@@ -309,6 +401,11 @@ class PagedStatePool(StatePool):
                 self.page_pools[page.geometry].versions[page.physical.slot_id] = version
 
     def write_layer(self, slot, layer, value, *, owner=None):
+        if self.external_storage:
+            lease = self._lease(slot)
+            self.validate_access(lease, owner=owner)
+            self.matrix_delegate.write(lease.slot_id, layer, value, owner=owner)
+            return
         if self.matrix_delegate is not None:
             lease = self._lease(slot)
             self.validate_slot(lease)
@@ -323,6 +420,8 @@ class PagedStatePool(StatePool):
                 page.copy_(value[0, head])
 
     def page_table(self, layer, slots):
+        if self.external_storage:
+            raise RuntimeError("External state storage does not expose native page tables")
         shape = self.geometry.layer_shapes[layer]
         pool = self.page_pools[tuple(shape[-2:])]
         ids = []
@@ -349,7 +448,10 @@ class PagedStatePool(StatePool):
             for layer in self.storage:
                 self.write_layer(lease.slot_id, layer, None, owner=owner)
         finally:
-            self._complete_mutation((lease,), owner)
+            if self.external_storage:
+                self.release_transfer(lease, owner)
+            else:
+                self._complete_mutation((lease,), owner)
 
     def copy_slot(self, source, destination):
         self.validate_access(source)
@@ -362,7 +464,11 @@ class PagedStatePool(StatePool):
             self.release_transfer(source, owner)
             raise
         try:
-            if self.matrix_delegate is not None:
+            if self.external_storage:
+                self.matrix_delegate.copy(
+                    source.slot_id, destination.slot_id, owner=owner
+                )
+            elif self.matrix_delegate is not None:
                 versions = self._versions(destination)
                 self.matrix_delegate.copy(
                     source.slot_id, destination.slot_id, owner=owner
@@ -377,10 +483,20 @@ class PagedStatePool(StatePool):
                     ):
                         write.copy_(read)
         finally:
-            self._complete_mutation((source, destination), owner)
+            if self.external_storage:
+                self.release_transfer(destination, owner)
+                self.release_transfer(source, owner)
+            else:
+                self._complete_mutation((source, destination), owner)
 
     def return_slot(self, lease):
-        if self.matrix_delegate is not None:
+        if self.external_storage:
+            self.validate_access(lease)
+            self.matrix_delegate.drop(lease.slot_id)
+            self._external_versions.pop((lease.slot_id, lease.generation), None)
+            self._slots.return_slot(lease)
+            self.matrix_delegate.collect()
+        elif self.matrix_delegate is not None:
             self.validate_access(lease)
             self.matrix_delegate.drop(lease.slot_id)
         else:
