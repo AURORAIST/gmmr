@@ -58,6 +58,7 @@ class VABPFootprintTests(unittest.TestCase):
                 old_ids = {page.page_version_id for page in first}
                 with handle.begin_transaction() as transaction:
                     transaction.overwrite(data + 10)
+                    transaction.commit()
 
                 runtime.collect_garbage()
                 updated = BatchSpec((
