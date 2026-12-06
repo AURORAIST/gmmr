@@ -21,9 +21,9 @@ class PlanReport:
 class VABPPlanner:
     """Choose a legal serial task order using a caller-supplied incremental cost.
 
-    The cost callback is advisory and must be side-effect free. This first
-    implementation deliberately does not inspect or mutate Runtime residency;
-    a later footprint provider will bind costs to real PageVersion identities.
+    The cost callback is advisory. If it exposes a `commit(task)` method, the
+    planner calls it only after selecting that task, allowing a stateful but
+    deterministic cost model to account for reuse across the chosen order.
     """
 
     def __init__(self, *, cost=None):
@@ -78,6 +78,9 @@ class VABPPlanner:
             estimated += cost
             order.append(chosen)
             completed.add(chosen)
+            commit = getattr(self._cost, "commit", None)
+            if callable(commit):
+                commit(tasks[chosen])
 
         return PlanReport(
             order=tuple(order),
