@@ -494,7 +494,6 @@ class PagedStatePool(StatePool):
             self.validate_access(lease)
             self.matrix_delegate.drop(lease.slot_id)
             self._external_versions.pop((lease.slot_id, lease.generation), None)
-            self.matrix_delegate.collect()
         elif self.matrix_delegate is not None:
             self.validate_access(lease)
             self.matrix_delegate.drop(lease.slot_id)
