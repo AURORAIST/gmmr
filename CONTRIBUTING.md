@@ -19,7 +19,7 @@ CUDA is optional. CPU tests must pass without PyTorch installed.
 
 ## Before opening a pull request
 
-1. Read [`docs/spec/v1.2/GMMR_Specification_v1.2.md`](docs/spec/v1.2/GMMR_Specification_v1.2.md)
+1. Read [`docs/spec/v2.0/GMMR_Specification_v2.0.md`](docs/spec/v2.0/GMMR_Specification_v2.0.md)
    and the milestone design you are implementing.
 2. Add or update regression tests. Failure paths need coverage, not just the
    happy path.

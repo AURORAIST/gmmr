@@ -2,7 +2,7 @@
 
 GMMR 提供可版本化的多维矩阵，以及在固定资源预算内执行读、改、算的能力。应用提交矩阵和操作，运行时负责分块、驻留、传输、调度和发布。默认路径由内置矩阵操作定义，足以独立使用和验收。
 
-本文描述目标架构。v1.0.0 已验证的顺序和双槽执行是实施基线，v1.1.0 的可用范围见 [独立运行时使用说明](standalone.md)。术语见 [CONTEXT.md](../CONTEXT.md)。
+本文描述目标架构。v1.0.0 已验证的顺序和双槽执行是实施基线，v1.1.0 的可用范围见 [独立运行时使用说明](standalone.md)。术语见 [术语表](glossary.md)。
 
 ## 1. 默认使用路径
 
@@ -94,7 +94,7 @@ flowchart TD
 ## 4. 写入一次，按引用发布
 
 实测 16 MiB 仿射任务用 1,024 个逻辑 Page，在 RTX 4060 上一次共耗时 9.17 秒。逐页暂存用 2.35 秒，提交用 3.36 秒，两项合计约 62%。现行 `StagingStore` 为每页生成暂存文件，`Transaction.commit()` 重读这些文件并写成正式副本。GPU 的 Stream 不覆盖这段提交工作。  
-[v1.0.0 验收记录](../VALIDATION.md) · [现行暂存](../gmmr/staging.py#L27) · [现行提交](../gmmr/transaction.py#L360)
+[验收记录](https://github.com/gmmr-project/gmmr/blob/main/VALIDATION.md) · [现行暂存](https://github.com/gmmr-project/gmmr/blob/main/gmmr/storage/staging.py) · [现行提交](https://github.com/gmmr-project/gmmr/blob/main/gmmr/core/transaction.py)
 
 目标路径将候选 Page 一开始就写入可被发布 PageVersion 引用的连续磁盘区段。多个候选页可以共用同一个文件，每页的内容仍由独立的偏移、长度、几何信息和校验值识别。
 

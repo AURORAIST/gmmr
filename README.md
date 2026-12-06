@@ -1,19 +1,28 @@
-# GMMR v1.1.0 — Generic Matrix Memory Runtime
+# GMMR v2.0.0 — Generic Matrix Memory Runtime
 
 GMMR is an algorithm-independent management/runtime layer for matrix-shaped
 memory state. It separates logical matrix and Page semantics from physical
 Host/HBM storage, immutable versions, transactions, residency and bounded GPU
 execution.
 
-**Version:** 1.2.0 · **License:** Apache-2.0 · [English](README.en.md) ·
-[Specification](docs/spec/v1.2/GMMR_Specification_v1.2.md) ·
+**Version:** 2.0.0 · **License:** Apache-2.0 · [English](README.en.md) ·
+[Specification](docs/spec/v2.0/GMMR_Specification_v2.0.md) ·
 [Roadmap](docs/ROADMAP.md)
 
 **Current release:** generic matrix CPU reference runtime + bounded Host backing
 + fixed-capacity DevicePool + DeviceLease/Event lifetime + PageVersion device
 residency + sequential streaming + bounded two-slot overlapped map/update,
 hardened for public use: single-sourced version, packaged entry point, CI,
-verification cache, `Runtime.metrics()` and `python -m benchmarks`.
+verification cache, `Runtime.metrics()` and `python -m benchmarks`. v1.4 adds
+opt-in crash-durable storage and recovery, multi-object group commits,
+`TransferBatch` coalescing, `Transaction.relayout`, pack compaction and halo
+dependency operators. v1.5 adds bounded gather/sparse/append stream helpers and
+the `gmmr.adapters` SPI with a conformance suite. **v2.0 freezes the public API**:
+`docs/api_surface_v2.0.txt` is the single source of truth (54 Stable `gmmr`
+names + 15 Stable adapter names + 25 Experimental), enforced by a contract test,
+and the specification is merged to
+[v2.0](docs/spec/v2.0/GMMR_Specification_v2.0.md). Breaking changes are listed in
+[the migration guide](docs/guides/migrating-to-2.0.md).
 
 ```bash
 python -m pip install .
@@ -41,7 +50,7 @@ with Runtime.open() as runtime:
 publication. The low-level Runtime constructor and the explicit executors
 remain available for reproducible reference comparisons. See
 [the running system](docs/standalone.md), [the architecture](docs/runtime-design.md)
-and [the glossary](CONTEXT.md).
+and [the glossary](docs/glossary.md).
 
 ## 1. Current capabilities
 
@@ -66,17 +75,17 @@ python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
-Examples:
+Examples (runnable scripts live next to the tests of the same layer):
 
 ```bash
-python -m examples.abcs_quickstart
-python -m examples.bounded_working_set
-python -m examples.page_lifecycle
-python -m examples.device_pool
-python -m examples.device_lease
-python -m examples.page_residency
-python -m examples.sequential_streaming
-python -m examples.overlapped_streaming
+python -m tests.core.examples.abcs_quickstart
+python -m tests.core.examples.bounded_working_set
+python -m tests.core.examples.page_lifecycle
+python -m tests.device.examples.device_pool
+python -m tests.device.examples.device_lease
+python -m tests.device.examples.page_residency
+python -m tests.execution.examples.sequential_streaming
+python -m tests.execution.examples.overlapped_streaming
 ```
 
 `BytearrayDeviceBackend` and `ManualDeviceEvent` are deterministic CPU test
@@ -138,10 +147,10 @@ streamable.
 Install CUDA-enabled PyTorch and run on a working NVIDIA GPU:
 
 ```bash
-python -m examples.device_lease_cuda
-python -m examples.page_residency_cuda
-python -m examples.sequential_streaming_cuda
-python -m examples.overlapped_streaming_cuda
+python -m tests.device.examples.device_lease_cuda
+python -m tests.device.examples.page_residency_cuda
+python -m tests.execution.examples.overlapped_streaming_cuda
+python -m tests.execution.examples.standalone_cuda_4gib
 ```
 
 The overlapped CUDA example compares sequential and overlapped execution,
@@ -164,25 +173,54 @@ unaccounted full-tile GPU temporaries invalidate the bounded-pool guarantee.
 
 ## 7. Project records
 
-- [`docs/spec/v1.2/GMMR_Specification_v1.2.md`](docs/spec/v1.2/GMMR_Specification_v1.2.md) — normative contract: invariants, public API, budgets, concurrency and persistence boundary.
-- [`docs/spec/v1.2/Acceptance_Matrix.md`](docs/spec/v1.2/Acceptance_Matrix.md) — capability → implementation → test → milestone mapping.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — milestones M0–M8 and the release train.
-- [`docs/archive/README.md`](docs/archive/README.md) — archived v1.0 design specifications.
-- `GMMR_PROJECT_BACKUP_v1.0.0.md` — single current project design/progress backup.
-- `STEP10_OVERLAPPED_STREAMING_DESIGN.md` — v1.0 pipeline architecture and invariants.
-- `STEP9_SEQUENTIAL_STREAMING_DESIGN.md` — v0.9 bounded sequential execution.
-- `STEP8_PAGE_RESIDENCY_DESIGN.md` — PageVersion-to-Device residency.
-- `STEP7_DEVICE_LEASE_DESIGN.md` — DeviceLease and Event lifetime.
-- `STEP6_DEVICE_POOL_DESIGN.md` — fixed-capacity device allocation.
-- `STEP5_DESIGN.md` — Page lifecycle, Snapshot-aware GC and PageLease.
-- `MILESTONE_STATUS.md` — current project status.
-- `VALIDATION.md` — reproducible tests and validation boundaries.
-- `CHANGELOG.md` — release history.
+- [`docs/spec/v2.0/GMMR_Specification_v2.0.md`](docs/spec/v2.0/GMMR_Specification_v2.0.md) — normative contract: invariants, public API, budgets, concurrency and persistence boundary.
+- [`docs/spec/v2.0/Acceptance_Matrix.md`](docs/spec/v2.0/Acceptance_Matrix.md) — capability → implementation → test → milestone mapping.
+- [`docs/api_surface_v2.0.txt`](docs/api_surface_v2.0.txt) — frozen public API surface (Stable / Experimental) enforced by a contract test.
+- [`docs/guides/migrating-to-2.0.md`](docs/guides/migrating-to-2.0.md) — every breaking change with before/after code.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — milestones M0–M8, completion criteria and known limits.
+- [`docs/glossary.md`](docs/glossary.md) — terminology used across the specification and API.
+- [`VALIDATION.md`](VALIDATION.md) — reproducible tests and validation boundaries.
+- [`CHANGELOG.md`](CHANGELOG.md) — release history.
+
+## 8. Repository layout
+
+只保留四类内容：**代码**、**测试**、**文档**、**发布元数据**。构建产物（`build/`、`dist/`、`site/`、`*.egg-info/`、`__pycache__/`）一律不入库。
+
+| 路径 | 是什么 | 谁需要看 |
+|---|---|---|
+| `gmmr/` | 库本体（运行时、存储、事务、流式执行、持久化、适配器 SPI） | 用户、贡献者 |
+| `tests/` | 单一测试目录：按 `gmmr` 分层（`core/`、`storage/`、`execution/`、`device/`、`adapters/`），每层 `test_*.py` 断言 + `examples/` 可运行示例；根目录 3 个跨层用例。共 303 个用例 | 贡献者、新用户 |
+| `benchmarks/` | `python -m benchmarks`（scan/map/reduce）+ `standalone_e2e`（大矩阵端到端）+ `effectiveness`（峰值内存 vs numpy/memmap 基线）与结果 JSON | 评估者、论文实验 |
+| `docs/` | 全部对外文档，见下表 | 所有人 |
+| `.github/workflows/ci.yml` | 测试矩阵（2 OS × Python 3.10–3.13）+ lint + docs + build + smoke | 维护者 |
+| `README.md` / `README.en.md` | 主入口：安装、快速开始、能力与边界 | 新用户 |
+| `CHANGELOG.md` | 每个版本的变更与破坏性说明 | 升级者 |
+| `VALIDATION.md` | 实测记录与“哪些结论没有验证”的边界声明 | 评估者、审稿人 |
+| `CONTRIBUTING.md` / `CODE_OF_CONDUCT.md` / `SECURITY.md` | 协作与安全问题报告 | 外部贡献者 |
+| `CITATION.cff` | 学术引用信息 | 论文作者 |
+| `pyproject.toml` / `mkdocs.yml` / `.gitignore` / `.editorconfig` / `.gitattributes` / `LICENSE` / `NOTICE` | 构建、文档、仓库配置与法务 | 维护者 |
+
+`docs/` 内部只有 9 个页面，各有唯一职责：
+
+| 文件 | 职责 |
+|---|---|
+| `index.md` | 文档站首页：定位与边界 |
+| `api.md` | API 参考（由 docstring 生成，Stable 名字必须全覆盖） |
+| `glossary.md` | 术语表 |
+| `runtime-design.md` | 运行时设计说明（Page、版本、提交、扫描） |
+| `standalone.md` | 独立运行时用法 |
+| `spec/v2.0/GMMR_Specification_v2.0.md` | **契约正文**：不变量、API 分级、预算、并发、持久化 |
+| `spec/v2.0/Acceptance_Matrix.md` | 77 行能力验收矩阵 |
+| `guides/migrating-to-2.0.md` | 1.x → 2.0 迁移 |
+| `ROADMAP.md` | 里程碑、完成定义、已知限制 |
+
+判断标准：如果一份文档不能回答“这是契约、用法、还是记录”，它就不该存在。
 
 ## 8. Current boundary
 
 v1.0 provides a hardware-validated two-slot pipeline for page-local map/update.
 The device trace confirms copy/compute overlap under a diagnostic longer
 kernel. See [VALIDATION.md](VALIDATION.md) for the separate end-to-end affine
-benchmark. Reduction uses the sequential path. The generic matrix runtime is
-not yet integrated with MemT or another production memory algorithm.
+benchmark. Reduction uses the sequential path by contract (v2.0 §6.7). The
+generic matrix runtime is not yet integrated with MemT or another production
+memory algorithm; the SPI and its conformance suite are the integration point.

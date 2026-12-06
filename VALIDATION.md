@@ -1,6 +1,98 @@
 # GMMR Validation Record
 
-## v1.2.0 — current reproducible result
+## v2.0.0 — current reproducible result
+
+- `python -m unittest discover -s tests` → 303 tests, 301 passed, 2 skipped
+  (PyTorch/CUDA unavailable on this host).
+- Linux (WSL2 Ubuntu, Python 3.12.3, numpy 2.5.5) →
+  `python3 -m unittest discover -s tests` → 303 tests, 301 passed, 2 skipped.
+  Both Windows and Linux are therefore covered by a local run, not only by the
+  CI matrix.
+- CUDA host (RTX 4060 Laptop, Python 3.10.20, torch 2.0.1+cu118, numpy 1.26.4) →
+  `python -m unittest discover -s tests` → 303 tests, 302 passed, 1 skipped.
+  The single skip is the inverse CPU-only case in `test_device_pool`
+  ("CUDA is available; this test covers CPU-only environments"), so every CUDA
+  assertion ran: `test_streaming_overlap` (12 cases) passed and
+  `test_standalone_runtime` asserted `report.overlap_enabled is True`.
+  `python -m gmmr --device cuda:0` → `GMMR 2.0.0 on cuda:0` …
+  `STANDALONE RUNTIME A/B/C PASSED`.
+- `python -m pyflakes gmmr` → clean.
+- `python -m coverage run -m unittest discover -s tests` + `coverage report` →
+  86% total, gate at `fail_under = 85`.
+- `python -m mkdocs build --strict` → no warnings (API reference covers all 69
+  Stable names; the freeze-list test fails the build if one is missing).
+- `python -m build` + `python -m twine check dist/*` →
+  `gmmr-2.0.0.tar.gz` and wheel both PASSED.
+- Clean venv, wheel install, `gmmr --device cpu` →
+  `GMMR 2.0.0 on cpu-test` … `STANDALONE RUNTIME A/B/C PASSED`.
+- `python -m gmmr.adapters.conformance --adapter reference` → 10/10 checks.
+- End-to-end standalone run (reproducible, `benchmarks/standalone_e2e.py`):
+  `python -m benchmarks.standalone_e2e --size-mib 4096 --pool-mib 1024
+  --device cuda:0 --out benchmarks/results/standalone_e2e_rtx4060.json`
+  → `PASSED`, record in
+  [`benchmarks/results/standalone_e2e_rtx4060.json`](benchmarks/results/standalone_e2e_rtx4060.json).
+
+  | 项 | 值 |
+  |---|---|
+  | 环境 | RTX 4060 Laptop, Windows 10, Python 3.10.20, torch 2.0.1+cu118 |
+  | 逻辑形状 | 32768 × 32768 float32（4 GiB） |
+  | 设备池 | 1 GiB，Page 256 × 256 |
+  | Tiles | 16384 |
+  | 峰值池占用 | 1073741824 B = 池容量（未越界） |
+  | 峰值常驻 Page | 1073217536 B |
+  | H2D 总量 | 4294967296 B |
+  | `overlap_enabled` | true |
+  | 耗时 | create 15.1 s, map 217.6 s, reduce 183.8 s |
+  | 数值 | 抽样 Page 与角点读取均为 `2·0+1 = 1`；归约等于面积 1.07e9（rtol 1e-6） |
+  | 快照 | 提交前后 `active_snapshot_count` 由 1 归零；快照未阻止发布 |
+
+  说明：该规模下吞吐由临时目录 staging 主导（≈20 MB/s 有效），这是"有界优先"的代价，
+  不是吞吐结论；吞吐对比需要独立基准与基线（当前未做）。
+
+API freeze: `gmmr.__all__` has 79 names and `gmmr.adapters.__all__` has 15; the
+levels are frozen in `docs/api_surface_v2.0.txt`. The four private helpers
+(`PageInfo`, `PageFragment`, `PageResolver`, `ObjectRecord`) were removed from
+the package root in 2.0.
+
+## v1.5.0 — reproducible result
+
+- `python -m unittest discover -s tests` → 292 tests, 290 passed, 2 skipped
+  (PyTorch/CUDA unavailable on this host).
+- `python -m pyflakes gmmr` → clean.
+- `python -m gmmr --device cpu` → `STANDALONE RUNTIME A/B/C PASSED`.
+- `python -m gmmr.adapters.conformance --adapter reference` → 10/10 checks
+  passed (describe, read_write, map, reduce, decomposition, update_modes,
+  snapshot_stability, budget, failure_rollback, no_hidden_allocations).
+- `python -m build --wheel` → `gmmr-1.5.0-py3-none-any.whl`.
+
+Quality gate reproduced locally on Windows (the commands are the ones the CI
+workflow runs; GitHub Actions itself has not run yet, so `C-70` stays 🟡):
+
+| Command | Result |
+|---|---|
+| `python -m pyflakes gmmr` | no findings |
+| `python -m compileall -q gmmr` | exit 0 |
+| `python -m coverage run -m unittest discover -s tests` + `python -m coverage report` | 292 tests OK, total 86% ≥ `fail_under = 85` |
+| `python -m mkdocs build --strict` | no warnings, exit 0 (`C-74`) |
+| `python -m build` + `python -m twine check dist/*` | `gmmr-1.5.0.tar.gz` and wheel both PASSED |
+| clean venv, `pip install dist/gmmr-1.5.0-py3-none-any.whl`, `gmmr --device cpu` | `GMMR 1.5.0 on cpu-test` … `STANDALONE RUNTIME A/B/C PASSED` |
+| Python 3.13.5 venv against the same wheel, `python -m unittest discover -s tests` | 292 tests OK, 2 skipped |
+
+M7 adapter record: the in-repository `reference` adapter and the MemT-shaped
+example (`tests/adapters/examples/memt_reference.py`) both pass the conformance suite
+on the CPU host. A real MemT package (`gmmr_memt`) and the 4 GiB / 1 GiB
+end-to-end run are not part of this repository's CI; they must be recorded by
+that separate distribution.
+
+## v1.4.0 — reproducible result
+
+- `python -m unittest discover -s tests` → 268 tests, 266 passed, 2 skipped
+  (PyTorch/CUDA unavailable on this host).
+- `python -m pyflakes gmmr` → clean.
+- `python -m gmmr --device cpu` → `STANDALONE RUNTIME A/B/C PASSED`.
+- `python -m build --wheel` → `gmmr-1.4.0-py3-none-any.whl`.
+
+## v1.2.0 — reproducible result
 
 - `python -m unittest discover -s tests` → 228 tests, 226 passed, 2 skipped
   (PyTorch/CUDA unavailable on this host).
@@ -89,14 +181,14 @@ part of the same bounded execution path.
 Reproduce the unprofiled benchmark on CUDA:
 
 ```powershell
-python -m examples.overlapped_streaming_cuda --repeats 3
+python -m tests.execution.examples.overlapped_streaming_cuda --repeats 3
 ```
 
 Reproduce the device trace in Windows x64 with the CUDA 12.6 CUPTI DLL:
 
 ```powershell
 $cupti = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\extras\CUPTI\lib64\cupti64_2024.3.2.dll'
-python -m examples.overlapped_streaming_cuda --cupti-dll $cupti --trace-output cuda-device-trace.json
+python -m tests.execution.examples.overlapped_streaming_cuda --cupti-dll $cupti --trace-output cuda-device-trace.json
 ```
 
 ## Original CPU-only submission
@@ -174,7 +266,7 @@ On a CUDA-enabled host:
 
 ```bash
 python -m pip install -e .
-python -m examples.overlapped_streaming_cuda
+python -m tests.execution.examples.overlapped_streaming_cuda
 ```
 
 The example compares sequential and overlapped paths on the same matrix shape,
@@ -186,6 +278,37 @@ The benchmark uses a 2048 x 2048 float32 matrix (16 MiB), 64 x 64 Pages
 (16 KiB each), and a 64 KiB DevicePool. The two-slot minimum is 64 KiB for one
 input and one output Page in each slot. This is a hardware validation workload,
 not a result measured in the current sandbox.
+
+
+## Bounded-memory effectiveness (CPU reference)
+
+`python -m benchmarks.effectiveness` measures peak process RSS per
+`(engine, size)` point in an isolated child process, so each number belongs to
+that run alone and an out-of-memory baseline cannot take the harness down.
+
+```bash
+python -m benchmarks.effectiveness --sizes 1024,2048,4096 \
+    --engines gmmr,numpy,memmap --device cpu --pool-mib 256 --host-mib 256 \
+    --baseline-limit-mib 2048 --out benchmarks/results/effectiveness_cpu.json
+```
+
+Windows CPU reference run, float32 matrix with 256 x 256 Pages, workload =
+chunked build + affine map, DevicePool 256 MiB, Host budget 256 MiB:
+
+| Logical matrix | gmmr peak RSS | gmmr time | numpy peak RSS | numpy time | memmap peak RSS |
+|---:|---:|---:|---:|---:|---:|
+| 1 GiB | 440 MiB | 17.8 s | 1061 MiB | 0.46 s | 1318 MiB |
+| 2 GiB | 459 MiB | 38.4 s | 2062 MiB | 1.00 s | 2319 MiB |
+| 4 GiB | 496 MiB | 78.8 s | skipped | — | skipped |
+
+What this supports: peak RSS moves by 56 MiB while the logical matrix grows 4x,
+the DevicePool peak stays exactly at its 256 MiB budget, and the Host peak stays
+inside its budget. It does **not** support throughput parity: the CPU reference
+path is about 30x slower than one vectorised NumPy pass at 1 GiB. `memmap` is
+also bounded in principle, but its mapped pages are reclaimable file cache, so
+its working set tracks the matrix size; it also offers none of the versioning or
+transaction guarantees. GPU figures belong to the standalone end-to-end result,
+not to this table.
 
 
 ## Final package hashes

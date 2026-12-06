@@ -48,8 +48,8 @@ with Runtime.open(device="cpu") as runtime:
 
 ```powershell
 python -m unittest discover -s tests -v
-python -m examples.standalone_cuda_4gib
-python -m examples.benchmark_packed_publish --repeats 5
+python -m tests.execution.examples.standalone_cuda_4gib
+python -m tests.storage.examples.benchmark_packed_publish --repeats 5
 ```
 
 4 GiB 检查会在系统临时目录创建原始输入和结果两份后备数据。需要预留超过 8 GiB 的可用磁盘空间，以及能容纳 1 GiB DevicePool 的 CUDA 设备。

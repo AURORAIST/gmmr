@@ -12,7 +12,7 @@ license = {text = "Apache-2.0"}
 authors = [{name = "GMMR contributors"}]
 dependencies = ["numpy>=1.24"]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
   "License :: OSI Approved :: Apache Software License",
@@ -40,6 +40,9 @@ dev = [
 [project.scripts]
 gmmr = "gmmr.__main__:main"
 
+[project.entry-points."gmmr.adapters"]
+reference = "gmmr.adapters.reference:ReferenceAdapter"
+
 [project.urls]
 Homepage = "https://github.com/gmmr-project/gmmr"
 Documentation = "https://gmmr-project.github.io/gmmr/"
@@ -58,7 +61,7 @@ gmmr = ["py.typed"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-exclude = ["examples", "benchmarks", ".uploads"]
+exclude = ["tests/*/examples", "benchmarks", ".uploads"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

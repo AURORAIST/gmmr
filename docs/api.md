@@ -1,14 +1,18 @@
 # API reference
 
-This page is generated from docstrings. Only symbols exported from `gmmr` are
-public; the stability level of each group is defined in
-[the specification](spec/v1.2/GMMR_Specification_v1.2.md) §4.1.
+This page is generated from docstrings. Only symbols exported from `gmmr` and
+`gmmr.adapters` are public; the stability level of each name is frozen in
+[`api_surface_v2.0.txt`](api_surface_v2.0.txt) and defined in
+[the specification](spec/v2.0/GMMR_Specification_v2.0.md) §4.1.
+
+Stable names are covered below one by one, because
+`tests/test_api_freeze.py` fails the build if a Stable name has no entry
+here. Experimental names are grouped: they may change in a minor release, and
+the CHANGELOG records every change.
 
 ## Runtime
 
 ::: gmmr.Runtime
-
-## Handles, snapshots and transactions
 
 ::: gmmr.MemoryHandle
 
@@ -17,6 +21,10 @@ public; the stability level of each group is defined in
 ::: gmmr.Transaction
 
 ::: gmmr.CommitResult
+
+::: gmmr.RuntimeStats
+
+::: gmmr.GCReport
 
 ## Descriptors and regions
 
@@ -28,11 +36,35 @@ public; the stability level of each group is defined in
 
 ::: gmmr.ResourceBudget
 
+## Metadata and versions
+
+::: gmmr.Manifest
+
+::: gmmr.PageKey
+
+::: gmmr.PageMap
+
+::: gmmr.PageVersion
+
+::: gmmr.SegmentVersion
+
 ## Execution
 
 ::: gmmr.StreamingExecutor
 
 ::: gmmr.OverlappedStreamingExecutor
+
+::: gmmr.StreamingResult
+
+::: gmmr.StreamingReductionResult
+
+::: gmmr.StreamingExecutionReport
+
+::: gmmr.AccessPlan
+
+::: gmmr.TileAccess
+
+## Operators
 
 ::: gmmr.AffineOperation
 
@@ -40,18 +72,173 @@ public; the stability level of each group is defined in
 
 ::: gmmr.SumReducer
 
-::: gmmr.StreamingExecutionReport
+::: gmmr.StencilOperation
 
-::: gmmr.StreamingResult
+::: gmmr.HaloRegion
 
-::: gmmr.StreamingReductionResult
+::: gmmr.DependencyInput
 
-## Device layer (experimental)
+`OverlappedStreamingExecutor.reduce()` stays on the sequential path: a
+reduction returns a host scalar, so overlapping it would change the accumulation
+order. See the specification §6.7.
+
+## Durability
+
+::: gmmr.StorageConfig
+
+::: gmmr.RecoveryReport
+
+## Group commit
+
+::: gmmr.GroupHandle
+
+::: gmmr.GroupTransaction
+
+::: gmmr.GroupSnapshot
+
+::: gmmr.GroupCommitResult
+
+::: gmmr.GroupRecord
+
+## Data movement and bounded streams
+
+::: gmmr.TransferBatch
+
+::: gmmr.TransferEntry
+
+::: gmmr.stream_gather
+
+::: gmmr.SparseStreamWriter
+
+::: gmmr.AppendStreamWriter
+
+## Leases
+
+::: gmmr.PageLease
+
+## Errors
+
+Every error is a subclass of `GMMRError`. Errors are raised before allocation or
+before publication; published data is only ever reported through
+`CommitResult.cleanup_errors`.
+
+::: gmmr.ResourceBudgetExceeded
+
+::: gmmr.RuntimeCloseError
+
+::: gmmr.TransactionConflict
+
+::: gmmr.StreamingPlanError
+
+::: gmmr.StreamingExecutionError
+
+::: gmmr.StorageInUse
+
+::: gmmr.StorageFailure
+
+::: gmmr.GroupConflict
+
+::: gmmr.GroupBoundObjectError
+
+::: gmmr.GroupNotFound
+
+::: gmmr.AdapterLoadError
+
+::: gmmr.AdapterContractError
+
+## Adapters
+
+An adapter is discovered through the `gmmr.adapters` entry-point group and must
+pass `python -m gmmr.adapters.conformance --adapter <name>`. The core library
+never imports an adapter module.
+
+::: gmmr.adapters.MemoryDescriptor
+
+::: gmmr.adapters.NumericalPolicy
+
+::: gmmr.adapters.ResourceProfile
+
+::: gmmr.adapters.OperatorDescriptor
+
+::: gmmr.adapters.DecompositionPolicy
+
+::: gmmr.adapters.MemoryContract
+
+::: gmmr.adapters.MemoryAdapter
+
+::: gmmr.adapters.ReferenceAdapter
+
+::: gmmr.adapters.AdapterInfo
+
+::: gmmr.adapters.ENTRY_POINT_GROUP
+
+::: gmmr.adapters.load
+
+::: gmmr.adapters.registry
+
+::: gmmr.adapters.ConformanceCheck
+
+::: gmmr.adapters.ConformanceReport
+
+::: gmmr.adapters.run_conformance
+
+## Experimental
+
+The names below are usable for kernel development and debugging. They may change
+in a minor release; changes are announced in `CHANGELOG.md`.
+
+### Device layer
 
 ::: gmmr.DevicePool
 
+::: gmmr.DeviceBuffer
+
+::: gmmr.DevicePoolStats
+
+::: gmmr.DevicePoolReapReport
+
 ::: gmmr.DeviceLease
+
+::: gmmr.BytearrayDeviceBackend
+
+::: gmmr.TorchCudaBackend
+
+::: gmmr.CompletedDeviceEvent
+
+::: gmmr.ManualDeviceEvent
+
+::: gmmr.TorchCudaEvent
+
+### Residency and lifecycle
+
+::: gmmr.PageResidencyManager
+
+::: gmmr.PageDeviceLease
+
+::: gmmr.DeviceReplicaInfo
+
+::: gmmr.DeviceResidencyStats
+
+::: gmmr.PageLifecycleManager
 
 ::: gmmr.PinnedHostStagingPool
 
-::: gmmr.PageResidencyManager
+::: gmmr.PinnedStagingLease
+
+### Storage internals
+
+::: gmmr.HostStore
+
+::: gmmr.DiskStore
+
+::: gmmr.PageCache
+
+::: gmmr.PageStore
+
+::: gmmr.Replica
+
+::: gmmr.ReplicaCatalog
+
+::: gmmr.content_checksum
+
+::: gmmr.GroupStore

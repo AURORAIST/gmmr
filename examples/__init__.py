@@ -1,1 +1,0 @@
-"""GMMR reference examples."""

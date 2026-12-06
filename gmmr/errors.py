@@ -58,6 +58,34 @@ class TransactionConflict(GMMRError):
     """Published root changed after this transaction began."""
 
 
+class StorageInUse(GMMRError):
+    """A durable storage directory is already owned by another process."""
+
+
+class StorageFailure(GMMRError):
+    """A durable write or checkpoint could not be completed."""
+
+
+class GroupConflict(GMMRError):
+    """A group member baseline changed, or one object was written twice."""
+
+
+class GroupNotFound(GMMRError):
+    """No GroupRecord exists for the requested group id."""
+
+
+class GroupBoundObjectError(GMMRError):
+    """An object bound to a Group must be written through that Group."""
+
+
+class AdapterLoadError(GMMRError):
+    """An adapter entry point could not be resolved or imported."""
+
+
+class AdapterContractError(GMMRError):
+    """An adapter violates the declared SPI contract."""
+
+
 
 class DevicePoolError(GMMRError):
     """Base exception for DevicePool allocation and access failures."""

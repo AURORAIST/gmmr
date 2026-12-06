@@ -1,6 +1,6 @@
 # GMMR 路线图
 
-配套文档：[v1.2 契约规范](spec/v1.2/GMMR_Specification_v1.2.md)、[验收矩阵](spec/v1.2/Acceptance_Matrix.md)、[v1.0 设计归档](archive/README.md)。
+配套文档：[v2.0 契约规范](spec/v2.0/GMMR_Specification_v2.0.md)、[验收矩阵](spec/v2.0/Acceptance_Matrix.md)、[2.0 迁移指南](guides/migrating-to-2.0.md)、[术语表](glossary.md)。
 
 ## 1. 推进原则
 
@@ -46,7 +46,6 @@
 
 **目标：** 消除已证明的错误行为，且不改变公开 API。
 
-**设计文档：** `docs/spec/v1.2/milestones/M1-stability.md`（开工前编写）
 
 **交付**
 - 修复 `PageCache.read_if_resident` 兼容分支死循环；同一修复补一条"全部 pin 时不得前进"的回归用例（规范 Q1）。
@@ -65,7 +64,6 @@
 
 **目标：** 达到"陌生人可以安装、阅读、信任"的状态。
 
-**设计文档：** `docs/spec/v1.2/milestones/M2-publication.md`
 
 **交付**
 - API 边界收敛：`managed.py`、`region_execution.py`、`transaction.py` 对私有成员的访问改走显式内部接口；`__all__` 与稳定性分级对齐。
@@ -73,7 +71,7 @@
 - 版本号单一来源：`pyproject.toml` 为权威，`__init__` 由构建注入。
 - 打包：可选依赖 `[project.optional-dependencies] cuda = ["torch>=2.0"]`、entry point、classifiers、license 元数据。
 - CI：Windows + Linux × Python 3.10–3.13；`unittest` + `ruff`（E/F/W）+ 覆盖率阈值；构建 wheel 并在干净环境 `pip install` 后跑 `python -m gmmr --device cpu`。
-- 文档：API 参考（从 docstring 生成）、英文 README、重写 `MILESTONE_STATUS.md` / `VALIDATION.md` / `README.md` 到 1.2 事实（C-75）。
+- 文档：API 参考（从 docstring 生成）、英文 README、重写 `VALIDATION.md` / `README.md` 到 1.2 事实（C-75）。
 - 发布 1.2.0 到 TestPyPI → PyPI。
 
 **验收：** C-21、C-63、C-70…C-75 转 ✅；CI 全绿；`pip install gmmr` 后快速开始可复现。
@@ -86,7 +84,6 @@
 
 **目标：** 让"有界"和"快"都可测量、可复现。
 
-**设计文档：** `docs/spec/v1.2/milestones/M3-performance.md`
 
 **交付**
 - Page 级读取的校验和缓存（按 PageVersion 代次），消除全矩阵扫描的重复 SHA-256。
@@ -104,7 +101,6 @@
 
 **目标：** 从"进程内原子"扩展到"崩溃后可恢复"。
 
-**设计文档：** `docs/spec/v1.3/milestones/M4-durability.md`（本里程碑会把规范升到 v1.3）
 
 **交付**
 - 显式持久模式：目录布局、元数据格式、数据落盘顺序（先内容后根，根用原子替换）。
@@ -122,7 +118,6 @@
 
 **目标：** 让一组矩阵作为一次可见性切换发布。
 
-**设计文档：** `docs/spec/v1.3/milestones/M5-group-commit.md`
 
 **交付**
 - 组提交根：`commit_group`（名称待定，Q5），一次 CAS 切换多个对象根。
@@ -139,7 +134,6 @@
 
 **目标：** 补齐 v1.0 规格里承诺、当前缺失的三块：传输批次、重布局、依赖型算子。
 
-**设计文档：** `docs/spec/v1.4/milestones/M6-data-movement.md`
 
 **交付**
 - Transfer Batch：多区间合并提交、批内独立完成状态、失败隔离。
@@ -158,7 +152,6 @@
 
 **目标：** 让 GMMR 从"独立库"变成"可被记忆算法使用"。
 
-**设计文档：** `docs/spec/v1.5/milestones/M7-adapter.md`
 
 **交付**
 - MemoryAdapter SPI 落地：`MemoryContract`、`OperatorDescriptor`、`DecompositionPolicy`、`NumericalPolicy`、`ResourceProfile`（Q8）。
@@ -176,11 +169,14 @@
 
 **目标：** 清理 1.x 的兼容包袱。
 
+
 **交付**
-- 移除 `HostStore.create_host_replica` 兼容路径（若 M1 选择保留）与所有标记 Deprecated 的符号。
-- Fast/Experimental 分级重排；公开 API 完整参考与迁移指南。
-- 决定 Q9（异步 reduce）与 Q10（文档生成方式）的最终形态。
-- 发布 2.0.0。
+- 稳定性分级重排：24 个 M4–M7 新增名字登记分级，4 个纯内部类型移出 `__all__`（Stable 54 / Experimental 25）。
+- 冻结清单 `docs/api_surface_v2.0.txt` + 契约测试；Stable 名字未进 API 参考即 CI 失败。
+- 补齐 v1.3–v1.5 的规范正文，合并为 v2.0 规范。
+- `HostStore.create_host_replica` 保留（内部有真实调用方，见设计 §0 D4）；当前无 Deprecated 符号。
+- Q9 定为"不做异步 reduce"（判据见设计 §5.2），矩阵新增 `➖`/`⏳` 状态。
+- 迁移指南与 2.0.0 发布。
 
 **验收：** 验收矩阵无 ⚠️/🟡/❌；升级指南覆盖所有破坏性变更。
 
@@ -210,27 +206,35 @@
 
 ## 5. 当前状态
 
-- P0（归档 v1.0 规格）已完成：见 [docs/archive/README.md](archive/README.md)。
-- L1 契约与验收矩阵已完成初稿：[规范](spec/v1.2/GMMR_Specification_v1.2.md)、[矩阵](spec/v1.2/Acceptance_Matrix.md)。
-- M1–M7 详细设计已全部完成，待评审：
+- P0（v1.0 规格归档）已完成；历史版本保存在 git 历史中，仓库只保留当前生效的 v2.0 契约。
+- L1 契约与验收矩阵已冻结：[规范](spec/v2.0/GMMR_Specification_v2.0.md)、[矩阵](spec/v2.0/Acceptance_Matrix.md)。
+- M1–M8 全部实现，2.0.0 已发布。
 
-| 里程碑 | 设计文档 | 关闭问题 |
-|---|---|---|
-| M1 | [M1-stability.md](spec/v1.2/milestones/M1-stability.md) | Q1、Q2 |
-| M2 | [M2-publication.md](spec/v1.2/milestones/M2-publication.md) | Q3、Q10 |
-| M3 | [M3-performance.md](spec/v1.2/milestones/M3-performance.md) | — |
-| M4 | [M4-durability.md](spec/v1.3/milestones/M4-durability.md) | Q4 |
-| M5 | [M5-group-commit.md](spec/v1.3/milestones/M5-group-commit.md) | Q5 |
-| M6 | [M6-data-movement.md](spec/v1.4/milestones/M6-data-movement.md) | Q6、Q7 |
-| M7 | [M7-adapter.md](spec/v1.5/milestones/M7-adapter.md) | Q8 |
+- 各里程碑的决策记录已合并进 [v2.0 规范](spec/v2.0/GMMR_Specification_v2.0.md) §12.1；逐里程碑的过程稿不再随仓库发布。
 
-- 下一步：评审并冻结 L1 + M1–M7 设计 → 按 M1 开始实现。
+- 下一步：推送远端触发 CI 首跑（C-70）。C-42、C-50 已在 RTX 4060 上复验通过。
 
 ### 实现进度
 
 | 里程碑 | 状态 | 说明 |
 |---|---|---|
 | M1 | 已实现 | 4 个缺陷修复 + 7 条回归用例；矩阵 C-27/28/29/62 关闭 |
-| M2 | 核心已实现 | close 语义、事务泄漏、版本单一来源、打包元数据、CI；`_internal` 收敛、mkdocs/英文文档、LICENSE 未做 |
-| M3 | 核心已实现 | 校验缓存、`Runtime.metrics()`、`python -m benchmarks`；首个基准结果未归档 |
-| M0/M4–M7 | 未开始 | 按顺序推进 |
+| M2 | 已实现 | close 语义、事务泄漏、版本单一来源、打包元数据、CI 与文档门禁、`_internal` 收敛、英文 README、LICENSE；C-21/63/71/72/73/74/75 关闭 |
+| M3 | 已实现 | 校验缓存、`Runtime.metrics()`、`python -m benchmarks`（scan/map/reduce）；C-76 关闭 |
+| M4 | 已实现 | durable 目录、journal、检查点与崩溃恢复；C-31 关闭 |
+| M5 | 已实现 | `GroupHandle`/`GroupRecord` 组提交；C-65 关闭 |
+| M6 | 已实现 | pack 压缩、`relayout`、`TransferBatch`、halo 依赖算子；C-30/C-55/C-77 关闭，C-54a 关闭 |
+| M7 | 已实现 | `gmmr.adapters` SPI、入口点解析、reference 适配器与一致性套件；C-54b/c/d、C-66、C-67 关闭 |
+| M8 | 已实现 | 分级重排（Stable 54 / Experimental 25 / Private 4）、冻结清单与契约测试、v2.0 规范正文合并、Q9 定为"不做异步 reduce"、迁移指南；C-71、C-74 关闭，C-56 转 ➖，C-42/C-50 在 RTX 4060 上复验转 ✅，C-70 待远端首跑 |
+
+### 完成定义
+
+一个里程碑只有在以下条件同时满足时才标记为完成：规范条款有实现、回归测试覆盖失败路径、验收矩阵行状态与测试名更新、文档与 CHANGELOG 同步、CI 全绿。
+
+### 已知限制
+
+- 默认存储仍是临时目录；只有 `Runtime.open(..., storage=...)` 才提供崩溃一致性。
+- 组提交按单写者假设实现，不提供多进程并发写保护。
+- `stream_gather`／`AppendStreamWriter` 未接入 `StreamingExecutor` 的自动分块。
+- 真实 MemT 适配器独立发行（`gmmr_memt`），仓库仅保留最小示例 `tests/adapters/examples/memt_reference.py`。
+- CUDA 用例已在 RTX 4060 Laptop（torch 2.0.1+cu118）上全量通过；CI 上仍以 `cuda-pending` 标记，不把跳过当通过。

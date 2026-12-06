@@ -1,5 +1,72 @@
 # GMMR Change Log
 
+## v2.0.0 — API freeze
+
+- Added `docs/api_surface_v2.0.txt`: the frozen public surface (79 `gmmr`
+  names + 15 `gmmr.adapters` names), enforced by
+  `tests/test_api_freeze.py` (bidirectional diff against `__all__`,
+  level validation, clarification that every Stable name has an API reference).
+- Re-graded every public name: 54 `gmmr` names + the 15 adapter names are
+  Stable, 25 are Experimental.
+- **Breaking:** `PageInfo`, `PageFragment`, `PageResolver` and `ObjectRecord`
+  are no longer exported from the package root. Import them from
+  `gmmr.core.page_resolver` / `gmmr.storage.metadata_store`.
+- **Breaking (semantics made explicit):** reductions always run sequentially.
+  `OverlappedStreamingExecutor.reduce()` is now a stated contract instead of an
+  undocumented fallback (Q9; `test_reduce_stays_sequential`).
+- `gmmr.adapters` promoted from Experimental to Stable.
+- Specification merged to v2.0: durability, group commit, data movement,
+  bounded streams and the adapter SPI now have normative text. Historical
+  per-milestone design notes are kept in git history only; the repository ships
+  the current contract.
+- Added `docs/guides/migrating-to-2.0.md` with before/after code for every
+  breaking change.
+- Acceptance matrix gains `➖` (decided out) and `⏳` (`cuda-pending`) states:
+  C-56 → `➖`, C-42/C-50 → `⏳`, C-71/C-74 → ✅.
+- 11 new tests (303 total).
+
+## v1.5.0 — Bounded data streams and the adapter SPI
+
+- Added `stream_gather`: index gather along one axis with bounded Host reads and
+  one atomic publication.
+- Added `SparseStreamWriter` (chunked COO updates) and `AppendStreamWriter`
+  (chunked axis append), both publishing once and rolling back on failure.
+- Added `gmmr.adapters` (Experimental): `MemoryDescriptor`, `NumericalPolicy`,
+  `ResourceProfile`, `OperatorDescriptor`, `DecompositionPolicy`,
+  `MemoryContract`, `MemoryAdapter`.
+- Added entry-point resolution (`gmmr.adapters` group) with explicit
+  `AdapterLoadError`, a NumPy `ReferenceAdapter`, and the
+  `python -m gmmr.adapters.conformance` suite (10 checks).
+- Added `tests/adapters/examples/memt_reference.py` as the minimal MemT-shaped
+  adapter example; the core still imports no adapter.
+- 24 new tests (292 total).
+- CI gains a coverage gate (`fail_under = 85`, current 86%) and a `docs` job
+  that runs `mkdocs build --strict` (C-71, C-74).
+- Cross-directory links in `docs/index.md` and `docs/runtime-design.md` now use
+  absolute repository URLs so the strict docs build has no warnings.
+
+## v1.4.0 — Durability, group commit and data movement
+
+- Added `StorageConfig`, `Runtime.open(..., storage=...)`, an append-only CRC
+  journal, checkpoint compaction and crash recovery (`RecoveryReport`).
+  Recovery replays only committed records, discards a torn journal tail, deletes
+  orphan data files and fails closed with `DataCorruption` when referenced data
+  is missing. A single-writer directory lock reports `StorageInUse`.
+- Added multi-object atomic publication: `Runtime.begin_group`, `GroupHandle`,
+  `GroupTransaction`, `GroupSnapshot` and `GroupRecord`/`GroupStore`. Members
+  freeze their object root, reads resolve through the group root, and one CAS
+  publishes every member or none.
+- Added `TransferBatch` with adjacent-range coalescing and a hard batch budget.
+- Added `Transaction.relayout(descriptor)` to re-page a matrix while preserving
+  shape, dtype, values and old Snapshots.
+- Added pack compaction during `Runtime.collect_garbage()` with a
+  double-space check that reports `compaction_skipped`.
+- Added dependency operators: `HaloRegion`, `DependencyInput`, the
+  `dependencies`/`dependency_mode` contract and `StencilOperation`.
+- `RuntimeStats` gained `storage_mode`, `journal_bytes`,
+  `recovery_discarded_records` and compaction counters.
+- 40 new tests (268 total).
+
 ## v1.2.0 — Public release hardening
 
 - Fixed `PageCache` spinning forever when every resident Page was pinned; the

@@ -2,19 +2,24 @@
 
 import logging
 
-__version__ = "1.2.0"
+__version__ = "2.0.0"
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
-from .descriptor import LayoutDescriptor, MatrixDescriptor
-from .budget import ResourceBudget
-from .errors import ResourceBudgetExceeded, RuntimeCloseError
-from .metadata import Manifest, PageKey, PageMap, PageVersion, SegmentVersion
-from .page_resolver import PageFragment, PageInfo, PageResolver
-from .region import Region
-from .runtime import GCReport, MemoryHandle, Runtime, RuntimeStats
-from .lifecycle import PageLease, PageLifecycleManager
-from .device_pool import (
+from .core.descriptor import LayoutDescriptor, MatrixDescriptor
+from .core.budget import ResourceBudget
+from .storage.durability import RecoveryReport, StorageConfig
+from .errors import (
+    AdapterContractError, AdapterLoadError, GroupBoundObjectError,
+    GroupConflict, GroupNotFound, ResourceBudgetExceeded, RuntimeCloseError,
+    StorageFailure, StorageInUse,
+)
+from .core.metadata import Manifest, PageKey, PageMap, PageVersion, SegmentVersion
+from .storage.metadata_store import GroupRecord, GroupStore
+from .core.region import Region
+from .core.runtime import GCReport, MemoryHandle, Runtime, RuntimeStats
+from .core.lifecycle import PageLease, PageLifecycleManager
+from .device.device_pool import (
     BytearrayDeviceBackend,
     DeviceBuffer,
     DevicePool,
@@ -22,13 +27,13 @@ from .device_pool import (
     DevicePoolStats,
     TorchCudaBackend,
 )
-from .device_lease import DeviceLease
-from .device_events import CompletedDeviceEvent, ManualDeviceEvent, TorchCudaEvent
-from .residency import (
+from .device.device_lease import DeviceLease
+from .device.device_events import CompletedDeviceEvent, ManualDeviceEvent, TorchCudaEvent
+from .device.residency import (
     DeviceReplicaInfo, DeviceResidencyStats, PageDeviceLease, PageResidencyManager,
 )
-from .snapshot import Snapshot
-from .storage import (
+from .core.snapshot import Snapshot
+from .storage.storage import (
     DiskStore, HostStore, PageCache, PageStore, Replica, ReplicaCatalog,
     content_checksum,
 )
@@ -36,8 +41,7 @@ from .storage import (
 __all__ = [
     "ResourceBudget", "ResourceBudgetExceeded", "RuntimeCloseError",
     "LayoutDescriptor", "MatrixDescriptor", "Manifest", "PageKey",
-    "PageMap", "PageVersion", "SegmentVersion", "PageFragment",
-    "PageInfo", "PageResolver", "Region", "MemoryHandle", "Runtime",
+    "PageMap", "PageVersion", "SegmentVersion", "Region", "MemoryHandle", "Runtime",
     "RuntimeStats", "Snapshot", "HostStore", "DiskStore", "PageCache",
     "PageStore", "Replica", "ReplicaCatalog", "content_checksum",
     "PageLease", "PageLifecycleManager", "GCReport",
@@ -52,16 +56,29 @@ __all__ = [
     "StreamingReductionResult", "AffineOperation", "AddOperation", "SumReducer",
     "StreamingExecutionError", "StreamingPlanError", "TransactionConflict",
     "OverlappedStreamingExecutor", "PinnedHostStagingPool", "PinnedStagingLease",
+    "StorageConfig", "RecoveryReport", "StorageInUse", "StorageFailure",
+    "GroupRecord", "GroupStore", "GroupHandle",
+    "GroupTransaction", "GroupSnapshot", "GroupCommitResult",
+    "GroupConflict", "GroupBoundObjectError", "GroupNotFound",
+    "TransferBatch", "TransferEntry",
+    "HaloRegion", "DependencyInput", "StencilOperation",
+    "stream_gather", "SparseStreamWriter",
+    "AppendStreamWriter", "AdapterLoadError", "AdapterContractError",
 ]
 
-from .transaction import CommitResult, Transaction
-
+from .core.transaction import CommitResult, Transaction
 from .errors import StreamingExecutionError, StreamingPlanError, TransactionConflict
-from .streaming import (
-    AccessPlan, AddOperation, AffineOperation, StreamingExecutionReport,
-    StreamingExecutor, StreamingReductionResult, StreamingResult, SumReducer,
-    TileAccess,
+from .execution.streaming import (
+    AccessPlan, AddOperation, AffineOperation, DependencyInput, HaloRegion,
+    StencilOperation, StreamingExecutionReport, StreamingExecutor,
+    StreamingReductionResult, StreamingResult, SumReducer, TileAccess,
 )
 
-from .overlap import OverlappedStreamingExecutor
-from .pinned_staging import PinnedHostStagingPool, PinnedStagingLease
+from .core.group import (
+    GroupCommitResult, GroupHandle, GroupSnapshot, GroupTransaction,
+)
+from .execution.transfer import TransferBatch, TransferEntry
+from .execution.streams import AppendStreamWriter, SparseStreamWriter, stream_gather
+
+from .execution.overlap import OverlappedStreamingExecutor
+from .device.pinned_staging import PinnedHostStagingPool, PinnedStagingLease

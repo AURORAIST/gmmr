@@ -5,9 +5,9 @@ memory state. It separates logical matrix and Page semantics from physical
 Host/HBM storage, immutable versions, transactions, residency and bounded GPU
 execution.
 
-- [Quickstart (Chinese README)](../README.md)
-- [Normative specification](spec/v1.2/GMMR_Specification_v1.2.md)
-- [Acceptance matrix](spec/v1.2/Acceptance_Matrix.md)
+- [Quickstart (Chinese README)](https://github.com/gmmr-project/gmmr/blob/main/README.md)
+- [Normative specification](spec/v2.0/GMMR_Specification_v2.0.md)
+- [Acceptance matrix](spec/v2.0/Acceptance_Matrix.md)
 - [Roadmap](ROADMAP.md)
 - [API reference](api.md)
 
@@ -19,8 +19,9 @@ execution.
 4. Device memory comes from a fixed-capacity pool; leases and events own lifetime.
 5. Budgets cover every managed allocation; exceeding one fails explicitly.
 
-## Non-goals (v1.2)
+## Non-goals (v2.0)
 
-Crash consistency, multi-process sharing, arbitrary operator auto-decomposition
-and cross-object atomic publication. See the specification for the exact
-boundary and the roadmap for when each gap closes.
+Async/out-of-order reduction (Q9), multi-process writes to one durable
+directory, arbitrary DAG dependency scheduling, and real-CUDA re-validation on
+this host (`cuda-pending`). See the specification §12.2 for the exact boundary
+and the roadmap for when each gap is reconsidered.

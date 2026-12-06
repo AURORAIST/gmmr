@@ -1,0 +1,226 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from gmmr import (
+    GroupBoundObjectError, GroupConflict, LayoutDescriptor, MatrixDescriptor,
+    Runtime, StorageConfig,
+)
+from gmmr.errors import ManifestNotFound
+
+
+def descriptor(shape=(4, 4), page_shape=(2, 2), dtype="float32"):
+    rank = len(shape)
+    return MatrixDescriptor(
+        dtype=dtype,
+        shape=tuple(shape),
+        page_shape=tuple(page_shape),
+        layout=LayoutDescriptor("logical-c-order", tuple(range(rank)), 0),
+    )
+
+
+def filled(value, shape=(4, 4)):
+    return np.full(shape, value, dtype=np.float32)
+
+
+class InjectedCrash(RuntimeError):
+    pass
+
+
+class CrashOnce:
+    def __init__(self):
+        self.point = None
+
+    def __call__(self, point):
+        if self.point == point:
+            self.point = None
+            raise InjectedCrash(point)
+
+
+class GroupTestCase(unittest.TestCase):
+    def setUp(self):
+        self._temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self._temporary.name)
+        self.runtime = Runtime.open(device="cpu")
+        self.a = self.runtime.create_matrix(descriptor(), filled(0.0))
+        self.b = self.runtime.create_matrix(descriptor(), filled(1.0))
+        self.group = self.runtime.begin_group([self.a, self.b])
+
+    def tearDown(self):
+        try:
+            self.runtime.close()
+        except Exception:
+            pass
+        self._temporary.cleanup()
+
+
+class AtomicPublishTests(GroupTestCase):
+    def test_group_commit_is_atomic_for_all_members(self):
+        before = self.group.snapshot()
+        old_manifest_a = before.manifest_for(self.a.object_id)
+
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(3.0))
+        first.commit()
+        second = self.group.transaction(self.b)
+        second.overwrite(filled(4.0))
+        second.commit()
+        result = self.group.commit()
+
+        self.assertEqual(result.generation, 1)
+        self.assertEqual(before.manifest_for(self.a.object_id), old_manifest_a)
+        np.testing.assert_array_equal(self.a.read(), filled(3.0))
+        np.testing.assert_array_equal(self.b.read(), filled(4.0))
+        self.assertNotEqual(result.members[self.a.object_id], old_manifest_a)
+        before.close()
+
+    def test_ungrouped_objects_are_unaffected(self):
+        standalone = self.runtime.create_matrix(descriptor(), filled(9.0))
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(3.0))
+        first.commit()
+        self.group.commit()
+        np.testing.assert_array_equal(standalone.read(), filled(9.0))
+        np.testing.assert_array_equal(self.b.read(), filled(1.0))
+
+    def test_group_conflict_leaves_old_group_root(self):
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(3.0))
+        first.commit()
+        second = self.group.transaction(self.a)
+        second.overwrite(filled(7.0))
+        second.commit()
+
+        with self.assertRaises(GroupConflict):
+            self.group.commit()
+        np.testing.assert_array_equal(self.a.read(), filled(0.0))
+        np.testing.assert_array_equal(self.b.read(), filled(1.0))
+
+    def test_group_commit_failure_cleans_prepared_pages(self):
+        pages_before = self.runtime.stats().page_version_count
+        manifests_before = self.runtime.stats().manifest_count
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(3.0))
+        first.commit()
+
+        original = self.runtime.group_store.compare_and_swap
+        self.runtime.group_store.compare_and_swap = lambda *args, **kwargs: False
+        try:
+            with self.assertRaises(GroupConflict):
+                self.group.commit()
+        finally:
+            self.runtime.group_store.compare_and_swap = original
+
+        self.assertEqual(self.runtime.stats().page_version_count, pages_before)
+        self.assertEqual(self.runtime.stats().manifest_count, manifests_before)
+        np.testing.assert_array_equal(self.a.read(), filled(0.0))
+
+    def test_group_transaction_bypass_is_rejected(self):
+        with self.assertRaises(GroupBoundObjectError):
+            self.a.begin_transaction()
+        with self.assertRaises(GroupBoundObjectError):
+            self.runtime.delete_matrix(self.a)
+
+
+class GroupSnapshotTests(GroupTestCase):
+    def test_group_snapshot_survives_next_group_commit(self):
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(3.0))
+        first.commit()
+        self.group.commit()
+
+        snapshot = self.group.snapshot()
+        pinned = snapshot.manifest_for(self.a.object_id)
+
+        second = self.group.transaction(self.a)
+        second.overwrite(filled(5.0))
+        second.commit()
+        self.group.commit()
+
+        self.assertEqual(snapshot.manifest_for(self.a.object_id), pinned)
+        self.runtime.collect_garbage()
+        self.assertIsNotNone(self.runtime.manifest_store.get_manifest(pinned))
+        snapshot.close()
+        self.runtime.collect_garbage()
+        with self.assertRaises(ManifestNotFound):
+            self.runtime.manifest_store.get_manifest(pinned)
+
+    def test_group_delete_restores_object_roots(self):
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(5.0))
+        first.commit()
+        self.group.commit()
+        np.testing.assert_array_equal(self.a.read(), filled(5.0))
+
+        self.group.delete()
+        np.testing.assert_array_equal(self.a.read(), filled(0.0))
+        self.assertEqual(self.runtime.group_store.count(), 0)
+        record = self.runtime.object_store.get(self.a.object_id)
+        self.assertIsNone(record.group_id)
+
+    def test_group_gc_reclaims_unreachable_members(self):
+        baseline = self.runtime.stats().page_version_count
+        first = self.group.transaction(self.a)
+        first.overwrite(filled(5.0))
+        first.commit()
+        second = self.group.transaction(self.b)
+        second.overwrite(filled(6.0))
+        second.commit()
+        self.group.commit()
+        self.assertEqual(
+            self.runtime.stats().page_version_count, baseline + 8
+        )
+
+        report = self.group.delete()
+        self.assertGreater(report.manifests_removed, 0)
+        self.assertEqual(self.runtime.stats().page_version_count, baseline)
+
+
+class GroupDurabilityTests(unittest.TestCase):
+    def setUp(self):
+        self._temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.store = Path(self._temporary.name) / "store"
+
+    def tearDown(self):
+        self._temporary.cleanup()
+
+    def test_group_journal_recovery(self):
+        crash = CrashOnce()
+        config = StorageConfig(
+            directory=self.store, durable=True, fault_hook=crash
+        )
+        runtime = Runtime.open(device="cpu", storage=config)
+        a = runtime.create_matrix(descriptor(), filled(0.0))
+        b = runtime.create_matrix(descriptor(), filled(1.0))
+        group = runtime.begin_group([a, b])
+        first = group.transaction(a)
+        first.overwrite(filled(3.0))
+        first.commit()
+        second = group.transaction(b)
+        second.overwrite(filled(4.0))
+        second.commit()
+
+        crash.point = "after_journal_fsync"
+        with self.assertRaises(InjectedCrash):
+            group.commit()
+        runtime.close()
+
+        runtime = Runtime.open(
+            device="cpu", storage=StorageConfig(directory=self.store, durable=True)
+        )
+        self.assertEqual(runtime.group_store.count(), 1)
+        recovered = runtime.open_group(group.group_id)
+        self.assertEqual(recovered.describe()["generation"], 1)
+        np.testing.assert_array_equal(
+            runtime.open_matrix(a.object_id).read(), filled(3.0)
+        )
+        np.testing.assert_array_equal(
+            runtime.open_matrix(b.object_id).read(), filled(4.0)
+        )
+        runtime.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

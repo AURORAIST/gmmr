@@ -4,7 +4,7 @@ GMMR is an algorithm-independent runtime layer for matrix-shaped memory state.
 It separates logical matrix and Page semantics from physical Host/HBM storage,
 immutable versions, transactions, residency and bounded GPU execution.
 
-**Version:** 1.2.0 · **License:** Apache-2.0
+**Version:** 2.0.0 · **License:** Apache-2.0
 
 ## Install
 
@@ -45,8 +45,8 @@ scheduled in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Documentation
 
-- [Specification](docs/spec/v1.2/GMMR_Specification_v1.2.md)
-- [Acceptance matrix](docs/spec/v1.2/Acceptance_Matrix.md)
+- [Specification](docs/spec/v2.0/GMMR_Specification_v2.0.md)
+- [Acceptance matrix](docs/spec/v2.0/Acceptance_Matrix.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Running system](docs/standalone.md)
 - [Chinese README](README.md)

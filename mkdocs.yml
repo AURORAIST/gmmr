@@ -17,8 +17,12 @@ plugins:
 nav:
   - Home: index.md
   - API: api.md
-  - Specification: spec/v1.2/GMMR_Specification_v1.2.md
-  - Acceptance matrix: spec/v1.2/Acceptance_Matrix.md
+  - Specification: spec/v2.0/GMMR_Specification_v2.0.md
+  - Acceptance matrix: spec/v2.0/Acceptance_Matrix.md
+  - Migrating to 2.0: guides/migrating-to-2.0.md
+  - Glossary: glossary.md
+  - Runtime design: runtime-design.md
+  - Standalone runtime: standalone.md
   - Roadmap: ROADMAP.md
 markdown_extensions:
   - admonition
