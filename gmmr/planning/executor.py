@@ -304,8 +304,9 @@ class VABPExecutor:
                         access_plan=access_plan,
                     )
 
-        # Reserve the aggregate upper bound up front. Per-task checks remain in
-        # GMMR's execution path as protection against external concurrent writes.
+        # Check the aggregate upper bound up front. This is not a reservation;
+        # per-task checks remain in GMMR's execution path in case external
+        # transactions consume capacity before a later task executes.
         check_storage_room(self.runtime, storage_required)
         check_metadata_room(self.runtime, metadata_required)
         return admissions
