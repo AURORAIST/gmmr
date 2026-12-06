@@ -14,6 +14,16 @@ from .vabp import PlanReport, VABPPlanner
 
 
 @dataclass(frozen=True)
+class TaskAdmission:
+    """Preflighted GMMR execution plan for one batch task."""
+
+    operation: object
+    source_descriptors: tuple
+    output_descriptor: object | None
+    access_plan: object
+
+
+@dataclass(frozen=True)
 class BatchExecutionResult:
     """Results from a fully completed serial batch."""
 
@@ -21,6 +31,7 @@ class BatchExecutionResult:
     results: object
     completed_task_ids: tuple[str, ...]
     committed_task_ids: tuple[str, ...]
+    admissions: object
 
 
 class BatchExecutionError(RuntimeError):
@@ -212,6 +223,91 @@ class VABPExecutor:
             destination._ensure_open()
             return stack.enter_context(destination.snapshot())
 
+    def _preflight(self, batch: BatchSpec, bindings: BatchBindings):
+        """Build every task's GMMR AccessPlan before the first task can commit."""
+        admissions = {}
+        storage_required = 0
+        metadata_required = 0
+
+        with StreamingExecutor(self.runtime) as executor:
+            for task in batch.tasks:
+                with ExitStack() as stack:
+                    source_snapshots = self._source_snapshots(task, bindings, stack)
+                    operation = self._build_operation(task, source_snapshots)
+                    source_descriptors = tuple(
+                        handle.descriptor(snapshot)
+                        for handle, snapshot in zip(task.sources, source_snapshots)
+                    )
+
+                    if task.kind == "map":
+                        destination_snapshot = self._destination_snapshot(
+                            task, source_snapshots, stack
+                        )
+                        output_descriptor = (
+                            task.destination.descriptor(destination_snapshot)
+                            if task.destination is not None
+                            else source_descriptors[0]
+                        )
+                        if any(
+                            descriptor.shape != output_descriptor.shape
+                            for descriptor in source_descriptors
+                        ):
+                            raise ValueError(
+                                f"task {task.task_id!r} has incompatible source/output shapes"
+                            )
+                        if any(
+                            descriptor.page_shape != output_descriptor.page_shape
+                            for descriptor in source_descriptors
+                        ):
+                            raise ValueError(
+                                f"task {task.task_id!r} requires aligned complete Page Tiles"
+                            )
+
+                        access_plan = executor._build_map_plan(
+                            source_descriptors,
+                            output_descriptor,
+                            operation,
+                            pipeline_depth=1,
+                        )
+                        validate_native_budget(executor, access_plan)
+                        dependencies, mode = executor._dependency_contract(operation)
+                        if dependencies is not None:
+                            executor._validate_dependencies(
+                                access_plan, operation, source_descriptors,
+                                mode, dependencies,
+                            )
+                        storage_required += output_descriptor.logical_nbytes
+                        metadata_required += 2 * output_descriptor.page_count + 4
+                    else:
+                        output_descriptor = None
+                        descriptor = source_descriptors[0]
+                        access_plan = executor._build_reduce_plan(descriptor, operation)
+                        validate_native_budget(executor, access_plan)
+                        page_bytes = prod(
+                            min(dim, page)
+                            for dim, page in zip(descriptor.shape, descriptor.page_shape)
+                        ) * descriptor.itemsize
+                        if (
+                            self.runtime.budget is not None
+                            and 3 * page_bytes > host_window(self.runtime)
+                        ):
+                            raise ValueError(
+                                f"task {task.task_id!r} reduction Page exceeds the Host window"
+                            )
+
+                    admissions[task.task_id] = TaskAdmission(
+                        operation=operation,
+                        source_descriptors=source_descriptors,
+                        output_descriptor=output_descriptor,
+                        access_plan=access_plan,
+                    )
+
+        # Reserve the aggregate upper bound up front. Per-task checks remain in
+        # GMMR's execution path as protection against external concurrent writes.
+        check_storage_room(self.runtime, storage_required)
+        check_metadata_room(self.runtime, metadata_required)
+        return admissions
+
     def execute(self, batch: BatchSpec) -> BatchExecutionResult:
         if not isinstance(batch, BatchSpec):
             raise TypeError("batch must be a BatchSpec")
@@ -229,6 +325,7 @@ class VABPExecutor:
                     cost=VersionAwareCostModel(bindings)
                 )
                 plan = planner.plan(batch)
+                admissions = self._preflight(batch, bindings)
                 tasks = batch.by_id()
 
                 for task_id in plan.order:
@@ -238,17 +335,35 @@ class VABPExecutor:
                             source_snapshots = self._source_snapshots(
                                 task, bindings, stack
                             )
-                            operation = self._build_operation(task, source_snapshots)
+                            admission = admissions[task_id]
+                            actual_source_descriptors = tuple(
+                                handle.descriptor(snapshot)
+                                for handle, snapshot in zip(task.sources, source_snapshots)
+                            )
+                            if actual_source_descriptors != admission.source_descriptors:
+                                raise ValueError(
+                                    f"task {task_id!r} descriptors changed after batch preflight"
+                                )
+                            operation = admission.operation
                             if task.kind == "map":
                                 destination_snapshot = self._destination_snapshot(
                                     task, source_snapshots, stack
                                 )
+                                actual_output_descriptor = (
+                                    task.destination.descriptor(destination_snapshot)
+                                    if task.destination is not None
+                                    else actual_source_descriptors[0]
+                                )
+                                if actual_output_descriptor != admission.output_descriptor:
+                                    raise ValueError(
+                                        f"task {task_id!r} output descriptor changed after preflight"
+                                    )
                                 result = execute_map(
                                     self.runtime,
                                     operation,
                                     task.sources,
                                     task.destination,
-                                    None,
+                                    admission.output_descriptor,
                                     "sequential",
                                     None,
                                     bound_snapshots=source_snapshots,
@@ -281,6 +396,7 @@ class VABPExecutor:
             results=MappingProxyType(dict(results)),
             completed_task_ids=tuple(completed),
             committed_task_ids=tuple(committed),
+            admissions=MappingProxyType(dict(admissions)),
         )
 
 
