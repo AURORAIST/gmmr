@@ -981,6 +981,7 @@ class StreamingExecutor:
         destination=None,
         destination_snapshot=None,
         output_descriptor: MatrixDescriptor | None = None,
+        reverse_scan: bool = False,
     ) -> StreamingResult:
         """Internal path for caller-owned Snapshots; the executor never closes them."""
         return self._transform_impl(
@@ -988,6 +989,7 @@ class StreamingExecutor:
             output_descriptor=output_descriptor,
             bound_snapshots=source_snapshots,
             destination_snapshot=destination_snapshot,
+            reverse_scan=reverse_scan,
         )
 
     def _transform_impl(
@@ -999,6 +1001,7 @@ class StreamingExecutor:
         output_descriptor: MatrixDescriptor | None = None,
         bound_snapshots=None,
         destination_snapshot=None,
+        reverse_scan=None,
     ) -> StreamingResult:
         if hasattr(sources, "object_id"):
             source_handles = (sources,)
@@ -1066,7 +1069,10 @@ class StreamingExecutor:
                 # previous-output operators depend on the declared order.
                 if dependencies is None:
                     scan_key = tuple(handle.object_id for handle in source_handles)
-                    reverse = self.runtime._next_scan_reverse(scan_key)
+                    reverse = (
+                        self.runtime._next_scan_reverse(scan_key)
+                        if reverse_scan is None else bool(reverse_scan)
+                    )
                 else:
                     reverse = False
 
