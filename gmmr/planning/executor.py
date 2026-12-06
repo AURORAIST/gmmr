@@ -7,10 +7,7 @@ from dataclasses import dataclass
 from math import prod
 from types import MappingProxyType
 
-import numpy as np
-
 from ..core.managed import execute_map, execute_reduce
-from ..execution.streaming import TileAccess
 from .footprint import BatchBindings, VersionAwareCostModel
 from .task import BatchSpec
 from .vabp import PlanReport, VABPPlanner
@@ -50,11 +47,28 @@ class BatchExecutionError(RuntimeError):
 
 
 class _ProfiledOperation:
-    """Attach adapter-declared workspace without replacing operator behavior."""
+    """Apply adapter resource/dependency declarations to a concrete operator."""
 
-    def __init__(self, operation, workspace_bytes):
+    def __init__(self, operation, workspace_bytes, decomposition):
         self._operation = operation
         self.workspace_bytes = workspace_bytes
+        self._decomposition = decomposition
+
+    def dependencies(self, tile):
+        dependencies = []
+        operator_dependencies = getattr(self._operation, "dependencies", None)
+        if callable(operator_dependencies):
+            declared = operator_dependencies(tile)
+            if declared:
+                dependencies.extend(declared)
+        adapter_dependencies = self._decomposition.dependencies(tile)
+        if adapter_dependencies:
+            dependencies.extend(adapter_dependencies)
+        return tuple(dependencies)
+
+    def dependency_mode(self):
+        mode = getattr(self._operation, "dependency_mode", None)
+        return mode() if callable(mode) else (mode or "snapshot-input")
 
     def __getattr__(self, name):
         return getattr(self._operation, name)
@@ -95,8 +109,24 @@ class VABPExecutor:
         if descriptor is None:
             return operation
 
+        if not callable(getattr(descriptor.decomposition, "tile_shape", None)) or not callable(
+            getattr(descriptor.decomposition, "dependencies", None)
+        ):
+            raise TypeError("adapter decomposition must implement tile_shape/dependencies")
+
         adapter_memory = task.adapter_contract.describe(task.sources[0])
-        source_descriptor = task.sources[0].descriptor(source_snapshots[0])
+        source_descriptors = tuple(
+            handle.descriptor(snapshot)
+            for handle, snapshot in zip(task.sources, source_snapshots)
+        )
+        source_descriptor = source_descriptors[0]
+        if any(
+            item.shape != source_descriptor.shape
+            or item.page_shape != source_descriptor.page_shape
+            for item in source_descriptors[1:]
+        ):
+            raise ValueError("adapter map inputs must share shape and logical Page shape")
+
         tile_shape = tuple(
             descriptor.decomposition.tile_shape(adapter_memory, self.runtime.budget)
         )
@@ -115,7 +145,23 @@ class VABPExecutor:
         tile_elements = prod(
             min(dim, tile) for dim, tile in zip(source_descriptor.shape, tile_shape)
         )
-        tile_bytes = tile_elements * source_descriptor.itemsize
+        tile_bytes = max(
+            tile_elements * item.itemsize for item in source_descriptors
+        )
+        if task.destination is not None:
+            destination_descriptor = task.destination.descriptor(
+                next(
+                    (
+                        snapshot
+                        for handle, snapshot in zip(task.sources, source_snapshots)
+                        if handle.object_id == task.destination.object_id
+                    ),
+                    None,
+                )
+            ) if any(
+                handle.object_id == task.destination.object_id for handle in task.sources
+            ) else task.destination.descriptor()
+            tile_bytes = max(tile_bytes, tile_elements * destination_descriptor.itemsize)
         if tile_bytes > descriptor.resource.max_tile_bytes:
             raise ValueError(
                 f"adapter operator {descriptor.name!r} Page Tile requires {tile_bytes} "
@@ -123,28 +169,10 @@ class VABPExecutor:
                 f"{descriptor.resource.max_tile_bytes}"
             )
 
-        coordinate = (0,) * source_descriptor.rank
-        region = source_descriptor.page_valid_region(coordinate)
-        sample_tile = TileAccess(
-            coordinate=coordinate,
-            region=region,
-            input_bytes=tuple(
-                tile_elements * handle.descriptor(snapshot).itemsize
-                for handle, snapshot in zip(task.sources, source_snapshots)
-            ),
-            output_bytes=(
-                0 if task.kind == "reduce" else tile_elements * source_descriptor.itemsize
-            ),
-        )
-        dependencies = descriptor.decomposition.dependencies(sample_tile)
-        if dependencies:
-            raise ValueError(
-                f"adapter operator {descriptor.name!r} declares Tile dependencies; "
-                "VABP adapter execution currently supports dependency-free Page Tiles"
-            )
-
         workspace_bytes = descriptor.resource.workspace_for(tile_shape)
-        return _ProfiledOperation(operation, workspace_bytes)
+        return _ProfiledOperation(
+            operation, workspace_bytes, descriptor.decomposition
+        )
 
     def _source_snapshots(self, task, bindings, stack):
         if task.read_mode == "batch_snapshot":
