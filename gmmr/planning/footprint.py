@@ -121,6 +121,22 @@ class TaskFootprint:
                     seen.add(page.key)
                     yield page
 
+    def iter_tile_pages(self, access_plan):
+        """Yield the exact input PageVersions in GMMR AccessPlan Tile order."""
+        if self.deferred:
+            raise RuntimeError(
+                f"task {self.task_id!r} has no PageVersion IDs until dependencies commit"
+            )
+        for tile in access_plan.iter_tiles(reverse=False):
+            pages = []
+            seen = set()
+            for object_read in self.object_reads:
+                page = object_read.page_at(tile.coordinate)
+                if page.key not in seen:
+                    seen.add(page.key)
+                    pages.append(page)
+            yield tile, tuple(pages)
+
 
 class BatchBindings:
     """Own admission Snapshots for batch reads and their lazy PageVersion views.
