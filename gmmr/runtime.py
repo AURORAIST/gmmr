@@ -1,0 +1,948 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from threading import RLock
+from uuid import uuid4
+
+import numpy as np
+
+from .descriptor import MatrixDescriptor
+from .errors import (
+    DataCorruption, PageVersionNotFound, RuntimeCloseError, RuntimeClosed,
+    SnapshotClosed, SnapshotObjectMismatch,
+)
+from .metadata import Manifest, PageKey, PageMap, PageVersion, SegmentVersion
+from .metadata_store import (
+    ManifestStore, ObjectRecord, ObjectStore, PageVersionStore,
+)
+from .lifecycle import PageLifecycleManager
+from .page_resolver import PageResolver
+from .region import Region
+from .snapshot import SnapshotManager
+from .storage import DiskStore, HostStore, PageStore, content_checksum
+from .residency import DeviceResidencyStats, PageDeviceLease, PageResidencyManager
+
+
+@dataclass(frozen=True)
+class RuntimeStats:
+    object_count: int
+    manifest_count: int
+    page_version_count: int
+    replica_count: int
+    valid_replica_count: int
+    host_bytes: int
+    active_snapshot_count: int
+    working_set_limit_bytes: int | None
+    host_peak_bytes: int
+    disk_bytes: int
+    disk_replica_count: int
+    cache_hit_count: int
+    cache_miss_count: int
+    eviction_count: int
+    resident_page_count: int
+    cache_recovery_count: int
+    active_page_lease_count: int
+    pending_page_version_count: int
+    retiring_page_version_count: int
+    gc_run_count: int
+    gc_total_reclaimed_page_versions: int
+    checksum_verified_count: int = 0
+    checksum_skipped_count: int = 0
+    verified_cache_entries: int = 0
+    device_residency: DeviceResidencyStats | None = None
+
+
+@dataclass(frozen=True)
+class GCReport:
+    active_root_manifests: int
+    manifests_removed: int
+    segments_removed: int
+    page_versions_reclaimed: int
+    page_versions_deferred: int
+    pending_page_versions: int
+
+
+class Runtime:
+    """Reference Runtime with a bounded Host working set and file backing tier."""
+
+    DEFAULT_WORKING_SET_BYTES = 64 * 1024 * 1024
+
+    @classmethod
+    def open(cls, *, device="auto", budget=None):
+        """Open the managed, in-process runtime with an automatically owned pool."""
+        from .budget import ResourceBudget
+        from .device_pool import BytearrayDeviceBackend, DevicePool
+
+        budget = ResourceBudget() if budget is None else budget
+        if not isinstance(budget, ResourceBudget):
+            raise TypeError("budget must be a ResourceBudget")
+        if device == "auto":
+            try:
+                import torch
+            except ImportError:
+                device = "cpu"
+            else:
+                device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        if not isinstance(device, str) or (device != "cpu" and not device.startswith("cuda")):
+            raise ValueError("device must be 'auto', 'cpu', or a CUDA device")
+        backend = BytearrayDeviceBackend() if device == "cpu" else None
+        pool = DevicePool(budget.device_bytes, backend=backend, device=device,
+                          alignment=1 if backend is not None else 256)
+        pageable = budget.host_payload_bytes - budget.pinned_bytes
+        try:
+            return cls(pageable // 2, device_pool=pool, owns_device_pool=True, budget=budget)
+        except BaseException:
+            pool.close(wait=True)
+            raise
+
+    def __init__(
+        self,
+        working_set_bytes: int | None = DEFAULT_WORKING_SET_BYTES,
+        *,
+        device_pool=None,
+        device_cache_bytes: int | None = None,
+        owns_device_pool: bool = False,
+        budget=None,
+    ):
+        if working_set_bytes is not None:
+            if not isinstance(working_set_bytes, int) or isinstance(working_set_bytes, bool):
+                raise ValueError("working_set_bytes must be a non-negative integer or None")
+            if working_set_bytes < 0:
+                raise ValueError("working_set_bytes must be non-negative")
+        self.runtime_id = f"runtime-{uuid4().hex}"
+        self.budget = budget
+        self._host_window = (
+            budget.host_payload_bytes - budget.pinned_bytes - working_set_bytes
+            if budget is not None else None
+        )
+        self._execution_lock = RLock()
+        self._unpublished_roots = {}
+        self.object_store = ObjectStore()
+        self.manifest_store = ManifestStore()
+        self.page_version_store = PageVersionStore()
+        self.lifecycle = PageLifecycleManager()
+        self.host_store = HostStore()
+        self.disk_store = DiskStore(capacity_bytes=None if budget is None else budget.storage_bytes)
+        self.page_store = PageStore(
+            self.host_store,
+            self.disk_store,
+            working_set_bytes,
+            pin_checker=self.lifecycle.is_pinned,
+            begin_eviction=self.lifecycle.begin_eviction,
+            end_eviction=self.lifecycle.end_eviction,
+            verification_capacity=(
+                min(budget.cached_metadata_entries, 65_536)
+                if budget is not None else 4096
+            ),
+        )
+        self.snapshot_manager = SnapshotManager(self.runtime_id)
+        self._metadata_lock = RLock()
+        self._closed = False
+        self._gc_run_count = 0
+        self.device_pool = None
+        self.device_residency: PageResidencyManager | None = None
+        self._owns_device_pool = False
+        if device_pool is not None:
+            try:
+                self.attach_device_pool(
+                    device_pool,
+                    capacity_bytes=device_cache_bytes,
+                    owns_pool=owns_device_pool,
+                )
+            except Exception:
+                # Constructor failure must not leak the temporary DiskStore.
+                self.page_store.close()
+                raise
+        elif device_cache_bytes is not None or owns_device_pool:
+            raise ValueError(
+                "device_cache_bytes/owns_device_pool require a device_pool"
+            )
+
+    def attach_device_pool(
+        self, pool, *, capacity_bytes: int | None = None, owns_pool: bool = False
+    ) -> PageResidencyManager:
+        """Attach a fixed DevicePool and enable PageVersion device residency.
+
+        The Runtime does not own an externally supplied pool unless owns_pool=True.
+        """
+        with self._metadata_lock:
+            self._ensure_open()
+            if self.device_residency is not None:
+                raise RuntimeError("a DevicePool is already attached to this Runtime")
+            manager = PageResidencyManager(self, pool, capacity_bytes=capacity_bytes)
+            self.device_pool = pool
+            self.device_residency = manager
+            self._owns_device_pool = bool(owns_pool)
+            return manager
+
+    def _ensure_open(self):
+        if self._closed:
+            raise RuntimeClosed("Runtime is closed")
+
+    def _lease_page_version(self, page_version, owner):
+        if self.lifecycle.state(page_version.page_version_id) == "UNREGISTERED":
+            self.lifecycle.register_page_version(page_version.page_version_id)
+        return self.lifecycle.acquire(
+            page_version,
+            owner=owner,
+            read_callback=self.page_store.read_page,
+        )
+
+    def create_matrix(self, descriptor: MatrixDescriptor, initial_data=None, *, chunks=None):
+        if self.budget is not None:
+            from .managed import create_matrix
+
+            with self._execution_lock:
+                return create_matrix(self, descriptor, initial_data, chunks)
+        if chunks is not None:
+            raise ValueError("chunked import requires Runtime.open()")
+        with self._metadata_lock:
+            return self._create_matrix_locked(descriptor, initial_data)
+
+    def map(self, operation, *sources, destination=None, output_descriptor=None,
+            execution="auto", tile_shape=None):
+        """Apply an operation with bounded resources and one atomic publication."""
+        from .managed import execute_map
+
+        with self._execution_lock:
+            return execute_map(self, operation, sources, destination, output_descriptor, execution, tile_shape)
+
+    def reduce(self, source, reducer=None):
+        from .managed import execute_reduce
+
+        with self._execution_lock:
+            return execute_reduce(self, source, reducer)
+
+    def _metadata_entry_count(self) -> int:
+        """Count each metadata identity once; PageMap entries are references."""
+        return (
+            self.page_version_store.count()
+            + self.manifest_store.manifest_count()
+            + len(self.manifest_store.all_segments())
+            + self.object_store.count()
+        )
+
+    def _check_metadata_room(self, requested):
+        if self.budget is not None:
+            from .errors import ResourceBudgetExceeded
+
+            def fits():
+                # Count each identity once. PageMap entries are references to
+                # PageVersions and must not be counted a second time.
+                return (
+                    self._metadata_entry_count() + requested
+                    <= self.budget.cached_metadata_entries
+                )
+
+            with self._metadata_lock:
+                if not fits():
+                    self.collect_garbage()
+                    if not fits():
+                        raise ResourceBudgetExceeded("matrix Page metadata exceeds the runtime entry budget")
+
+    def _check_storage_room(self, requested):
+        if self.budget is not None and self.disk_store.used_bytes + requested > self.budget.storage_bytes:
+            from .errors import ResourceBudgetExceeded
+
+            self.collect_garbage()
+            if self.disk_store.used_bytes + requested > self.budget.storage_bytes:
+                raise ResourceBudgetExceeded("candidate data exceeds available runtime storage budget")
+
+    def _create_matrix_locked(self, descriptor: MatrixDescriptor, initial_data=None):
+        self._ensure_open()
+        if initial_data is None:
+            array = None
+        else:
+            array = np.asarray(initial_data, dtype=np.dtype(descriptor.dtype))
+            if tuple(array.shape) != descriptor.shape:
+                raise ValueError(
+                    f"initial_data shape {tuple(array.shape)} != descriptor shape {descriptor.shape}"
+                )
+
+        object_id = f"object-{uuid4().hex}"
+        segment_id = f"segment-{uuid4().hex}"
+        page_entries = []
+        created_page_version_ids = []
+
+        # Each logical Page is written independently to the backing tier.
+        # Host residency is controlled separately by the bounded PageCache.
+        try:
+            for page_info in PageResolver.enumerate_pages(object_id, segment_id, descriptor):
+                region = page_info.valid_region
+                slices = tuple(slice(s, e) for s, e in zip(region.starts, region.stops))
+                if array is None:
+                    payload = np.zeros(region.shape, dtype=np.dtype(descriptor.dtype))
+                else:
+                    payload = np.array(array[slices], copy=True, order="C")
+
+                page_version = PageVersion(
+                    page_version_id=f"page-version-{uuid4().hex}",
+                    page_key=page_info.page_key,
+                    content_generation=0,
+                    valid_region=region,
+                    dtype=descriptor.dtype,
+                    content_checksum=content_checksum(payload),
+                )
+                self.lifecycle.register_page_version(
+                    page_version.page_version_id, pending=True
+                )
+                created_page_version_ids.append(page_version.page_version_id)
+                self.page_version_store.put(page_version)
+                self.page_store.create_page(page_version, payload)
+                page_entries.append((page_info.page_key, page_version.page_version_id))
+        except Exception:
+            for page_version_id in reversed(created_page_version_ids):
+                self.page_store.release_page_version(page_version_id)
+                self.page_version_store.delete(page_version_id)
+                self.lifecycle.forget_unpublished(page_version_id)
+            raise
+
+        segment = None
+        manifest = None
+        try:
+            page_map = PageMap(tuple(page_entries))
+            segment = SegmentVersion(
+                segment_version_id=f"segment-version-{uuid4().hex}",
+                shape=descriptor.shape,
+                layout_epoch=descriptor.layout.layout_epoch,
+                page_map=page_map,
+                segment_id=segment_id,
+                descriptor=descriptor,
+            )
+            self.manifest_store.put_segment(segment)
+
+            manifest = Manifest(
+                manifest_id=f"manifest-{uuid4().hex}",
+                object_id=object_id,
+                generation=0,
+                parent_manifest_id=None,
+                segment_version_id=segment.segment_version_id,
+            )
+            self.manifest_store.put_manifest(manifest)
+            self.object_store.create(
+                ObjectRecord(
+                    object_id=object_id,
+                    published_manifest_id=manifest.manifest_id,
+                )
+            )
+        except Exception:
+            if manifest is not None:
+                self.manifest_store.delete_manifest(manifest.manifest_id)
+            if segment is not None:
+                self.manifest_store.delete_segment(segment.segment_version_id)
+            for page_version_id in reversed(created_page_version_ids):
+                self.page_store.release_page_version(page_version_id)
+                self.page_version_store.delete(page_version_id)
+                self.lifecycle.forget_unpublished(page_version_id)
+            raise
+
+        for page_version_id in created_page_version_ids:
+            self.lifecycle.release_pending(page_version_id)
+        return MemoryHandle(self, object_id)
+
+    def create_empty_matrix(self, descriptor: MatrixDescriptor):
+        """Create an unpublished-data matrix shell for a streaming transaction.
+
+        The initial Manifest contains an empty PageMap. The caller must populate
+        every logical Page before the first successful commit. This avoids
+        materializing a full zero-filled matrix merely to overwrite it tile by tile.
+        """
+        if not isinstance(descriptor, MatrixDescriptor):
+            raise TypeError("descriptor must be a MatrixDescriptor")
+        with self._metadata_lock:
+            self._ensure_open()
+            object_id = f"object-{uuid4().hex}"
+            segment_id = f"segment-{uuid4().hex}"
+            segment = SegmentVersion(
+                segment_version_id=f"segment-version-{uuid4().hex}",
+                shape=descriptor.shape,
+                layout_epoch=descriptor.layout.layout_epoch,
+                page_map=PageMap(()),
+                segment_id=segment_id,
+                descriptor=descriptor,
+            )
+            manifest = Manifest(
+                manifest_id=f"manifest-{uuid4().hex}",
+                object_id=object_id,
+                generation=0,
+                parent_manifest_id=None,
+                segment_version_id=segment.segment_version_id,
+            )
+            self.manifest_store.put_segment(segment)
+            try:
+                self.manifest_store.put_manifest(manifest)
+                if self.budget is not None:
+                    self._unpublished_roots[object_id] = manifest.manifest_id
+                else:
+                    self.object_store.create(
+                        ObjectRecord(
+                            object_id=object_id,
+                            published_manifest_id=manifest.manifest_id,
+                        )
+                    )
+            except Exception:
+                self.manifest_store.delete_manifest(manifest.manifest_id)
+                self.manifest_store.delete_segment(segment.segment_version_id)
+                raise
+            return MemoryHandle(self, object_id)
+
+    def delete_matrix(self, matrix):
+        """Remove a matrix root and collect data no longer retained by Snapshots.
+
+        ``matrix`` may be a MemoryHandle owned by this Runtime or an object ID.
+        Existing Snapshots remain valid until they close.
+        """
+        if isinstance(matrix, MemoryHandle):
+            if matrix._runtime is not self:
+                raise ValueError("MemoryHandle belongs to another Runtime")
+            object_id = matrix.object_id
+            handle = matrix
+        elif isinstance(matrix, str) and matrix:
+            object_id = matrix
+            handle = None
+        else:
+            raise TypeError("matrix must be a MemoryHandle or non-empty object ID")
+        with self._metadata_lock:
+            self._ensure_open()
+            if object_id in self._unpublished_roots:
+                del self._unpublished_roots[object_id]
+            else:
+                self.object_store.delete(object_id)
+            if handle is not None:
+                handle.close()
+            return self.collect_garbage()
+
+    def open_matrix(self, object_id: str):
+        self._ensure_open()
+        self.object_store.get(object_id)
+        return MemoryHandle(self, object_id)
+
+    def stats(self) -> RuntimeStats:
+        verified, skipped, cached_checksums = self.page_store.verification.stats()
+        return RuntimeStats(
+            object_count=self.object_store.count(),
+            manifest_count=self.manifest_store.manifest_count(),
+            page_version_count=self.page_version_store.count(),
+            replica_count=len(self.host_store.catalog.all()),
+            valid_replica_count=self.host_store.catalog.count_valid(),
+            host_bytes=self.host_store.used_bytes,
+            active_snapshot_count=self.snapshot_manager.active_count,
+            working_set_limit_bytes=self.page_store.working_set_bytes,
+            host_peak_bytes=self.page_store.cache.peak_bytes,
+            disk_bytes=self.disk_store.used_bytes,
+            disk_replica_count=len(self.disk_store.catalog.all()),
+            cache_hit_count=self.page_store.cache.hit_count,
+            cache_miss_count=self.page_store.cache.miss_count,
+            eviction_count=self.page_store.cache.eviction_count,
+            resident_page_count=self.page_store.cache.resident_page_count,
+            cache_recovery_count=self.page_store.cache_recovery_count,
+            active_page_lease_count=self.lifecycle.active_lease_count,
+            pending_page_version_count=self.lifecycle.pending_page_count,
+            retiring_page_version_count=self.lifecycle.retiring_page_count,
+            gc_run_count=self._gc_run_count,
+            gc_total_reclaimed_page_versions=self.lifecycle.total_reclaimed,
+            checksum_verified_count=verified,
+            checksum_skipped_count=skipped,
+            verified_cache_entries=cached_checksums,
+            device_residency=(
+                self.device_residency.stats()
+                if self.device_residency is not None else None
+            ),
+        )
+
+    def metrics(self) -> dict:
+        """Return a flat, JSON-serialisable view with stable key names."""
+        stats = self.stats()
+        values = {
+            "runtime.objects": stats.object_count,
+            "runtime.manifests": stats.manifest_count,
+            "runtime.page_versions": stats.page_version_count,
+            "runtime.disk_bytes": stats.disk_bytes,
+            "runtime.host_bytes": stats.host_bytes,
+            "runtime.snapshots_active": stats.active_snapshot_count,
+            "runtime.page_leases_active": stats.active_page_lease_count,
+            "runtime.checksum_verified": stats.checksum_verified_count,
+            "runtime.checksum_skipped": stats.checksum_skipped_count,
+            "gc.runs": stats.gc_run_count,
+            "gc.reclaimed_page_versions": stats.gc_total_reclaimed_page_versions,
+        }
+        residency = stats.device_residency
+        if residency is not None:
+            values.update({
+                "device.resident_bytes": residency.resident_bytes,
+                "device.peak_resident_bytes": residency.peak_resident_bytes,
+                "device.resident_pages": residency.resident_pages,
+                "device.upload_bytes": residency.upload_bytes,
+                "device.eviction_count": residency.eviction_count,
+            })
+        if self.device_pool is not None:
+            pool = self.device_pool.stats()
+            values.update({
+                "device.allocated_bytes": pool.allocated_bytes,
+                "device.peak_allocated_bytes": pool.peak_allocated_bytes,
+                "device.free_bytes": pool.free_bytes,
+                "device.active_leases": pool.active_leases,
+                "device.tracked_events": pool.tracked_events,
+            })
+        return values
+
+
+    def collect_garbage(self) -> GCReport:
+        """Trace current roots and active Snapshots, then reclaim unreachable versions.
+
+        Manifest.parent_manifest_id is historical metadata, not a strong data
+        reference. Only current object roots and active Snapshot roots retain data.
+        """
+        self._ensure_open()
+        with self._metadata_lock:
+            object_roots = {
+                record.published_manifest_id for record in self.object_store.all()
+            }
+            snapshot_roots = set(self.snapshot_manager.active_manifest_ids())
+            roots = object_roots | snapshot_roots | set(self._unpublished_roots.values())
+
+            all_manifests = self.manifest_store.all_manifests()
+            manifests_by_id = {item.manifest_id: item for item in all_manifests}
+            missing_roots = roots - set(manifests_by_id)
+            if missing_roots:
+                raise RuntimeError(
+                    f"GC found missing root Manifest(s): {sorted(missing_roots)}"
+                )
+
+            reachable_manifest_ids = set(roots)
+            reachable_segment_ids = set()
+            reachable_page_version_ids = set()
+            for manifest_id in reachable_manifest_ids:
+                manifest = manifests_by_id[manifest_id]
+                segment = self.manifest_store.get_segment(
+                    manifest.segment_version_id
+                )
+                reachable_segment_ids.add(segment.segment_version_id)
+                for _, page_version_id in segment.page_map.entries:
+                    # Fail closed: a reachable manifest must never silently lose a Page.
+                    self.page_version_store.get(page_version_id)
+                    reachable_page_version_ids.add(page_version_id)
+
+            pending_ids = set(self.lifecycle.pending_page_version_ids())
+            retained_page_version_ids = reachable_page_version_ids | pending_ids
+
+            manifests_removed = 0
+            for manifest in all_manifests:
+                if manifest.manifest_id not in reachable_manifest_ids:
+                    self.manifest_store.delete_manifest(manifest.manifest_id)
+                    manifests_removed += 1
+
+            segments_removed = 0
+            for segment in self.manifest_store.all_segments():
+                if segment.segment_version_id not in reachable_segment_ids:
+                    self.manifest_store.delete_segment(segment.segment_version_id)
+                    segments_removed += 1
+
+            page_versions_reclaimed = 0
+            page_versions_deferred = 0
+            for page_version in self.page_version_store.all():
+                page_version_id = page_version.page_version_id
+                if page_version_id in retained_page_version_ids:
+                    continue
+                # A final-lease callback may finish concurrently after the
+                # enumeration snapshot was taken. Do not resurrect its tombstone.
+                try:
+                    self.page_version_store.get(page_version_id)
+                except PageVersionNotFound:
+                    continue
+                lifecycle_state = self.lifecycle.state(page_version_id)
+                if lifecycle_state == "RECLAIMING":
+                    continue
+                if lifecycle_state == "UNREGISTERED":
+                    # Recheck after observing UNREGISTERED: a concurrent final
+                    # lease callback may have removed both metadata and record.
+                    try:
+                        self.page_version_store.get(page_version_id)
+                    except PageVersionNotFound:
+                        continue
+                    self.lifecycle.register_page_version(page_version_id)
+
+                def reclaim(version_id=page_version_id):
+                    self.page_store.discard_page_version(version_id)
+                    self.page_version_store.delete(version_id)
+
+                if self.device_residency is not None:
+                    # A device replica is a cache copy, not a logical root.
+                    # Retire it before PageLifecycleManager can delete the
+                    # authoritative PageVersion backing data. Active GPU leases
+                    # keep a PageLease open until their CUDA Events complete.
+                    self.device_residency.retire_page_version(page_version_id)
+
+                status = self.lifecycle.retire_page_version(
+                    page_version_id, reclaim
+                )
+                if status == "RECLAIMED":
+                    page_versions_reclaimed += 1
+                elif status == "DEFERRED":
+                    page_versions_deferred += 1
+
+            # Retry pages whose final lease may have closed since an earlier GC.
+            self.lifecycle.retry_deferred_reclamation()
+            self._gc_run_count += 1
+            return GCReport(
+                active_root_manifests=len(roots),
+                manifests_removed=manifests_removed,
+                segments_removed=segments_removed,
+                page_versions_reclaimed=page_versions_reclaimed,
+                page_versions_deferred=page_versions_deferred,
+                pending_page_versions=len(pending_ids),
+            )
+
+    def close(self, *, wait: bool = False):
+        with self._metadata_lock:
+            if self._closed:
+                return
+            if self.device_residency is not None:
+                # Reap already-closed DeviceLeases before checking PageLease
+                # counts. With wait=True this waits for their Events; open user
+                # leases remain explicit ownership and are never auto-closed.
+                self.device_residency.reap(wait=wait)
+            blockers = []
+            if self.snapshot_manager.active_count:
+                blockers.append(f"{self.snapshot_manager.active_count} active Snapshot(s)")
+            if self._unpublished_roots:
+                blockers.append(f"{len(self._unpublished_roots)} unfinished matrix creation(s)")
+            if self.lifecycle.active_lease_count:
+                blockers.append(f"{self.lifecycle.active_lease_count} active PageLease(s)")
+            if self.lifecycle.pending_page_count:
+                blockers.append(f"{self.lifecycle.pending_page_count} pending PageVersion(s)")
+            if self.lifecycle.retiring_page_count:
+                blockers.append(f"{self.lifecycle.retiring_page_count} retiring PageVersion(s)")
+            if blockers:
+                # Do not partially close: the Runtime stays usable so the
+                # caller can release the reported resources and retry.
+                raise RuntimeCloseError(tuple(blockers))
+            if self.device_residency is not None:
+                self.device_residency.close(wait=wait)
+                if self._owns_device_pool:
+                    self.device_pool.close(wait=wait)
+            self.page_store.close()
+            self._closed = True
+
+    def __enter__(self):
+        self._ensure_open()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if exc is None:
+            self.close(wait=True)
+        else:
+            try:
+                self.close(wait=True)
+            except Exception as cleanup_exc:
+                add_note = getattr(exc, "add_note", None)
+                if add_note is not None:
+                    add_note(
+                        f"GMMR cleanup failed: "
+                        f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                    )
+        return False
+
+
+class MemoryHandle:
+    def __init__(self, runtime: Runtime, object_id: str):
+        self._runtime = runtime
+        self.object_id = object_id
+        self._closed = False
+
+    def _ensure_open(self):
+        self._runtime._ensure_open()
+        if self._closed:
+            raise RuntimeClosed("MemoryHandle is closed")
+
+    def descriptor(self, snapshot=None) -> MatrixDescriptor:
+        self._ensure_open()
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            if snap.closed:
+                raise SnapshotClosed("Snapshot has been closed")
+            if snap.runtime_id != self._runtime.runtime_id or snap.object_id != self.object_id:
+                raise SnapshotObjectMismatch("Snapshot does not belong to this MemoryObject")
+            manifest = self._runtime.manifest_store.get_manifest(snap.manifest_id)
+            segment = self._runtime.manifest_store.get_segment(manifest.segment_version_id)
+            return segment.require_descriptor()
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def begin_transaction(self):
+        self._ensure_open()
+        from .transaction import Transaction
+        return Transaction(self._runtime, self)
+
+    def snapshot(self):
+        self._ensure_open()
+        with self._runtime._metadata_lock:
+            provisional = self._runtime._unpublished_roots.get(self.object_id)
+            manifest_id = (provisional if provisional is not None
+                           else self._runtime.object_store.get(self.object_id).published_manifest_id)
+            manifest = self._runtime.manifest_store.get_manifest(
+                manifest_id
+            )
+            return self._runtime.snapshot_manager.open(
+                self.object_id, manifest.manifest_id, manifest.generation
+            )
+
+    def _resolve_page_version(self, coordinate, snapshot):
+        if snapshot.closed:
+            raise SnapshotClosed("Snapshot has been closed")
+        if (
+            snapshot.runtime_id != self._runtime.runtime_id
+            or snapshot.object_id != self.object_id
+        ):
+            raise SnapshotObjectMismatch("Snapshot does not belong to this MemoryObject")
+        manifest = self._runtime.manifest_store.get_manifest(snapshot.manifest_id)
+        segment = self._runtime.manifest_store.get_segment(manifest.segment_version_id)
+        descriptor = segment.require_descriptor()
+        coordinate = tuple(coordinate)
+        if len(coordinate) != descriptor.rank:
+            raise ValueError("Page coordinate rank does not match matrix rank")
+        grid = descriptor.page_grid
+        if any(
+            not isinstance(index, int)
+            or isinstance(index, bool)
+            or index < 0
+            or index >= limit
+            for index, limit in zip(coordinate, grid)
+        ):
+            raise IndexError(
+                f"Page coordinate {coordinate} is outside page grid {grid}"
+            )
+        key = PageKey(self.object_id, segment.segment_id, coordinate)
+        page_version_id = segment.page_map.require(key)
+        page_version = self._runtime.page_version_store.get(page_version_id)
+        if page_version.page_key != key:
+            raise DataCorruption(f"PageMap key does not match PageVersion {page_version_id}")
+        if page_version.dtype != descriptor.dtype:
+            raise DataCorruption(
+                f"PageVersion dtype {page_version.dtype} != descriptor dtype {descriptor.dtype}"
+            )
+        if page_version.valid_region != descriptor.page_valid_region(coordinate):
+            raise DataCorruption(f"PageVersion valid region mismatch for {page_version_id}")
+        return page_version
+
+    def lease_page(self, coordinate, snapshot=None, owner="user"):
+        """Acquire a CPU PageLease for one logical Page in a Snapshot."""
+        self._ensure_open()
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            with self._runtime._metadata_lock:
+                page_version = self._resolve_page_version(coordinate, snap)
+                return self._runtime._lease_page_version(page_version, owner)
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def prefetch_device_page(self, coordinate, snapshot=None):
+        """Synchronously materialize a PageVersion in the attached DevicePool."""
+        self._ensure_open()
+        manager = self._runtime.device_residency
+        if manager is None:
+            raise RuntimeError("no DevicePool is attached; call Runtime.attach_device_pool()")
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            with self._runtime._metadata_lock:
+                page_version = self._resolve_page_version(coordinate, snap)
+                return manager.prefetch(page_version)
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def lease_device_page(
+        self, coordinate, snapshot=None, owner="device-kernel"
+    ) -> PageDeviceLease:
+        """Acquire a PageLease + DeviceLease for GPU use of one immutable Page."""
+        self._ensure_open()
+        manager = self._runtime.device_residency
+        if manager is None:
+            raise RuntimeError("no DevicePool is attached; call Runtime.attach_device_pool()")
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            with self._runtime._metadata_lock:
+                page_version = self._resolve_page_version(coordinate, snap)
+                return manager.lease_page(page_version, owner=owner)
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def lease_device_page_async(
+        self, coordinate, snapshot=None, *, staging_pool, copy_stream, owner="device-prefetch"
+    ) -> PageDeviceLease:
+        """Acquire a PageDeviceLease while uploading its replica on a copy Stream."""
+        self._ensure_open()
+        manager = self._runtime.device_residency
+        if manager is None:
+            raise RuntimeError("no DevicePool is attached; call Runtime.attach_device_pool()")
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            with self._runtime._metadata_lock:
+                page_version = self._resolve_page_version(coordinate, snap)
+                return manager.lease_page_async(
+                    page_version,
+                    staging_pool=staging_pool,
+                    copy_stream=copy_stream,
+                    owner=owner,
+                )
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def read_device_page(self, coordinate, snapshot=None) -> np.ndarray:
+        """Synchronously read back a verified copy of a device-resident Page."""
+        self._ensure_open()
+        manager = self._runtime.device_residency
+        if manager is None:
+            raise RuntimeError("no DevicePool is attached; call Runtime.attach_device_pool()")
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            with self._runtime._metadata_lock:
+                page_version = self._resolve_page_version(coordinate, snap)
+                return manager.readback(page_version)
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def evict_device_page(self, coordinate, snapshot=None) -> bool:
+        """Evict only the device cache replica; logical PageVersion data remains intact."""
+        self._ensure_open()
+        manager = self._runtime.device_residency
+        if manager is None:
+            raise RuntimeError("no DevicePool is attached; call Runtime.attach_device_pool()")
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            with self._runtime._metadata_lock:
+                page_version = self._resolve_page_version(coordinate, snap)
+                return manager.evict(page_version.page_version_id)
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def iter_pages(self, region: Region | None = None, snapshot=None):
+        """Yield (global Page intersection Region, payload) without assembling the matrix.
+
+        The yielded payload is a caller-owned copy. If no Snapshot is supplied,
+        this generator owns and closes one after exhaustion or explicit close.
+        """
+        self._ensure_open()
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            if snap.closed:
+                raise SnapshotClosed("Snapshot has been closed")
+            if snap.runtime_id != self._runtime.runtime_id:
+                raise SnapshotObjectMismatch("Snapshot belongs to another Runtime")
+            if snap.object_id != self.object_id:
+                raise SnapshotObjectMismatch("Snapshot belongs to another MemoryObject")
+
+            manifest = self._runtime.manifest_store.get_manifest(snap.manifest_id)
+            if manifest.object_id != self.object_id:
+                raise SnapshotObjectMismatch("Manifest belongs to another MemoryObject")
+            segment = self._runtime.manifest_store.get_segment(
+                manifest.segment_version_id
+            )
+            descriptor = segment.require_descriptor()
+            requested = Region.full(descriptor.shape) if region is None else region
+            if requested.rank != descriptor.rank:
+                raise ValueError("read Region rank does not match MatrixDescriptor")
+            requested.validate_within(descriptor.shape)
+
+            fragments = PageResolver.iter_resolve(
+                self.object_id, segment.segment_id, requested, descriptor
+            )
+            for fragment in fragments:
+                page_version_id = segment.page_map.require(fragment.page_key)
+                page_version = self._runtime.page_version_store.get(page_version_id)
+                if page_version.page_key != fragment.page_key:
+                    raise DataCorruption(
+                        f"PageMap key does not match PageVersion {page_version_id}"
+                    )
+                if page_version.dtype != descriptor.dtype:
+                    raise DataCorruption(
+                        f"PageVersion dtype {page_version.dtype} != descriptor dtype {descriptor.dtype}"
+                    )
+                expected_valid_region = descriptor.page_valid_region(
+                    fragment.page_key.coordinate
+                )
+                if page_version.valid_region != expected_valid_region:
+                    raise DataCorruption(
+                        f"PageVersion valid region mismatch for {page_version_id}"
+                    )
+                with self._runtime._lease_page_version(
+                    page_version, owner="iter_pages"
+                ) as lease:
+                    page_payload = lease.read()
+                    local = fragment.page_local_region
+                    slices = tuple(
+                        slice(start, stop)
+                        for start, stop in zip(local.starts, local.stops)
+                    )
+                    payload = np.array(
+                        page_payload[slices], copy=True, order="C"
+                    )
+                yield fragment.global_region, payload
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def read(self, region: Region | None = None, snapshot=None) -> np.ndarray:
+        self._ensure_open()
+        owns_snapshot = snapshot is None
+        snap = self.snapshot() if owns_snapshot else snapshot
+        try:
+            descriptor = self.descriptor(snapshot=snap)
+            requested = Region.full(descriptor.shape) if region is None else region
+            if requested.rank != descriptor.rank:
+                raise ValueError("read Region rank does not match MatrixDescriptor")
+            requested.validate_within(descriptor.shape)
+
+            if self._runtime.budget is not None:
+                from collections import OrderedDict
+
+                from .errors import ResourceBudgetExceeded
+                from .region_execution import read_into
+
+                scratch = max(1, min(64 << 10, self._runtime._host_window // 4))
+                if requested.size * descriptor.itemsize + scratch > self._runtime._host_window:
+                    raise ResourceBudgetExceeded("read exceeds the Host window; use smaller regions or iter_pages()")
+                output = np.empty(requested.shape, dtype=np.dtype(descriptor.dtype))
+                read_into(
+                    self, snap, descriptor, requested, output, OrderedDict(), scratch,
+                    verification=self._runtime.page_store.verification,
+                )
+                return output
+            output = np.empty(requested.shape, dtype=np.dtype(descriptor.dtype))
+            for global_region, payload in self.iter_pages(requested, snapshot=snap):
+                output_slices = tuple(
+                    slice(start - request_start, stop - request_start)
+                    for start, stop, request_start in zip(
+                        global_region.starts, global_region.stops, requested.starts
+                    )
+                )
+                output[output_slices] = payload
+            return output
+        finally:
+            if owns_snapshot:
+                snap.close()
+
+    def close(self):
+        self._closed = True
+
+    def __enter__(self):
+        self._ensure_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False

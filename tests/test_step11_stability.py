@@ -1,0 +1,134 @@
+import re
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from gmmr import LayoutDescriptor, MatrixDescriptor, Region, ResourceBudget, Runtime
+from gmmr.errors import ResourceBudgetExceeded
+from gmmr.metadata import PageKey, PageVersion
+from gmmr.storage import (
+    DiskStore,
+    HostStore,
+    PageCache,
+    content_checksum,
+)
+
+
+def descriptor(shape, page_shape, dtype="float32"):
+    rank = len(shape)
+    return MatrixDescriptor(
+        dtype=dtype,
+        shape=tuple(shape),
+        page_shape=tuple(page_shape),
+        layout=LayoutDescriptor("logical-c-order", tuple(range(rank)), 0),
+    )
+
+
+def page_version(page_version_id, payload):
+    array = np.ascontiguousarray(payload)
+    return PageVersion(
+        page_version_id=page_version_id,
+        page_key=PageKey("object", "segment", (0, 0)),
+        content_generation=0,
+        valid_region=Region((0, 0), array.shape),
+        dtype=array.dtype.name,
+        content_checksum=content_checksum(array),
+    )
+
+
+class PageCacheInvariantTests(unittest.TestCase):
+    def test_external_host_replica_is_not_served_by_cache(self):
+        host = HostStore()
+        cache = PageCache(host, 1024)
+        payload = np.arange(4, dtype=np.float32).reshape(2, 2)
+        version = page_version("pv-external", payload)
+        host.create_host_replica(version, payload)
+
+        self.assertIsNone(cache.read_if_resident(version))
+        self.assertEqual(cache.used_bytes, 0)
+
+    def test_insert_gives_up_when_everything_is_pinned(self):
+        host = HostStore()
+        cache = PageCache(host, 16)
+        cache.set_pin_checker(lambda _page_version_id: True)
+        first = page_version("pv-first", np.zeros((2, 2), dtype=np.float32))
+        second = page_version("pv-second", np.zeros((2, 2), dtype=np.float32))
+
+        self.assertIsNotNone(cache.insert(first, np.zeros((2, 2), dtype=np.float32)))
+        self.assertIsNone(cache.insert(second, np.zeros((2, 2), dtype=np.float32)))
+        self.assertLessEqual(cache.used_bytes, cache.capacity_bytes)
+
+
+class DiskCapacityTests(unittest.TestCase):
+    def test_disk_replica_respects_storage_capacity(self):
+        store = DiskStore(capacity_bytes=16)
+        first = page_version("pv-disk-1", np.zeros((2, 2), dtype=np.float32))
+        store.create_disk_replica(first, np.zeros((2, 2), dtype=np.float32))
+        second = page_version("pv-disk-2", np.zeros((2, 2), dtype=np.float32))
+
+        with self.assertRaises(ResourceBudgetExceeded):
+            store.create_disk_replica(second, np.zeros((2, 2), dtype=np.float32))
+        store.close()
+
+    def test_disk_capacity_is_released_after_discard(self):
+        store = DiskStore(capacity_bytes=16)
+        first = page_version("pv-disk-3", np.zeros((2, 2), dtype=np.float32))
+        store.create_disk_replica(first, np.zeros((2, 2), dtype=np.float32))
+        store.discard_page_version(first.page_version_id)
+
+        second = page_version("pv-disk-4", np.zeros((2, 2), dtype=np.float32))
+        store.create_disk_replica(second, np.zeros((2, 2), dtype=np.float32))
+        store.close()
+
+
+class MetadataBudgetTests(unittest.TestCase):
+    def test_metadata_budget_counts_each_identity_once(self):
+        source = np.arange(16, dtype=np.float32).reshape(4, 4)
+        # 4 PageVersions + 1 Manifest + 1 SegmentVersion + 1 ObjectRecord = 7.
+        # The preflight reserves 2 * page_count + 4 = 12 entries.
+        budget = ResourceBudget(cached_metadata_entries=12)
+        runtime = Runtime.open(device="cpu", budget=budget)
+        try:
+            handle = runtime.create_matrix(descriptor((4, 4), (2, 2)), source)
+            self.assertEqual(handle.descriptor().shape, (4, 4))
+            # 4 PageVersions + 2 Manifests (empty + published) + 2 Segments + 1 Object.
+            self.assertEqual(runtime._metadata_entry_count(), 9)
+            with self.assertRaises(ResourceBudgetExceeded):
+                runtime.create_matrix(descriptor((4, 4), (2, 2)), source)
+        finally:
+            runtime.close()
+
+
+class StagingAccountingTests(unittest.TestCase):
+    def test_staging_disk_bytes_includes_intermediate_extents(self):
+        runtime = Runtime.open(device="cpu")
+        try:
+            handle = runtime.create_matrix(
+                descriptor((4, 4), (2, 2)), np.zeros((4, 4), dtype=np.float32)
+            )
+            transaction = handle.begin_transaction()
+            region = Region((0, 0), (2, 2))
+            transaction.write(region, np.ones((2, 2), dtype=np.float32))
+            transaction.write(region, np.full((2, 2), 2, dtype=np.float32))
+
+            self.assertEqual(transaction.staging_max_page_buffer_bytes, 16)
+            self.assertGreaterEqual(transaction.staging_disk_bytes, 32)
+            transaction.rollback()
+        finally:
+            runtime.close()
+
+
+class SilentFailureTests(unittest.TestCase):
+    def test_library_has_no_silently_swallowed_exceptions(self):
+        package = Path(__file__).resolve().parent.parent / "gmmr"
+        offenders = []
+        for path in sorted(package.glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            if re.search(r"except Exception:\s*\n\s*pass\b", text):
+                offenders.append(path.name)
+        self.assertEqual(offenders, [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
