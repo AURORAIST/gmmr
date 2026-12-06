@@ -14,6 +14,8 @@ SHAPES = {0: (1, 2, 3, 4), 3: (1, 1, 2, 5)}
 
 class FakeExternalBackend:
     def __init__(self):
+        self.pages = object()
+        self.contract = object()
         self.objects = {}
         self.versions = {}
         self.create = Mock(side_effect=self._create)
