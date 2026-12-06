@@ -1,11 +1,11 @@
-# GMMR v2.0.0 — Generic Matrix Memory Runtime
+# GMMR v2.0.1 — Generic Matrix Memory Runtime
 
 GMMR is an algorithm-independent management/runtime layer for matrix-shaped
 memory state. It separates logical matrix and Page semantics from physical
 Host/HBM storage, immutable versions, transactions, residency and bounded GPU
 execution.
 
-**Version:** 2.0.0 · **License:** Apache-2.0 · [English](README.en.md) ·
+**Version:** 2.0.1 · **License:** Apache-2.0 · [English](README.en.md) ·
 [Specification](docs/spec/v2.0/GMMR_Specification_v2.0.md) ·
 [Roadmap](docs/ROADMAP.md)
 
@@ -189,7 +189,7 @@ unaccounted full-tile GPU temporaries invalidate the bounded-pool guarantee.
 | 路径 | 是什么 | 谁需要看 |
 |---|---|---|
 | `gmmr/` | 库本体（运行时、存储、事务、流式执行、持久化、适配器 SPI） | 用户、贡献者 |
-| `tests/` | 单一测试目录：按 `gmmr` 分层（`core/`、`storage/`、`execution/`、`device/`、`adapters/`），每层 `test_*.py` 断言 + `examples/` 可运行示例；根目录 3 个跨层用例。共 329 个用例（1 个按平台跳过） | 贡献者、新用户 |
+| `tests/` | 单一测试目录：按 `gmmr` 分层（`core/`、`storage/`、`execution/`、`device/`、`adapters/`），每层 `test_*.py` 断言 + `examples/` 可运行示例；根目录 3 个跨层用例。共 334 个用例（1 个按平台跳过） | 贡献者、新用户 |
 | `benchmarks/` | `python -m benchmarks`（scan/map/reduce）+ `standalone_e2e`（大矩阵端到端）+ `effectiveness`（峰值内存 vs numpy/memmap 基线）与结果 JSON | 评估者、论文实验 |
 | `docs/` | 全部对外文档，见下表 | 所有人 |
 | `.github/workflows/ci.yml` | 测试矩阵（2 OS × Python 3.10–3.13）+ lint + docs + build + smoke | 维护者 |

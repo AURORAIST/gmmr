@@ -1,7 +1,7 @@
 # GMMR Specification v2.0（契约层）
 
 **状态：** Frozen。2.0.0 发布后 Stable 面只增不改不删。
-**适用实现：** `gmmr` 2.0.0
+**适用实现：** `gmmr` 2.0.x
 **规范用语：** **必须**（MUST）、**应当**（SHOULD）、**可以**（MAY）、**不得**（MUST NOT），按 RFC 2119 解释。
 **文档层级：** 本文件是 L1 契约层，只定义跨里程碑稳定的合同。具体算法、数据结构选型和分步实施写在 `docs/ROADMAP.md` 对应的里程碑设计里。
 
@@ -595,6 +595,10 @@ DEFERRED：仍有活跃 lease 或 Event；记录 reclaim_callback，最后一次
 - `registry()` 返回已安装适配器清单（`AdapterInfo`）。
 - 发布门槛：适配器必须通过 `python -m gmmr.adapters.conformance --adapter <name>` 的 10 项检查（description、read_write、map、reduce、decomposition、update_modes、snapshot_stability、budget、failure_rollback、no_hidden_allocations）。
 - 仓库内保留纯 NumPy 的 `ReferenceAdapter` 保证套件本身可用；真实 MemT 适配器独立发行（`gmmr_memt`），其数值对照与 4 GiB / 1 GiB 端到端记录由该发行版负责。
+
+### 14.3 2.0 实现范围（明确未接线部分）
+
+四个声明对象、入口点发现与 10 项 conformance 已在 2.0 落地；但 `Runtime.map()` / `Runtime.reduce()` 的入口是 `StreamingOperation`，**不会**读取 `OperatorDescriptor`/`DecompositionPolicy` 自动生成执行计划。适配器当前是"描述 + 验收"层，声明到执行器的自动接线不属于 2.0 的 Stable 承诺。
 
 ---
 

@@ -1,5 +1,45 @@
 # GMMR Change Log
 
+## v2.0.1 — durability, GC and group-commit correctness
+
+No public names changed; the frozen v2.0 surface is untouched.
+
+- **Durable commit protocol.** A commit now re-checks its transaction baseline
+  under the commit lock before anything reaches the journal, journals the Root
+  record before publishing the in-memory root, and fails closed (instead of
+  deleting candidate Pages) if a journaled root cannot be published. A losing
+  concurrent transaction no longer leaves a Root record that recovery would
+  replay as committed.
+- **Recovery.** A damaged journal tail is truncated to the last valid byte
+  offset, flushed and fsynced per configuration; truncation failure refuses
+  further writes instead of appending behind the damaged bytes. `state.json` is
+  classified as absent / valid / corrupted / unsupported-version instead of
+  collapsing every failure to "absent", so a damaged checkpoint can no longer
+  reopen as an empty Runtime. A journal whose first replayed record does not
+  continue the checkpoint sequence refuses to open.
+- **GC and compaction.** PageVersion deletion is preceded by a journaled `drop`
+  record; pack compaction journals the new Page locations after the replacement
+  pack is durable and before the source pack is removed; sealed packs are now
+  fsynced (previously only open writers were covered by the data fsync).
+- **Root operations.** `delete_matrix()`, `begin_group()` and
+  `GroupHandle.delete()` journal before mutating memory, so a failed append can
+  no longer disagree with the post-restart state.
+- **Groups.** `GroupSnapshot.snapshot_for()` exposes the frozen member Snapshot
+  for reading; staged transactions are detached before post-publish work, so a
+  checkpoint failure can no longer let `rollback()` delete published data;
+  `GroupRecord.members` is a read-only mapping.
+- **Device allocation.** `DevicePool` uses best-fit instead of first-fit, so a
+  small request no longer consumes the largest free range and starves a later
+  larger allocation.
+- **Execution.** Repeated dependency-free maps alternate their scan direction,
+  so each pass starts on the Pages the previous pass left resident (8 → 2
+  uploads in the 8-Page / 6-cache-Page case). Halo, previous-output and
+  reduction order are unchanged.
+- **Adapter conformance.** `failure_rollback` additionally checks PageVersion,
+  Manifest and pending-PageVersion leaks; `no_hidden_allocations` also bounds
+  peak device bytes instead of only the steady state.
+- 31 new tests (334 total, 1 platform-skipped).
+
 ## v2.0.0 — API freeze
 
 - Added `docs/api_surface_v2.0.txt`: the frozen public surface (79 `gmmr`
