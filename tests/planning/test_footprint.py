@@ -59,6 +59,7 @@ class VABPFootprintTests(unittest.TestCase):
                 with handle.begin_transaction() as transaction:
                     transaction.overwrite(data + 10)
 
+                runtime.collect_garbage()
                 updated = BatchSpec((
                     TaskSpec("read-new", "reduce", (handle,), SumReducer()),
                 ))
@@ -117,6 +118,10 @@ class VABPFootprintTests(unittest.TestCase):
                     read_mode="after_dependencies",
                 ),
             ))
+            self.assertEqual(
+                VABPPlanner().plan(batch).order,
+                ("writer", "read-after-write"),
+            )
             with BatchBindings(runtime, batch) as bindings:
                 footprint = bindings.footprint_for("read-after-write")
                 self.assertTrue(footprint.deferred)
