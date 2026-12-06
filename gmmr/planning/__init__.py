@@ -1,5 +1,11 @@
 """Experimental batch planning layer. Not part of the Stable public API."""
 
+from .executor import (
+    BatchExecutionError,
+    BatchExecutionResult,
+    VABPExecutor,
+    execute_batch,
+)
 from .footprint import (
     BatchBindings,
     ObjectReadFootprint,
@@ -12,12 +18,16 @@ from .vabp import PlanReport, VABPPlanner
 
 __all__ = [
     "BatchBindings",
+    "BatchExecutionError",
+    "BatchExecutionResult",
     "BatchSpec",
     "ObjectReadFootprint",
     "PageVersionFootprint",
     "PlanReport",
     "TaskFootprint",
     "TaskSpec",
+    "VABPExecutor",
     "VABPPlanner",
     "VersionAwareCostModel",
+    "execute_batch",
 ]
