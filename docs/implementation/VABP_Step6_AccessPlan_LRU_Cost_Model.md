@@ -51,6 +51,6 @@ The transient output buffer leaves room for three cached input Pages. The second
 
 Repository CI passed on Ubuntu and Windows, Python 3.10–3.13. The Ubuntu Python 3.12 run completed **347 tests, 2 skipped, 0 failures**. Lint, documentation, package build, and smoke checks passed.
 
-## 6. Next step
+## 6. Follow-on
 
-The next research question is whether this cost model improves ordering on realistic multi-object batches, especially when object sizes differ and dependencies constrain the ready set. Before adding new heuristics, compare the planner's estimate with measured GMMR upload bytes and document where the approximation diverges.
+The interleaved multi-object workload is recorded in [VABP Step 7](VABP_Step7_Interleaved_Workload_Evidence.md). It demonstrates one case where task reordering halves actual Page uploads. The next step is to connect VABP to a concrete memory adapter/workload and determine whether real task graphs expose enough PageVersion reuse to justify enabling it by default.
