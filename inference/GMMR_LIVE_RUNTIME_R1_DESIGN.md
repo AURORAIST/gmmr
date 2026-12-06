@@ -249,16 +249,23 @@ The first numerical conformance test should compare the GMMR-backed reference bi
 - Add slot lifecycle/version delegation without allocating MemT PagePools.
 - Add a minimal backend conformance test.
 
-**R1b — GMMR slot store and step**
+**R1b — Decouple logical StateRecord lifecycle from GPU residency**
+- Add an explicit external slot binding to `StateRecord`; do not pretend a GMMR object is a GPU-resident copy.
+- Update `StateStorage`, `StateRegistry`, and `StateReclaimer` so create/clone/reset/release operate on external slots with the same generation and retryable-cleanup guarantees.
+- Keep `gpu_slot` and `host_slot` semantics unchanged for the existing backends.
+- Bypass `MemoryResidencyManager` for external states; GMMR Snapshot pins and step ownership become the payload-lifetime authority.
+- Add lifecycle tests before introducing GMMR transactions.
+
+**R1c — GMMR slot store and step**
 - Implement flattened layer/head mapping.
 - Implement GMMR MemoryObject lifecycle, Snapshot readers, candidate Transactions, region reads/writes, and deterministic cleanup.
 - Add focused unit tests for Snapshot pinning, copy-on-first-Commit, multiple candidate generations, and abort.
 
-**R1c — MemT adapter binding**
+**R1d — MemT adapter binding**
 - Add `reference_only` binding support to `MemTMatrixAdapter`.
 - Preserve the existing `block.packed()` computation and all output semantics.
 
-**R1d — MemoryRuntime opt-in**
+**R1e — MemoryRuntime opt-in**
 - Inject the GMMR backend at the current `MatrixPoolBridge` construction point.
 - Keep the existing path as the default.
 - Add one end-to-end CPU MemoryRuntime test with WorkerSessions and receipt publication.
