@@ -194,13 +194,28 @@ class PagedStatePool(StatePool):
         if self._slots._allocated or self.matrix_delegate is not None:
             raise RuntimeError("External backend installation must precede state allocation")
         required = (
-            "create", "drop", "collect", "set_version", "write",
-            "copy", "bundle", "step",
+            "create",
+            "drop",
+            "collect",
+            "set_version",
+            "write",
+            "copy",
+            "bundle",
+            "step",
         )
-        missing = [name for name in required if not callable(getattr(backend, name, None))]
-        if missing:
+        missing_methods = [
+            name
+            for name in required
+            if not callable(getattr(backend, name, None))
+        ]
+        missing_attributes = [
+            name for name in ("pages", "contract") if not hasattr(backend, name)
+        ]
+        if missing_methods or missing_attributes:
+            missing = (*missing_methods, *missing_attributes)
             raise TypeError(
-                "External backend is missing required methods: " + ", ".join(missing)
+                "External backend does not satisfy MemoryStatePool; missing: "
+                + ", ".join(missing)
             )
         self.matrix_delegate = backend
 
