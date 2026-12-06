@@ -210,6 +210,42 @@ class VABPBatchExecutorTests(unittest.TestCase):
                 ("adapter-affine",),
             )
 
+    def test_vabp_reorders_interleaved_reads_to_reduce_actual_uploads(self):
+        budget = ResourceBudget(
+            device_bytes=64,
+            host_payload_bytes=65_536,
+            pinned_bytes=0,
+            storage_bytes=1 << 20,
+            cached_metadata_entries=1024,
+        )
+        data_a = np.arange(16, dtype=np.float32).reshape(4, 4)
+        data_b = data_a + 100
+
+        with Runtime.open(device="cpu", budget=budget) as runtime:
+            matrix_a = runtime.create_matrix(descriptor(), data_a)
+            matrix_b = runtime.create_matrix(descriptor(), data_b)
+            batch = BatchSpec((
+                TaskSpec("a1", "reduce", (matrix_a,), SumReducer()),
+                TaskSpec("b1", "reduce", (matrix_b,), SumReducer()),
+                TaskSpec("a2", "reduce", (matrix_a,), SumReducer()),
+                TaskSpec("b2", "reduce", (matrix_b,), SumReducer()),
+            ))
+
+            result = execute_batch(runtime, batch)
+
+            self.assertEqual(result.plan.order, ("a1", "a2", "b1", "b2"))
+            self.assertEqual(result.plan.estimated_transfer_bytes, 128)
+            self.assertEqual(runtime.device_residency.stats().upload_count, 8)
+
+        # The declaration-order baseline alternates A/B/A/B. With a four-Page
+        # cache, each switch evicts the previous matrix and forces a full reload.
+        with Runtime.open(device="cpu", budget=budget) as baseline:
+            matrix_a = baseline.create_matrix(descriptor(), data_a)
+            matrix_b = baseline.create_matrix(descriptor(), data_b)
+            for handle in (matrix_a, matrix_b, matrix_a, matrix_b):
+                baseline.reduce(handle)
+            self.assertEqual(baseline.device_residency.stats().upload_count, 16)
+
     def test_access_plan_lru_estimate_matches_streaming_page_evictions(self):
         budget = ResourceBudget(
             device_bytes=64,
