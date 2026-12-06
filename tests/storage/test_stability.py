@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from gmmr import LayoutDescriptor, MatrixDescriptor, Region, ResourceBudget, Runtime
-from gmmr.errors import ResourceBudgetExceeded
+from gmmr.errors import DataCorruption, ResourceBudgetExceeded
 from gmmr.core.metadata import PageKey, PageVersion
 from gmmr.storage.storage import (
     DiskStore,
@@ -58,6 +58,21 @@ class PageCacheInvariantTests(unittest.TestCase):
         self.assertIsNotNone(cache.insert(first, np.zeros((2, 2), dtype=np.float32)))
         self.assertIsNone(cache.insert(second, np.zeros((2, 2), dtype=np.float32)))
         self.assertLessEqual(cache.used_bytes, cache.capacity_bytes)
+
+    def test_trusted_insert_skips_rehash_while_untrusted_still_verifies(self):
+        host = HostStore()
+        cache = PageCache(host, 1024)
+        payload = np.zeros((2, 2), dtype=np.float32)
+        version = page_version("pv-trusted", payload)
+        corrupted = np.ones((2, 2), dtype=np.float32)
+
+        with self.assertRaises(DataCorruption):
+            cache.insert(version, corrupted)
+        self.assertEqual(cache.resident_page_count, 0)
+
+        replica = cache.insert(version, corrupted, trusted=True)
+        self.assertIsNotNone(replica)
+        self.assertEqual(cache.resident_page_count, 1)
 
 
 class DiskCapacityTests(unittest.TestCase):

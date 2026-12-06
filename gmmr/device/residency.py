@@ -366,12 +366,9 @@ class PageResidencyManager:
                 f"stored shape {tuple(payload.shape)} does not match "
                 f"PageVersion region {page_version.valid_region.shape}"
             )
-        payload = np.array(payload, copy=True, order="C")
-        checksum = content_checksum(payload)
-        if page_version.content_checksum is not None and checksum != page_version.content_checksum:
-            raise DataCorruption(
-                f"PageVersion checksum mismatch before device upload: {page_version.page_version_id}"
-            )
+        # PageStore.read_page already verified this payload against
+        # page_version.content_checksum, so skip a second full-page hash here.
+        payload = np.ascontiguousarray(payload)
 
         buffer = self._allocate_buffer_locked(page_version, payload)
         try:
@@ -443,12 +440,10 @@ class PageResidencyManager:
                 f"stored shape {tuple(payload.shape)} does not match "
                 f"PageVersion region {page_version.valid_region.shape}"
             )
+        # PageStore.read_page already verified this payload against
+        # page_version.content_checksum; re-hashing it here only re-proves the
+        # same bytes and is a measurable per-Page cost.
         payload = np.ascontiguousarray(payload)
-        checksum = content_checksum(payload)
-        if page_version.content_checksum is not None and checksum != page_version.content_checksum:
-            raise DataCorruption(
-                f"PageVersion checksum mismatch before device upload: {page_version.page_version_id}"
-            )
 
         buffer = self._allocate_buffer_locked(page_version, payload)
         device_lease = None

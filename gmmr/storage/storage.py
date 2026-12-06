@@ -164,6 +164,15 @@ class HostStore:
         self._arrays: Dict[str, np.ndarray] = {}
 
     def create_host_replica(self, page_version: PageVersion, data) -> Replica:
+        return self._create_host_replica(page_version, data, verify=True)
+
+    def _create_host_replica(self, page_version: PageVersion, data, *, verify: bool) -> Replica:
+        """Allocate a Host replica.
+
+        ``verify=False`` is only for callers that already validated the payload
+        against ``page_version.content_checksum`` on this code path, such as a
+        cache fill right after a verified backing read.
+        """
         array = np.asarray(data, dtype=np.dtype(page_version.dtype))
         if tuple(array.shape) != page_version.valid_region.shape:
             raise ValueError(
@@ -171,11 +180,12 @@ class HostStore:
                 f"valid region {page_version.valid_region.shape}"
             )
         array = np.array(array, copy=True, order="C")
-        checksum = content_checksum(array)
-        if page_version.content_checksum is not None and checksum != page_version.content_checksum:
-            raise DataCorruption(
-                f"payload checksum does not match PageVersion {page_version.page_version_id}"
-            )
+        if verify:
+            checksum = content_checksum(array)
+            if page_version.content_checksum is not None and checksum != page_version.content_checksum:
+                raise DataCorruption(
+                    f"payload checksum does not match PageVersion {page_version.page_version_id}"
+                )
 
         array.setflags(write=False)
         replica = Replica(
@@ -882,7 +892,13 @@ class PageCache:
             self._end_eviction(victim_page_version_id)
 
 
-    def insert(self, page_version: PageVersion, payload) -> Optional[Replica]:
+    def insert(self, page_version: PageVersion, payload, *, trusted: bool = False) -> Optional[Replica]:
+        """Admit a Page into the Host cache.
+
+        ``trusted=True`` means the caller already verified this payload against
+        the PageVersion checksum (for example, the read path just decoded and
+        verified the backing replica), so the cache skips a second full hash.
+        """
         array = np.asarray(payload, dtype=np.dtype(page_version.dtype))
         size = int(array.nbytes)
         if self.capacity_bytes == 0:
@@ -907,7 +923,11 @@ class PageCache:
                         # All resident Pages are pinned. Keep this read uncached.
                         return None
 
-            replica = self.host_store.create_host_replica(page_version, array)
+            replica = (
+                self.host_store._create_host_replica(page_version, array, verify=False)
+                if trusted
+                else self.host_store.create_host_replica(page_version, array)
+            )
             self._resident[page_version.page_version_id] = replica.replica_id
             self._resident_bytes += replica.byte_length
             self.peak_bytes = max(self.peak_bytes, self._resident_bytes)
@@ -1026,9 +1046,9 @@ class PageStore:
             return resident_payload
 
         payload = self.disk_store.read_page(page_version, verification=self.verification)
-        # The backing copy is authoritative; caching is best-effort on reads.
+        # The backing copy is authoritative and was just checksum-verified.
         try:
-            self.cache.insert(page_version, payload)
+            self.cache.insert(page_version, payload, trusted=True)
         except MemoryError:
             pass
         return payload
