@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+from math import prod
 from types import MappingProxyType
 
+import numpy as np
+
 from ..core.managed import execute_map, execute_reduce
+from ..execution.streaming import TileAccess
 from .footprint import BatchBindings, VersionAwareCostModel
 from .task import BatchSpec
 from .vabp import PlanReport, VABPPlanner
@@ -45,6 +49,17 @@ class BatchExecutionError(RuntimeError):
         )
 
 
+class _ProfiledOperation:
+    """Attach adapter-declared workspace without replacing operator behavior."""
+
+    def __init__(self, operation, workspace_bytes):
+        self._operation = operation
+        self.workspace_bytes = workspace_bytes
+
+    def __getattr__(self, name):
+        return getattr(self._operation, name)
+
+
 class VABPExecutor:
     """Execute a dependency-constrained batch serially through GMMR.
 
@@ -73,6 +88,63 @@ class VABPExecutor:
                             f"to {destination_id!r}; use read_mode='after_dependencies'"
                         )
                 prior_writers.add(destination_id)
+
+    def _build_operation(self, task, source_snapshots):
+        operation = task.build_operation()
+        descriptor = task.operator_descriptor
+        if descriptor is None:
+            return operation
+
+        adapter_memory = task.adapter_contract.describe(task.sources[0])
+        source_descriptor = task.sources[0].descriptor(source_snapshots[0])
+        tile_shape = tuple(
+            descriptor.decomposition.tile_shape(adapter_memory, self.runtime.budget)
+        )
+        if len(tile_shape) != source_descriptor.rank or any(
+            not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0
+            for dim in tile_shape
+        ):
+            raise ValueError("adapter decomposition returned an invalid Tile shape")
+        if tile_shape != source_descriptor.page_shape:
+            raise ValueError(
+                f"adapter operator {descriptor.name!r} selected Tile shape {tile_shape}, "
+                f"but this VABP executor currently requires complete logical Pages "
+                f"{source_descriptor.page_shape}"
+            )
+
+        tile_elements = prod(
+            min(dim, tile) for dim, tile in zip(source_descriptor.shape, tile_shape)
+        )
+        tile_bytes = tile_elements * source_descriptor.itemsize
+        if tile_bytes > descriptor.resource.max_tile_bytes:
+            raise ValueError(
+                f"adapter operator {descriptor.name!r} Page Tile requires {tile_bytes} "
+                f"bytes, exceeding its declared max_tile_bytes "
+                f"{descriptor.resource.max_tile_bytes}"
+            )
+
+        coordinate = (0,) * source_descriptor.rank
+        region = source_descriptor.page_valid_region(coordinate)
+        sample_tile = TileAccess(
+            coordinate=coordinate,
+            region=region,
+            input_bytes=tuple(
+                tile_elements * handle.descriptor(snapshot).itemsize
+                for handle, snapshot in zip(task.sources, source_snapshots)
+            ),
+            output_bytes=(
+                0 if task.kind == "reduce" else tile_elements * source_descriptor.itemsize
+            ),
+        )
+        dependencies = descriptor.decomposition.dependencies(sample_tile)
+        if dependencies:
+            raise ValueError(
+                f"adapter operator {descriptor.name!r} declares Tile dependencies; "
+                "VABP adapter execution currently supports dependency-free Page Tiles"
+            )
+
+        workspace_bytes = descriptor.resource.workspace_for(tile_shape)
+        return _ProfiledOperation(operation, workspace_bytes)
 
     def _source_snapshots(self, task, bindings, stack):
         if task.read_mode == "batch_snapshot":
@@ -137,13 +209,14 @@ class VABPExecutor:
                             source_snapshots = self._source_snapshots(
                                 task, bindings, stack
                             )
+                            operation = self._build_operation(task, source_snapshots)
                             if task.kind == "map":
                                 destination_snapshot = self._destination_snapshot(
                                     task, source_snapshots, stack
                                 )
                                 result = execute_map(
                                     self.runtime,
-                                    task.operation,
+                                    operation,
                                     task.sources,
                                     task.destination,
                                     None,
@@ -156,7 +229,7 @@ class VABPExecutor:
                                 result = execute_reduce(
                                     self.runtime,
                                     task.sources[0],
-                                    task.operation,
+                                    operation,
                                     bound_snapshot=source_snapshots[0],
                                 )
                         results[task_id] = result
