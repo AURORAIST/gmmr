@@ -70,6 +70,6 @@ Added an end-to-end ReferenceAdapter task that performs an affine update followe
 
 Repository CI on Ubuntu and Windows, Python 3.10–3.13, passed the 345-test suite with 2 environment-dependent skips. Lint, build, documentation, and smoke checks also passed.
 
-## 7. Next step
+## 7. Follow-on
 
-The next improvement should be a preflight execution-plan pass: derive each task's exact GMMR AccessPlan before the first task commits, so resource-infeasible batches fail before partial publication. Then use the plan's Tile/page sequence to refine the transfer-cost model. Do not add a new allocator or cache.
+The whole-batch AccessPlan preflight is implemented in [VABP Step 5](VABP_Step5_AccessPlan_Preflight.md). The next improvement is to use each admitted AccessPlan's Tile sequence to refine the transfer-cost model and account for residency capacity pressure and eviction. Do not add a new allocator or cache.
