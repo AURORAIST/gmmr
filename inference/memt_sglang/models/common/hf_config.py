@@ -4,6 +4,7 @@ from collections.abc import Mapping
 
 # Published HF model_type to serving/client family identifier.
 MODEL_TYPES = {
+    "memt_qwen2": "memt-qwen2-adapted",
     "memt_qwen3_5_moe": "memt-nano",
     "memt_deepseek_v4": "memt-flash",
     "memt_nemotron_h": "memt-pro",

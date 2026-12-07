@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from functools import cached_property
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
@@ -50,14 +51,29 @@ def load_chat_format(
     path = Path(path).resolve(strict=True)
     config = json.loads((path / "config.json").read_text())
     model = memt_model(config)
-    if model not in {"memt-nano", "memt-flash", "memt-pro"}:
+    if model not in {
+        "memt-nano",
+        "memt-flash",
+        "memt-pro",
+        "memt-qwen2-adapted",
+    }:
         raise ValueError("Expected a MemT-1.0-Nano, Flash or Pro model directory")
     if chat_encoding_spec not in {"auto", None, "dsv4"}:
         raise ValueError(f"Unsupported chat_encoding_spec: {chat_encoding_spec!r}")
-    if model in {"memt-nano", "memt-pro"}:
+    if model in {
+        "memt-nano",
+        "memt-pro",
+        "memt-qwen2-adapted",
+    }:
         if deepseek_encoder is not None or chat_encoding_spec == "dsv4":
             raise ValueError("DeepSeek encoding requires MemT-1.0-Flash")
-        format_type = NemotronChatFormat if model == "memt-pro" else QwenChatFormat
+        format_type = (
+            NemotronChatFormat
+            if model == "memt-pro"
+            else Qwen2AdaptedChatFormat
+            if model == "memt-qwen2-adapted"
+            else QwenChatFormat
+        )
         chat_format = format_type(
             tokenizer, model_config=config, chat_template_kwargs=chat_template_kwargs
         )
@@ -119,7 +135,10 @@ class ChatFormat:
             if eos is not None:
                 self.eos_token_ids = set(eos if isinstance(eos, list) else [eos])
 
-    @property
+    # Hashing the tokenizer and config costs hundreds of milliseconds, and the
+    # snapshot identity is read before every export and import. Neither input
+    # changes after construction, so the fingerprint is computed once.
+    @cached_property
     def identity(self):
         if self.model_config is None:
             raise ValueError("Memory snapshots require the model's HF config.json")
@@ -223,6 +242,12 @@ class QwenChatFormat(ChatFormat):
             chat_template_kwargs=chat_template_kwargs or {},
             model_config=model_config,
         )
+
+
+class Qwen2AdaptedChatFormat(QwenChatFormat):
+    """Same template behavior, separate codec identity for the disclosed adapter."""
+
+    encoding = "qwen2-text-raw-v1"
 
 
 class NemotronChatFormat(ChatFormat):

@@ -11,7 +11,10 @@ def snapshot_identity(config, tokenizer):
     """Match HF Session._state_identity without importing checkpoint model code."""
     fields = deepcopy(config if isinstance(config, dict) else config.to_dict())
     model = memt_model(fields)
-    if model == "memt-nano":
+    if model == "memt-qwen2-adapted":
+        backbone = fields["backbone_configs"]
+        codec = "qwen2-text-raw-v1"
+    elif model == "memt-nano":
         backbone = fields["backbone_configs"]
         codec = "qwen-text-raw-v1"
     elif model == "memt-pro":

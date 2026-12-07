@@ -50,6 +50,12 @@ DISALLOWED_SERVER_FLAGS = (
     "enable_hierarchical_cache",
 )
 MODEL_SERVER_VALUES = {
+    "memt-qwen2-adapted": {
+        "enable_dp_attention": (False,),
+        "dp_size": (1,),
+        "tp_size": (1,),
+        "kv_cache_dtype": ("auto", "bfloat16"),
+    },
     # Pro requires DP1 and FP32 Mamba SSM state; its memory integration has no
     # DP-attention path. Enforced before model load, like the Nano/Flash entries.
     "memt-pro": {
@@ -78,7 +84,9 @@ DETERMINISTIC_SERVER_VALUES = {
 def validate_model_config(config):
     """Return the MemT family and validated memory configuration."""
     model = memt_model(config)
-    if model == "memt-nano":
+    if model == "memt-qwen2-adapted":
+        from memt_sglang.models.qwen2.config import parse_memory_config
+    elif model == "memt-nano":
         from memt_sglang.models.qwen.config import parse_memory_config
     elif model == "memt-flash":
         from memt_sglang.models.deepseek.config import parse_memory_config
@@ -86,7 +94,8 @@ def validate_model_config(config):
         from memt_sglang.models.nemotron.config import parse_memory_config
     else:
         raise ValueError(
-            "Only MemT-1.0-Nano, MemT-1.0-Flash and MemT-1.0-Pro configs are supported"
+            "Only MemT-1.0-Nano, MemT-1.0-Flash, MemT-1.0-Pro and adapted Qwen "
+            "configs are supported"
         )
     return model, parse_memory_config(config)
 
@@ -134,6 +143,7 @@ def validate_server_args(
     chunk_tokens,
     model_path,
     runtime,
+    model_override=None,
     config_file=None,
     deterministic_communication=False,
     environment=None,
@@ -179,7 +189,12 @@ def validate_server_args(
         raise ValueError(f"max_prefill_tokens must be at least {minimum_prefill}")
     if Path(args.model_path).expanduser().resolve() != Path(model_path).resolve():
         raise ValueError("Engine model path differs from the validated config.json")
-    if json.loads(args.json_model_override_args) != {"memt_runtime": runtime}:
+    # The engine argv must carry exactly the override prepare() decided on: the
+    # validated runtime plus the registered model class, when there is one.
+    expected_override = (
+        {"memt_runtime": runtime} if model_override is None else model_override
+    )
+    if json.loads(args.json_model_override_args) != expected_override:
         raise ValueError("Engine overrides differ from the validated runtime config")
     environment = os.environ if environment is None else environment
     if model == "memt-pro":

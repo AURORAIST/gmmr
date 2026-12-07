@@ -193,6 +193,17 @@ def prepare(argv):
     options.flash_prefill_intent = None
     if model == "memt-flash":
         rest, graph, options.flash_prefill_intent = _flash_prefill_config(rest, graph)
+    # SGLang selects the model class from hf_config.architectures, but the MemT
+    # config class rewrites that field to the native backbone name. Naming the
+    # registered MemT class here keeps class resolution inside SGLang's registry
+    # instead of patching its resolver.
+    from memt_sglang.models.common.loader import MEMT_ARCHITECTURES
+
+    model_override = {"memt_runtime": runtime}
+    architecture = MEMT_ARCHITECTURES.get(config.get("model_type"))
+    if architecture is not None:
+        model_override["architectures"] = [architecture]
+    options.model_override = model_override
     engine = [
         "--model-path",
         str(path),
@@ -205,7 +216,7 @@ def prepare(argv):
         "--cuda-graph-config",
         json.dumps(graph),
         "--json-model-override-args",
-        json.dumps({"memt_runtime": runtime}),
+        json.dumps(model_override),
         *rest,
     ]
     strict_requested = (
@@ -390,7 +401,11 @@ def bootstrap(*, worker=True, replay_observer=None):
     """
     require_sglang()
     model = os.environ["MEMT_SGLANG_MODEL"]
-    if model == "memt-nano":
+    if model == "memt-qwen2-adapted":
+        from memt_sglang.models.qwen2.hf_config import register_qwen2_config
+
+        register_qwen2_config()
+    elif model == "memt-nano":
         from memt_sglang.models.qwen.hf_config import register_qwen_config
 
         register_qwen_config()
@@ -404,9 +419,6 @@ def bootstrap(*, worker=True, replay_observer=None):
         register_nemotron_config()
     else:
         raise ValueError("Invalid MemT worker model")
-    from memt_sglang.models.common.loader import install_model_loader
-
-    install_model_loader()
     if worker:
         from memt_sglang.runtime import graph_stats
 
@@ -537,6 +549,7 @@ def main(argv=None):
         chunk_tokens=identity["chunk_tokens"],
         model_path=Path(options.model_path).expanduser().resolve(),
         runtime=identity["memt_runtime"],
+        model_override=options.model_override,
         config_file=options.config,
         deterministic_communication=options.deterministic_communication,
     )
@@ -574,6 +587,7 @@ def main(argv=None):
         json.loads((model_path / "config.json").read_text()), tokenizer
     )
     identity["memory_encoding"] = {
+        "memt-qwen2-adapted": "qwen2-text-raw-v1",
         "memt-nano": "qwen-text-raw-v1",
         "memt-flash": "deepseek-v4-native-raw-v1",
         "memt-pro": "nemotron-text-raw-v1",
