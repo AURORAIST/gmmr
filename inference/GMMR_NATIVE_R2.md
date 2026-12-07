@@ -105,3 +105,33 @@ before a total memory-budget claim.
 
 Source implementation only; no measured CUDA overlap, numerical equivalence
 or production forward result. Existing R1 and R2c acceptance remains pending.
+
+
+## R2e.1 — managed compute scope and external admission
+
+Requires GMMR research/r2-device-candidate commit
+0f9344bd96e30cc47a138fef6db10c16c42fa41d or its descendants.
+
+Opt in with MemoryRuntime(..., gmmr_native=True,
+gmmr_compute_envelope=ExternalCudaEnvelope(reserved_limit_bytes=...,
+incremental_bytes=...)). Either synchronous or double-slot commit is
+supported. The envelope must be supplied by the caller; there is no guessed
+workspace value. It is a conservative additional PyTorch-reserved-memory
+declaration, not an allocator-enforced process or GPU limit.
+
+Before projection, the adapter resolves actual head coordinates and checks
+the state working-set estimate plus typed scratch in the same DevicePool.
+Read output assembly is a leased BF16 buffer, and DeepSeek reuses one BF16
+head conversion buffer across the layer on the same compute stream.
+Residual output must not retain borrowed arena storage. Each scope fences
+its stream before release; failure keeps its owner reachable through
+MemoryStep.close and prevents candidate publication.
+
+Projection, WY transforms, head operands, read kernels' internal outputs,
+normalization output, metadata and vendor-library workspace still allocate
+outside the managed pool. The caller's envelope includes their additional
+reservation, and allocator reservation is checked at entry/exit. This
+does not verify intermediate peak, non-PyTorch allocations or a true
+hard total HBM limit. No external allocator interception. Default R1/R2
+paths remain unchanged. Source implementation; CUDA equivalence and
+budget enforcement beyond the managed pool remain unverified.

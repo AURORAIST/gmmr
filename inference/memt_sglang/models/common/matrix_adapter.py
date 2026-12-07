@@ -443,13 +443,16 @@ class MemTMatrixAdapter:
             bindings.mark_written(self._keys)
         return result
 
-    def execute_gmmr_native(self, bindings, request, *, pipeline=False):
+    def execute_gmmr_native(self, bindings, request, *, pipeline=False, compute_envelope=None):
         """Explicit R2 native opt-in; never silently fall back to dense state."""
         try:
             self._verify_parameters()
             from memt_sglang.models.common.gmmr_forward import execute_native_forward
 
-            return execute_native_forward(self, bindings, request, pipeline=pipeline)
+            return execute_native_forward(
+                self, bindings, request, pipeline=pipeline,
+                compute_envelope=compute_envelope,
+            )
         except BaseException:
             bindings.fail()
             raise

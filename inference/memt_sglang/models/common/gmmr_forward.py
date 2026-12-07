@@ -5,6 +5,8 @@ and run the recurrence directly into the transaction-owned candidate.
 Only state input/output Pages are managed in this revision; other tensors
 are ordinary model workspace. Numerical conformance requires CUDA testing.
 """
+from contextlib import nullcontext
+
 import torch
 
 from memt_sglang.models.common.gmmr_head_scan import PreparedHead
@@ -72,7 +74,7 @@ def _prepare_qwen(adapter, hidden, commit, lengths):
     return read, prepared, output, v.dtype
 
 
-def _prepare_deepseek(adapter, hidden, commit, lengths):
+def _prepare_deepseek(adapter, hidden, commit, lengths, *, state_scratch=None):
     from memt_sglang.models.deepseek.ops.packed import packed_plan
     from memt_sglang.models.deepseek.ops.read import packed_snapshot_read, snapshot_read
 
@@ -90,6 +92,11 @@ def _prepare_deepseek(adapter, hidden, commit, lengths):
         # Existing DeepSeek reader converts FP32 state to BF16 for bmm.
         # This one-head temporary remains ordinary Torch workspace.
         query = _head(q, index)
+        if state_scratch is not None:
+            if query.dtype != torch.bfloat16:
+                raise ValueError("Managed DeepSeek read requires BF16 query")
+            state_scratch.copy_(state)
+            state = state_scratch
         state = state.view(1, 1, *state.shape)
         if commit:
             return snapshot_read(query, state, lengths, block.read_scale,
@@ -125,8 +132,58 @@ def _query_head(reader, matrix_id, callback, stream):
         step._native_query_leases.remove(lease)
 
 
+def _managed_scope(adapter, step, writer, descriptors, hidden, stream, pipeline, envelope, deepseek):
+    """Admit actual state tiles and named scratch before projection."""
+    import numpy as np
+
+    from gmmr.execution.compute_scope import DeviceComputeScope, ScratchSpec
+    from gmmr.execution.page_output_pipeline import admit_page_output_pipeline
+    from memt_sglang.runtime.matrix.gmmr_head_plan import build_head_commit_plan
+
+    backend = step.pool
+    rt = backend.runtime
+    heads = tuple(backend._heads[d.matrix_id] for d in descriptors)
+    if not heads:
+        raise ValueError("Managed memory layer has no heads")
+    coordinates = tuple((h.start // (h.rows * h.columns),) for h in heads)
+    alignment = rt.device_pool.alignment
+
+    if writer is None:
+        page_bytes = max(4 * h.rows * h.columns for h in heads)
+        if page_bytes > rt.device_residency.capacity_bytes:
+            raise MemoryError("Managed query head exceeds residency capacity")
+        page_working = page_bytes + max(alignment, 4) - 1
+    else:
+        source = step._source
+        plan = build_head_commit_plan(
+            backend, source, step._readers[source].snapshot, writer.target,
+            writer.transaction, workspace_for_head=lambda mid, shape: 0,
+        )
+        if pipeline:
+            page_working = admit_page_output_pipeline(
+                plan, coordinates=coordinates).pool_bytes
+        else:
+            page_working = 0
+            for coordinate in coordinates:
+                tile = plan.tile(coordinate)
+                pairs = [(p.byte_length, np.dtype(p.dtype).alignment)
+                         for p in tile.input_pages]
+                pairs += [(tile.output_bytes, np.dtype(plan.output.dtype).alignment),
+                          (tile.workspace_bytes, 1)]
+                page_working = max(page_working, sum(
+                    n + max(alignment, a) - 1 for n, a in pairs if n
+                ))
+    specs = [ScratchSpec("reads", "bfloat16",
+                         (1, len(hidden), len(descriptors), adapter._head_cols))]
+    if deepseek:
+        specs.append(ScratchSpec("read_state_bf16", "bfloat16",
+                                 (heads[0].rows, heads[0].columns)))
+    return DeviceComputeScope(rt, specs, page_working_bytes=page_working,
+                              stream=stream, external=envelope)
+
+
 @torch.no_grad()
-def execute_native_forward(adapter, bindings, request, *, pipeline=False):
+def execute_native_forward(adapter, bindings, request, *, pipeline=False, compute_envelope=None):
     from memt_sglang.models.qwen.layer import QwenMemoryBlock
     from memt_sglang.models.deepseek.layer import DeepSeekMemoryBlock
 
@@ -169,29 +226,59 @@ def execute_native_forward(adapter, bindings, request, *, pipeline=False):
         raise ValueError("Native GMMR model family is unsupported")
     stream = torch.cuda.current_stream(hidden.device)
     lengths = tuple(request.lengths)
-    read, prepared, finish, dtype = prepare(adapter, hidden, request.commit, lengths)
     descriptors = adapter.contract.matrices
-    reads = torch.empty((1, len(hidden), len(descriptors), adapter._head_cols),
-                        device=hidden.device, dtype=dtype)
-    def consume(index, state):
-        reads[:, :, index:index + 1, :].copy_(read(index, state))
-
-    if writer is not None and pipeline:
-        writer.write_native_heads(
-            (descriptor.matrix_id for descriptor in descriptors),
-            prepared, consume, stream=stream,
-        )
-    else:
-        for index, descriptor in enumerate(descriptors):
-            def consume_one(state):
-                consume(index, state)
-            if writer is not None:
-                writer.write_native_head(descriptor.matrix_id, prepared(index),
-                                         stream=stream, read_callback=consume_one)
+    deepseek = isinstance(block, DeepSeekMemoryBlock)
+    scope = None
+    if compute_envelope is not None:
+        scope = _managed_scope(adapter, step, writer, descriptors, hidden,
+                               stream, pipeline, compute_envelope, deepseek)
+        # Retain the owner before allocation, so a failed fence remains
+        # retryable through the existing MemoryStep cleanup.
+        step._compute_scopes.append(scope)
+    try:
+        with (nullcontext() if scope is None else scope):
+            if scope is not None and deepseek:
+                read, prepared, finish, dtype = prepare(
+                    adapter, hidden, request.commit, lengths,
+                    state_scratch=scope.view("read_state_bf16"),
+                )
             else:
-                _query_head(reader, descriptor.matrix_id, consume_one, stream)
-    residual = finish(reads)
-    if (residual.shape != (len(hidden), block.value_dim)
-            or residual.dtype != hidden.dtype or residual.device != hidden.device):
-        raise RuntimeError("Native memory output violates model contract")
-    return residual, None
+                read, prepared, finish, dtype = prepare(adapter, hidden, request.commit, lengths)
+            if scope is not None:
+                if dtype != torch.bfloat16:
+                    raise ValueError("Managed read assembly requires BF16 model output")
+                reads = scope.view("reads")
+            else:
+                reads = torch.empty((1, len(hidden), len(descriptors), adapter._head_cols),
+                                    device=hidden.device, dtype=dtype)
+
+            def consume(index, state):
+                reads[:, :, index:index + 1, :].copy_(read(index, state))
+
+            if writer is not None and pipeline:
+                writer.write_native_heads(
+                    (descriptor.matrix_id for descriptor in descriptors),
+                    prepared, consume, stream=stream,
+                )
+            else:
+                for index, descriptor in enumerate(descriptors):
+                    def consume_one(state):
+                        consume(index, state)
+                    if writer is not None:
+                        writer.write_native_head(descriptor.matrix_id, prepared(index),
+                                                 stream=stream, read_callback=consume_one)
+                    else:
+                        _query_head(reader, descriptor.matrix_id, consume_one, stream)
+            residual = finish(reads)
+            if (residual.shape != (len(hidden), block.value_dim)
+                    or residual.dtype != hidden.dtype or residual.device != hidden.device):
+                raise RuntimeError("Native memory output violates model contract")
+            # The residual belongs to the model, not the borrowed arena.
+            # Normalization normally allocates output; defensively detach
+            # any alias of the pool backing before releasing the arena.
+            if scope is not None and residual.untyped_storage().data_ptr() == reads.untyped_storage().data_ptr():
+                residual = residual.clone()
+        return residual, None
+    finally:
+        if scope is not None and step.pool.runtime._compute_scope is not scope:
+            step._compute_scopes.remove(scope)

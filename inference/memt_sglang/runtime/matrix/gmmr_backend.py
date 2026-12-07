@@ -349,6 +349,7 @@ class GMMRMemoryStep:
         self.pool, self.access, self.request_id = pool, access, request_id
         self._readers = {}
         self._native_query_leases = []
+        self._compute_scopes = []
         self._writer = None
         self._source = None
         self._closed = False
@@ -469,6 +470,16 @@ class GMMRMemoryStep:
         if self._native_query_leases:
             self._failed = True
             raise BaseExceptionGroup("Native query cleanup remains owned", errors)
+        for scope in tuple(self._compute_scopes):
+            try:
+                scope.close()
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._compute_scopes.remove(scope)
+        if self._compute_scopes:
+            self._failed = True
+            raise BaseExceptionGroup("Managed compute cleanup remains owned", errors)
         if self._writer is not None:
             try:
                 self._writer.transaction.__exit__(None, None, None)

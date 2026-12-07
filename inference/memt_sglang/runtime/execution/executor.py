@@ -44,6 +44,7 @@ class MemoryRuntime:
         gmmr_page_bytes=1 << 20,
         gmmr_native=False,
         gmmr_pipeline=False,
+        gmmr_compute_envelope=None,
     ):
         self.pool = pool
         if not isinstance(pool, PagedStatePool):
@@ -57,6 +58,12 @@ class MemoryRuntime:
             raise ValueError("GMMR pipeline requires explicit native execution")
         self.gmmr_native = gmmr_native
         self.gmmr_pipeline = gmmr_pipeline
+        if gmmr_compute_envelope is not None:
+            from gmmr.execution.compute_scope import ExternalCudaEnvelope
+
+            if not gmmr_native or not isinstance(gmmr_compute_envelope, ExternalCudaEnvelope):
+                raise ValueError("Managed compute requires native GMMR and an ExternalCudaEnvelope")
+        self.gmmr_compute_envelope = gmmr_compute_envelope
         if self.external_storage != (gmmr_runtime is not None):
             raise ValueError("External storage requires an explicit GMMR Runtime")
         if self.external_storage and any(
@@ -634,7 +641,10 @@ class MemoryRuntime:
             )
         bindings = self._matrix_step.bindings(read_slots, write_slots)
         if self.gmmr_native:
-            return adapter.execute_gmmr_native(bindings, request, pipeline=self.gmmr_pipeline)
+            return adapter.execute_gmmr_native(
+                bindings, request, pipeline=self.gmmr_pipeline,
+                compute_envelope=self.gmmr_compute_envelope,
+            )
         return adapter.execute(bindings, request)
 
     def _run_padded_query(self, layer, hidden, output, compute):
