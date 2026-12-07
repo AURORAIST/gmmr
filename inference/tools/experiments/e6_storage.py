@@ -2,6 +2,7 @@
 
 import argparse
 import statistics
+import time
 
 from .common import (
     DEFAULT_MODEL,
@@ -12,6 +13,17 @@ from .common import (
     write_result,
 )
 from .workloads import token_ids
+
+
+def _durable_size(path, *, deadline=1.0):
+    """File size after the deferred KV writer has landed, or 0 if absent."""
+    expiry = time.monotonic() + deadline
+    while True:
+        if path.is_file():
+            return path.stat().st_size
+        if time.monotonic() >= expiry:
+            return 0
+        time.sleep(0.01)
 
 
 def measure(client, server, length, session):
@@ -37,8 +49,8 @@ def measure(client, server, length, session):
         "mode": "kv_prefix",
         "length": length,
         "committed_tokens": tokens,
-        "memory_bytes": memory.stat().st_size if memory.is_file() else 0,
-        "kv_bytes": kv.stat().st_size if kv.is_file() else 0,
+        "memory_bytes": _durable_size(memory),
+        "kv_bytes": _durable_size(kv),
     }
 
 

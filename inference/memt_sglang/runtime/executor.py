@@ -24,10 +24,6 @@ class MemoryRuntime:
         self._layers: set[int] = set()
         self.worker_sessions = WorkerSessions(pool)
         self.kv_sessions = set()
-        # Session -> event of the KV copy a capacity eviction queued. Its native
-        # KV session stays open until that copy lands, so the record outlives a
-        # single control call.
-        self.kv_pending = {}
         self.metadata_cache = enabled("METADATA_CACHE")
         self.slot_read = enabled("SLOT_READ")
         self.padded_decode_query = enabled("PADDED_DECODE_QUERY")

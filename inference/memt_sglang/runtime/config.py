@@ -87,14 +87,16 @@ def prefetch_sessions():
 
 
 def kv_sync():
-    """Run the session KV copy inline (default) instead of on the writer thread.
+    """Run the session KV disk write inline instead of on the writer thread.
 
-    The deferred path remains available for measurement with
-    ``MEMT_KV_SYNC=0``, but it is not safe under session churn: it has
-    corrupted the KV allocator's free list in the E2 crossover workload.
-    The default is inline so an eviction cannot race an in-flight forward.
+    Only the safetensors write and its fsync can leave the scheduler thread.
+    The device-to-host capture and the native KV close always stay inline:
+    the capture reads rows the allocator is about to reuse, and the close must
+    free them on the thread that owns the allocator. Deferring the disk write
+    is therefore the default, and ``MEMT_KV_SYNC=1`` forces it inline for
+    measurement or when the caller needs the file durable before returning.
     """
-    raw = os.environ.get("MEMT_KV_SYNC", "1").strip().lower()
+    raw = os.environ.get("MEMT_KV_SYNC", "0").strip().lower()
     return raw not in ("", "0", "false", "no", "off")
 
 

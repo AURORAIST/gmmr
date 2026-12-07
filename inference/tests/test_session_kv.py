@@ -1,14 +1,16 @@
 """Session KV swap-out: the committed prefix survives an eviction."""
 
+import os
 import tempfile
 import threading
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 
-from memt_sglang.runtime.config import prefetch_sessions
+from memt_sglang.runtime.config import kv_sync, prefetch_sessions
 from memt_sglang.runtime.session_kv import capture, kv_path, restore, swap_out
 from memt_sglang.runtime.snapshots import defer_write, staged, wait_snapshot
 
@@ -266,8 +268,8 @@ class RoundTripTest(unittest.TestCase):
         cache, kvcache, scheduler = build()
         occupy(cache, kvcache, "s", [7, 3], committed=2)
         done = self.swap(scheduler, "s")
-        # The copy reads the live rows, so the release waits for it: that is the
-        # contract a capacity eviction relies on to keep ``close_kv`` honest.
+        # The disk write may run off the scheduler thread, but it must not beat
+        # the capture: release the rows only after the copy, as an eviction does.
         done.wait()
         cache.release_session("s")
         wait_snapshot(self.key)
@@ -327,6 +329,15 @@ class PathTest(unittest.TestCase):
             kv_path("/tmp/state", "session", 3),
             Path("/tmp/state/kv/rank-3/session.kv"),
         )
+
+
+class PolicyTest(unittest.TestCase):
+    def test_kv_disk_write_is_deferred_by_default(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MEMT_KV_SYNC", None)
+            self.assertFalse(kv_sync())
+        with mock.patch.dict(os.environ, {"MEMT_KV_SYNC": "1"}):
+            self.assertTrue(kv_sync())
 
 
 if __name__ == "__main__":

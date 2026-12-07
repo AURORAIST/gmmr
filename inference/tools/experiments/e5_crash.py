@@ -64,7 +64,13 @@ def scenario_persisted(args, spec, reference):
     server = Server(
         model=args.model,
         capacity=2,
-        env={"MEMT_PREFETCH_SESSIONS": "0", "MEMT_SNAPSHOT_RETENTION": "0"},
+        env={
+            "MEMT_PREFETCH_SESSIONS": "0",
+            "MEMT_SNAPSHOT_RETENTION": "0",
+            # This scenario kills the process right after a clean eviction, so
+            # the copy must be durable before ``evict`` returns.
+            "MEMT_KV_SYNC": "1",
+        },
         extra_args=["--random-seed", "42"],
     )
     try:

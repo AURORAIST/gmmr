@@ -5,6 +5,12 @@ token ids of the same lengths. MemT is measured with per-turn eviction so each
 round exercises a restore. The baseline sends the full history to a vanilla
 SGLang server with hierarchical KV cache enabled, which is the KV-centric
 serving path for the same-size base model.
+
+``--execution recommended`` (default) runs MemT with its documented CUDA-graph
+configuration. Vanilla SGLang already runs with graphs and overlap on, so
+comparing against MemT's conservative eager defaults mostly measures serving
+configuration, not the memory mechanism. ``--execution legacy`` reproduces
+that eager configuration for the appendix.
 """
 
 import argparse
@@ -21,6 +27,15 @@ from .common import (
 from .workloads import load_trace
 
 MEMT_ARMS = ("memory+kv", "memory")
+# The launcher's documented recommended execution: metadata cache, slot reads,
+# both CUDA-graph phases, and the memory decode graph with its companions.
+RECOMMENDED_EXECUTION = {
+    "MEMT_EXPERIMENT_METADATA_CACHE": "1",
+    "MEMT_EXPERIMENT_SLOT_READ": "1",
+    "MEMT_EXPERIMENT_PREFILL_GRAPH": "1",
+    "MEMT_EXPERIMENT_DECODE_GRAPH": "1",
+    "MEMT_EXPERIMENT_MEMORY_DECODE_GRAPH": "1",
+}
 
 
 def _summary(rows, arm):
@@ -40,7 +55,35 @@ def _summary(rows, arm):
     }
 
 
+def _phases(rows):
+    """Per-phase latency, so query time and per-turn session cost stay distinct."""
+    fields = (
+        ("create_ms", "create"),
+        ("acquire_ms", "acquire"),
+        ("latency_ms", "generate"),
+        ("release_ms", "release"),
+        ("evict_ms", "evict"),
+        ("turn_ms", "turn"),
+    )
+    summary = []
+    for arm in ("memory+kv", "memory", "vanilla-hicache"):
+        for field, label in fields:
+            values = [row[field] for row in rows if row["arm"] == arm and field in row]
+            if values:
+                summary.append(
+                    {
+                        "arm": arm,
+                        "phase": label,
+                        "p50_ms": statistics.median(values),
+                        "mean_ms": statistics.fmean(values),
+                    }
+                )
+    return summary
+
+
 def run_memt(client, specs, *, retain_kv, max_new_tokens):
+    import time
+
     arm = "memory+kv" if retain_kv else "memory"
     prefix = "memt-kv" if retain_kv else "memt-mem"
     rows = []
@@ -55,41 +98,57 @@ def run_memt(client, specs, *, retain_kv, max_new_tokens):
                 input_ids = history
             else:
                 input_ids = tokens
+            started = time.perf_counter()
             if not created:
                 status, body = create_with_retry(client, session, retain_kv=retain_kv)
                 if status != 200:
                     raise RuntimeError(f"create {session}: {status} {body}")
                 created = True
+            create_ms = (time.perf_counter() - started) * 1000.0
+            started = time.perf_counter()
             status, lease_body = acquire_with_retry(client, session)
+            acquire_ms = (time.perf_counter() - started) * 1000.0
             if status != 200:
                 raise RuntimeError(f"acquire {session}: {status} {lease_body}")
             lease = lease_body["lease"]
-            import time
 
             started = time.perf_counter()
             status, body = client.generate(
                 session, input_ids, lease=lease, max_new_tokens=max_new_tokens
             )
             latency_ms = (time.perf_counter() - started) * 1000.0
+            started = time.perf_counter()
             client.release(session, lease)
+            release_ms = (time.perf_counter() - started) * 1000.0
             if status != 200:
                 raise RuntimeError(f"generate {session}: {status} {body}")
             meta = body.get("meta_info") or {}
+            if retain_kv:
+                history.extend(body.get("output_ids") or [])
+            started = time.perf_counter()
+            status, body = client.evict(session)
+            evict_ms = (time.perf_counter() - started) * 1000.0
+            if status != 200:
+                raise RuntimeError(f"evict {session}: {status} {body}")
+            created = False
             rows.append(
                 {
                     "arm": arm,
                     "session": spec["source"],
                     "step": step_index,
                     "latency_ms": latency_ms,
+                    "create_ms": create_ms,
+                    "acquire_ms": acquire_ms,
+                    "release_ms": release_ms,
+                    "evict_ms": evict_ms,
+                    "turn_ms": create_ms
+                    + acquire_ms
+                    + latency_ms
+                    + release_ms
+                    + evict_ms,
                     "cached_tokens": meta.get("cached_tokens"),
                 }
             )
-            if retain_kv:
-                history.extend(body.get("output_ids") or [])
-            status, body = client.evict(session)
-            if status != 200:
-                raise RuntimeError(f"evict {session}: {status} {body}")
-            created = False
     return rows
 
 
@@ -115,6 +174,7 @@ def run_vanilla(client, specs, *, max_new_tokens):
                     "session": spec["source"],
                     "step": step_index,
                     "latency_ms": latency_ms,
+                    "turn_ms": latency_ms,
                     "cached_tokens": meta.get("cached_tokens"),
                 }
             )
@@ -133,6 +193,12 @@ def main(argv=None):
     parser.add_argument("--max-new-tokens", type=int, default=8)
     parser.add_argument("--capacity", type=int, default=2)
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument(
+        "--execution",
+        choices=("recommended", "legacy"),
+        default="recommended",
+        help="recommended CUDA graphs (default) or the legacy eager configuration",
+    )
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args(argv)
 
@@ -158,11 +224,14 @@ def main(argv=None):
         ],
         "arms": [],
     }
+    memt_env = {"MEMT_SNAPSHOT_RETENTION": "0"}
+    if args.execution == "recommended":
+        memt_env.update(RECOMMENDED_EXECUTION)
     memt = Server(
         model=args.model,
         port=args.port,
         capacity=args.capacity,
-        env={"MEMT_SNAPSHOT_RETENTION": "0"},
+        env=memt_env,
     )
     vanilla = Server(
         model=args.base_model,
@@ -198,10 +267,17 @@ def main(argv=None):
         for arm in ("memory+kv", "memory", "vanilla-hicache")
         if (summary := _summary(common_rows, arm)) is not None
     ]
+    # A forced eviction every round means the turn cost is create + query +
+    # evict, not the query alone. Reporting both keeps that distinction honest.
+    results["phases"] = _phases(common_rows)
     path = write_result("e8-trace-baseline", results)
     print_table(
         results["arms"],
         ["arm", "rounds", "mean_ms", "p50_ms", "p95_ms", "max_ms", "cached_tokens"],
+    )
+    print_table(
+        results["phases"],
+        ["arm", "phase", "p50_ms", "mean_ms"],
     )
     print(f"result: {path}")
     return 0

@@ -6,7 +6,6 @@ retain native handling. There is no new pickle message, socket or global flush.
 
 import asyncio
 import json
-import logging
 import os
 import time
 from uuid import uuid4
@@ -36,12 +35,11 @@ from memt_sglang.runtime.snapshots import (
     reclaim_snapshots,
     save_snapshot,
     snapshot_key,
+    staged,
     wait_snapshot,
 )
 
 PREFIX = "memt-control-v1:"
-
-logger = logging.getLogger(__name__)
 
 
 class ControlChannel:
@@ -94,10 +92,6 @@ class WorkerControl:
         self.sessions = self.runtime.worker_sessions
 
     def dispatch(self, envelope):
-        # Free the KV rows of evictions whose deferred copy has landed. Doing it
-        # here keeps every allocator call on the scheduler thread, and any
-        # control message is a fine moment: the rows stay valid while queued.
-        self._release_pending_kv()
         # Every control action counts as one touch; refresh LRU before dispatch.
         session = envelope.get("session")
         if session is not None:
@@ -141,15 +135,6 @@ class WorkerControl:
         session = envelope["session"]
         source = envelope.get("source")
         memory_read = envelope.get("memory_read", True)
-        # A capacity eviction of this id leaves its native KV session open until
-        # the queued copy lands. Re-creating the id must wait for that copy and
-        # release it first: otherwise ``open_kv`` collides with the session it
-        # is replacing, and a create without retain_kv would inherit stale rows.
-        pending_started = time.monotonic()
-        self._release_pending_kv(session, wait=True)
-        metrics.observe(
-            "create.pending_kv_ms", (time.monotonic() - pending_started) * 1000.0
-        )
         # The service owns the lease table, so it names the sessions a client is
         # still using; the worker's own idle check cannot see a lease handed out
         # but not yet used.
@@ -245,11 +230,15 @@ class WorkerControl:
         """Load this rank's snapshot for ``session`` if one exists."""
         options = self._snapshot_options()
         key = snapshot_key(session, options["backend"])
-        # An eviction that released this id wrote its snapshot from the writer
+        # An eviction that released this id wrote its snapshot on the writer
         # thread. Without this wait the store could still hold the previous
         # copy, or none at all, and the session would start with stale memory.
+        # A staged copy is the authoritative one and already captured, so the
+        # prefetch window makes the deferred write invisible to this restore.
+        entry = staged(key)
         wait_started = time.monotonic()
-        wait_snapshot(key)
+        if entry is None:
+            wait_snapshot(key)
         metrics.observe(
             "restore.memory_wait_ms", (time.monotonic() - wait_started) * 1000.0
         )
@@ -294,13 +283,13 @@ class WorkerControl:
         transaction), so we can safely export its memory without a request
         fence. Only rank 0 writes the snapshot; other ranks just close.
 
-        Both writes are deferred so neither the fsync nor the KV copy stays on
-        the create path that is waiting for this slot. The host copy inside
-        ``defer_snapshot`` is what makes the memory write safe: the slot is
-        reused immediately afterwards and a later create of this id waits for
-        the queued write before restoring. The KV copy is not read again until
-        its rows are freed, so those rows are kept allocated and released by
-        ``_release_pending_kv`` once the writer reports the copy.
+        The memory host copy, the KV device-to-host capture and the native KV
+        close all run here on the scheduler thread, because each reads or frees
+        rows the allocator reuses immediately afterwards. Only the two disk
+        writes (safetensors + fsync) are queued on the writer thread, so the
+        create waiting for this slot never pays for them. A later create of
+        this id waits for the queued writes before restoring, or reads the
+        host-staged copy when prefetch is enabled.
         """
         has_memory = self.sessions.has_memory.get(victim, False)
         options = self._snapshot_options()
@@ -341,51 +330,12 @@ class WorkerControl:
         if victim in self.runtime.kv_sessions:
             self.runtime.kv_sessions.remove(victim)
             # The capture already copied the rows on this thread, so the native
-            # session can be closed now. Keeping it open until the deferred disk
-            # write lands left a window where a reused req slot was freed again,
-            # corrupting the KV allocator. The disk write itself stays queued.
+            # session is closed here too. Its indices go back to the allocator
+            # immediately; the queued disk write only holds the host copy.
             close_kv(self.scheduler, victim)
-        metrics.gauge("kv.pending_sessions", len(self.runtime.kv_pending))
         self.sessions.reset(victim, close=True)
         self.sessions.last_accessed.pop(victim, None)
         metrics.observe("evict.total_ms", (time.monotonic() - started) * 1000.0)
-
-    def _release_pending_kv(self, session=None, *, wait=False):
-        """Close native KV sessions whose deferred copy has landed.
-
-        Runs on the scheduler thread, which owns the KV allocator: an eviction
-        keeps its rows allocated precisely so the copy stays valid off this
-        thread, and only this call may free them. With ``session`` it blocks
-        for that session's copy; without it, it only picks up copies that are
-        already written, so an ordinary control message never waits on a write
-        it did not ask for.
-        """
-        names = (
-            [session]
-            if session is not None
-            else [
-                name
-                for name, done in self.runtime.kv_pending.items()
-                if done.is_set()
-            ]
-        )
-        for name in names:
-            done = self.runtime.kv_pending.pop(name, None)
-            if done is None:
-                continue
-            started = time.monotonic()
-            done.wait()
-            metrics.observe(
-                "kv.release_wait_ms", (time.monotonic() - started) * 1000.0
-            )
-            metrics.inc("kv.release.count")
-            metrics.gauge("kv.pending_sessions", len(self.runtime.kv_pending))
-            try:
-                close_kv(self.scheduler, name)
-            except SessionError:
-                # The native session expired or was closed out of band; there is
-                # nothing left to free, so dropping the record is correct.
-                logger.warning("Pending KV release for %r failed", name, exc_info=True)
 
     def _metrics(self, envelope):
         """Dump this worker's counters and timings for experiments."""
@@ -639,9 +589,11 @@ class WorkerControl:
                 rank=options["rank"],
                 keep=self._retention(),
             )
-        # Export succeeded; now close the session to return its slot. The KV
-        # copy is written inline because this call promises a durable copy and
-        # no create is waiting on the slot it frees.
+        # Export succeeded; now close the session to return its slot. The
+        # memory snapshot above is already durable; the KV copy is a cache and
+        # follows the same policy as a capacity eviction, so its disk write is
+        # deferred unless MEMT_KV_SYNC asks for an inline copy. A restore waits
+        # for the queued write, or reads the host-staged copy.
         swap_out_session_kv(
             self.scheduler,
             victim,
@@ -650,7 +602,7 @@ class WorkerControl:
             identity=options["identity"],
             rank=options["rank"],
             retention=self._retention(),
-            wait=True,
+            wait=kv_sync(),
         )
         if victim in self.runtime.kv_sessions:
             close_kv(self.scheduler, victim)

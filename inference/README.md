@@ -138,6 +138,7 @@ Nano and Pro require DP attention to be disabled. Flash enables DP attention and
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | GPUs used by the startup script; defaults are listed above. |
 | `MEMT_PYTHON` | Python executable used by the startup scripts; default `python`. |
+| `MEMT_KV_SYNC` | `0` (default) defers the evicted session KV safetensors write to the writer thread; the device-to-host capture and native KV close always stay inline. `1` writes inline before the control call returns. |
 | `MEMT_PORT` | Startup script port; default `30000`. |
 | `MEMT_STATE_DIRECTORY` | Startup script snapshot directory; default `./memt-state`. |
 | `MEMT_API_KEY` | API key read by the CLI and supplied examples, sent as `Authorization: Bearer ...`. This does not configure the server's API key. |

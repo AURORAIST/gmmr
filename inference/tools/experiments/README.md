@@ -29,7 +29,10 @@ The trace is the public TraceLab coding-agent trace (CC BY 4.0), available at
 `https://github.com/uw-syfi/TraceLab/releases/download/v0.0.1/syfi_coding_trace.jsonl.gz`.
 E8 replays its round shape with per-turn eviction for MemT and compares against
 a vanilla SGLang server with hierarchical KV cache on the same-size base model.
-This is a serving-path comparison, not a model-quality comparison.
+This is a serving-path comparison, not a model-quality comparison. Pass
+`--execution legacy` to run MemT with its conservative eager defaults; the
+default (`recommended`) enables the documented CUDA-graph configuration so the
+comparison is not dominated by a serving-configuration mismatch.
 
 Run the matrix from `inference/`:
 
@@ -60,13 +63,27 @@ storage growth, and E7 the sensitivity panels.
 ## Measurement notes
 
 - Single RTX 5090, SGLang 0.5.16, unquantized BF16 weights, greedy decoding
-  where exactness is compared.
-- Session KV copies run inline by default (`MEMT_KV_SYNC=1`). The deferred
-  copy (`MEMT_KV_SYNC=0`) is opt-in and experimental: under E2 session churn it
-  corrupted the KV allocator's free list.
+  where exactness is compared. A shared GPU adds run-to-run noise; compare
+  arms from the same session rather than absolute numbers across days.
+- The session KV device-to-host capture and native close always run inline on
+  the scheduler thread. Only the safetensors write and its fsync are deferred
+  to the writer thread, which is the default (`MEMT_KV_SYNC=0`);
+  `MEMT_KV_SYNC=1` forces that write inline for a durable copy before return.
+- The MemT server's default execution is deliberately conservative: radix
+  cache, overlap scheduling and both CUDA-graph phases are off. E8 runs MemT
+  with the documented recommended configuration (`--execution recommended`,
+  graphs + slot reads + memory decode graph) because vanilla SGLang already
+  runs with its optimizations on. `--execution legacy` reproduces the eager
+  configuration. Reporting a legacy-vs-vanilla gap as a model or memory
+  mechanism result is not meaningful: on a 0.5B model most of that gap is
+  decode CUDA-graph and prefill-overlap configuration.
+- E8 reports query latency and per-turn cost separately. Its workload forces
+  an eviction after every round, so a turn is create (restore) + query +
+  evict; that is the cost of a working set larger than resident capacity, not
+  the cost of a steady-state query. A rank that can hold the session does not
+  pay create/restore at all.
 - Workloads are synthetic agent sessions. `workloads.load_trace()` accepts a
-  TraceLab-shaped replay file, but the matrix above does not include a trace
-  run yet.
+  TraceLab-shaped replay file; E8 is the real-trace run.
 - Hybrid GDN checkpoints (Nano and dense Qwen3.5) restore memory only. Their
   session KV copy is intentionally skipped, so E4's memory+KV arm is reported
   only for the Qwen2 main model.

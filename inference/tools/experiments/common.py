@@ -181,11 +181,8 @@ class Server:
             try:
                 self.proc.wait(timeout=grace)
             except subprocess.TimeoutExpired:
+                # ``kill`` also waits for the process and clears ``self.proc``.
                 self.kill()
-                try:
-                    self.proc.wait(timeout=grace)
-                except subprocess.TimeoutExpired:
-                    pass
         self.proc = None
         if self._log is not None:
             self._log.close()

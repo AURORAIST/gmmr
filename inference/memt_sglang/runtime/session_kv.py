@@ -117,11 +117,29 @@ def capture(cache, session):
     indices = cache.req_to_token_pool.req_to_token[slot.req_pool_idx, :length].to(
         torch.int64
     )
-    layers = {}
-    for layer in _layers(kvcache):
+    layer_ids = list(_layers(kvcache))
+    first_key, _ = kvcache.get_kv_buffer(layer_ids[0])
+    # Gather every layer into one device buffer and copy it to the host once.
+    # A copy per layer serializes on a stream sync each time; 48 of them are
+    # most of an eviction's cost at 8k tokens. One transfer is latency-bound
+    # rather than 48 times latency-bound.
+    flat = torch.empty(
+        (2 * len(layer_ids), length, *first_key.shape[1:]),
+        dtype=first_key.dtype,
+        device=first_key.device,
+    )
+    for position, layer in enumerate(layer_ids):
         key, value = kvcache.get_kv_buffer(layer)
-        layers[f"k.{layer}"] = key[indices].detach().to(device="cpu", copy=True)
-        layers[f"v.{layer}"] = value[indices].detach().to(device="cpu", copy=True)
+        flat[position].copy_(key[indices])
+        flat[len(layer_ids) + position].copy_(value[indices])
+    host = flat.detach().to(device="cpu", copy=True)
+    layers = {
+        **{f"k.{layer}": host[position] for position, layer in enumerate(layer_ids)},
+        **{
+            f"v.{layer}": host[len(layer_ids) + position]
+            for position, layer in enumerate(layer_ids)
+        },
+    }
     return length, layers
 
 
@@ -192,11 +210,12 @@ def swap_out(
     slot with it and ``wait_snapshot(key)`` gates both before a restore.
 
     The device-to-host capture always runs on the caller (scheduler) thread,
-    which owns the session's rows and the forward stream. Only the disk write is
-    deferred to the writer thread. Capturing on the writer thread raced with the
-    scheduler under session churn and corrupted the KV allocator's free list;
-    ``wait=True`` additionally writes inline (the caller promises a durable copy
-    and nothing is waiting on the slot).
+    which owns the session's rows and the forward stream. Capturing on the
+    writer thread raced with the scheduler under session churn and corrupted
+    the KV allocator's free list; keeping the capture inline is what makes the
+    deferred path safe. Only the safetensors write and its fsync move to the
+    writer. ``wait=True`` additionally writes inline, for a caller that needs
+    the file durable before it returns.
     """
 
     path = kv_path(directory, session, rank)
@@ -324,10 +343,20 @@ def restore(scheduler, session, *, key, directory, identity, rank):
         pool.req_generation[req_pool_idx] += 1
         pool.req_to_token[req_pool_idx, :length] = indices
         transfer_started = time.monotonic()
-        for layer in _layers(kvcache):
+        layer_ids = list(_layers(kvcache))
+        # One host-to-device copy for the whole session, then a device-side
+        # scatter per layer. Copying each layer with ``.to(device)`` blocks the
+        # stream once per tensor, which dominates a restore at long contexts.
+        host = torch.stack(
+            [layers[f"k.{layer}"] for layer in layer_ids]
+            + [layers[f"v.{layer}"] for layer in layer_ids]
+        )
+        device = kvcache.get_kv_buffer(layer_ids[0])[0].device
+        device_rows = host.to(device=device)
+        for position, layer in enumerate(layer_ids):
             key_buffer, value_buffer = kvcache.get_kv_buffer(layer)
-            key_buffer[indices] = layers[f"k.{layer}"].to(key_buffer.device)
-            value_buffer[indices] = layers[f"v.{layer}"].to(value_buffer.device)
+            key_buffer[indices] = device_rows[position]
+            value_buffer[indices] = device_rows[len(layer_ids) + position]
         metrics.observe(
             "restore.kv_h2d_ms", (time.monotonic() - transfer_started) * 1000.0
         )

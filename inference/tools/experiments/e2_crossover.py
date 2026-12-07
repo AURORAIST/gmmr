@@ -37,13 +37,21 @@ def _turn(client, session, tokens, max_new_tokens=4):
     return elapsed, body
 
 
-def _sizes(server, session):
+def _sizes(server, session, *, deadline=1.0):
+    """Durable sizes; retry briefly because the KV write is deferred by default."""
+    import time
+
     memory = server.state_dir / f"{session}.safetensors"
     kv = server.state_dir / "kv" / "rank-0" / f"{session}.kv"
-    return (
-        memory.stat().st_size if memory.is_file() else 0,
-        kv.stat().st_size if kv.is_file() else 0,
-    )
+    expiry = time.monotonic() + deadline
+    while True:
+        sizes = (
+            memory.stat().st_size if memory.is_file() else 0,
+            kv.stat().st_size if kv.is_file() else 0,
+        )
+        if (sizes[0] and sizes[1]) or time.monotonic() >= expiry:
+            return sizes
+        time.sleep(0.01)
 
 
 def measure_length(client, server, length, mode, index):
@@ -59,11 +67,13 @@ def measure_length(client, server, length, mode, index):
     output = list(first.get("output_ids") or [])
     history = prompt + output
     client.evict(session)
-    memory_bytes, kv_bytes = _sizes(server, session)
     status, body = create_with_retry(client, session, retain_kv=True)
     if status != 200:
         raise RuntimeError(f"restore {session}: {status} {body}")
     turn_ms, second = _turn(client, session, history + suffix)
+    # Read the durable sizes after the restored turn: the writer thread is
+    # allowed to finish the KV safetensors write and fsync off the create path.
+    memory_bytes, kv_bytes = _sizes(server, session)
     meta = second.get("meta_info") or {}
     row.update(
         {
