@@ -105,6 +105,26 @@ class ExternalForwardTests(unittest.TestCase):
         self.sessions.abort("a", "t")
         self.assertEqual(self.store.stats().active_snapshot_count, 0)
 
+    def test_live_vabp_requires_native_pipeline_and_positive_window(self):
+        pool = PagedStatePool(
+            {2: (1, 1, 2, 2)},
+            max_sessions_per_rank=2,
+            max_inflight_commits_per_rank=1,
+            device="cpu",
+            external_storage=True,
+        )
+        with self.assertRaisesRegex(ValueError, "requires native GMMR execution"):
+            MemoryRuntime(pool, gmmr_runtime=self.store, gmmr_vabp=True)
+        with self.assertRaisesRegex(ValueError, "two-slot pipeline"):
+            MemoryRuntime(
+                pool, gmmr_runtime=self.store, gmmr_native=True,
+                gmmr_vabp=True,
+            )
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            MemoryRuntime(
+                pool, gmmr_runtime=self.store, gmmr_ready_window=0,
+            )
+
     def test_graph_and_multiple_writers_rejected_before_admission(self):
         self.sessions.prepare("memt|a|query|q")
         with self.assertRaisesRegex(ValueError, "graph capture"):
