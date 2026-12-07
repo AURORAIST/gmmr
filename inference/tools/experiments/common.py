@@ -513,11 +513,28 @@ def warmup(port, *, retain_kv=True, session="warmup"):
     return True
 
 
+def _model_tag(payload):
+    """Filesystem-safe tag for every configured model, so ``latest`` never mixes."""
+    config = payload.get("config") or {}
+    models = config.get("models") or config.get("model") or "unknown"
+    if isinstance(models, str):
+        models = [part for part in models.split(",") if part]
+    names = [Path(model).name for model in models] or ["unknown"]
+    return "-".join(
+        "".join(character if character.isalnum() or character in "._-" else "-"
+                for character in name)
+        for name in names
+    )
+
+
 def write_result(name, payload):
+    text = json.dumps(payload, indent=2, sort_keys=True)
     path = RESULTS_DIR / f"{name}-{now_tag()}.json"
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True))
-    latest = RESULTS_DIR / f"latest-{name}.json"
-    latest.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    path.write_text(text)
+    # Model-tagged latest: a Qwen3.5 appendix run must never overwrite the
+    # Qwen2 main-result file.
+    latest = RESULTS_DIR / f"latest-{name}-{_model_tag(payload)}.json"
+    latest.write_text(text)
     return path
 
 
