@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from itertools import islice
 from time import perf_counter
 
-from ..execution.compute_scope import DeviceComputeScope
+from ..errors import ResourceBudgetExceeded
+from ..execution.compute_scope import DeviceComputeScope, ScratchLifetimePlan
 
 from ..execution.page_output_executor import _validate, execute_page_tile
+from .resource_availability import observe_resources
 from .tile_scratch import TileScratchAdmission, _page_upper, preflight_tile_scratch
 from .vabp import choose_ready
 
@@ -27,6 +29,7 @@ class LivePageReport:
     observed_evictions: int
     selection_seconds: float
     scratch_admission: TileScratchAdmission | None = None
+    resource_blocked_candidates: int = 0
 
 
 def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scratch=None):
@@ -52,30 +55,39 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
             # DevicePool still enforces its capacity on every allocation.
             plan.preflight()
             scratch_admission = None if scratch is None else preflight_tile_scratch(plan, scratch)
+            scratch_layout = None if scratch is None else ScratchLifetimePlan.build(
+                scratch.specs, scratch.lifetimes, alignment=rt.device_pool.alignment)
             before = manager.stats()
             pending = iter(enumerate(plan.iter_tiles()))
             ready = list(islice(pending, ready_window))
             completed = candidates = maximum = predicted = 0
             seconds = 0.0
+            blocked_count = 0
             while ready:
                 started = perf_counter()
-                # Query real VALID replicas, not simulated LRU state.
-                # Cache queries only for this ready window to bound metadata.
-                resident = {}
+                # Nonblocking maintenance, then one consistent observation
+                # per ready window. Do not reserve or evict during scoring.
+                manager.reap()
+                observation = observe_resources(manager)
+                eligible = []
+                blocked = []
+                for item in ready:
+                    reason = observation.obstruction(item[1], plan.output.dtype, scratch_layout)
+                    if reason is None:
+                        eligible.append(item)
+                    else:
+                        blocked.append((item[1].coordinate, reason))
+                blocked_count += len(blocked)
+                if not eligible:
+                    raise ResourceBudgetExceeded(
+                        f"All ready Tiles blocked in current window under current ownership: {blocked}")
 
                 def cost(item):
-                    _, tile = item
-                    missing = 0
-                    for page in tile.input_pages:
-                        version = page.page_version_id
-                        if version not in resident:
-                            resident[version] = manager.get_replica(version) is not None
-                        if not resident[version]:
-                            missing += page.byte_length
-                    return missing
+                    return sum(p.byte_length for p in item[1].input_pages
+                               if p.page_version_id not in observation.valid_versions)
 
                 selected, missing = choose_ready(
-                    ready, cost=cost, tie_break=lambda item: item[0])
+                    eligible, cost=cost, tie_break=lambda item: item[0])
                 seconds += perf_counter() - started
                 candidates += len(ready)
                 maximum = max(maximum, len(ready))
@@ -103,7 +115,7 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
                 after.upload_bytes - before.upload_bytes,
                 after.upload_count - before.upload_count,
                 after.eviction_count - before.eviction_count,
-                seconds, scratch_admission,
+                seconds, scratch_admission, blocked_count,
             )
         except BaseException:
             tx._device_candidate_failed = True
