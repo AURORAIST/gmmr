@@ -54,3 +54,70 @@ def stage_prepared_head(writer, matrix_id, prepared, *, stream=None, read_callba
     except BaseException:
         step._failed = True
         raise
+
+
+
+def stage_prepared_heads(writer, matrix_ids, prepare_head, read_head, *, stream=None):
+    """Stage one layer's native heads, preserving the existing candidate.
+
+    The callbacks prepare and consume a single head on the same compute
+    stream. Do not retain borrowed Page views. No publication takes place
+    until the original MemoryStep.commit.
+    """
+    from gmmr.execution.page_output_pipeline import execute_page_output_pipeline
+    from memt_sglang.models.common.gmmr_head_scan import launch_prepared_head
+
+    step = writer.step
+    step._ensure_active()
+    try:
+        if step._writer is not writer:
+            raise ValueError("Writer is not the active candidate")
+        if not callable(prepare_head) or not callable(read_head):
+            raise TypeError("Expected native head callbacks")
+        ids = tuple(matrix_ids)
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate head in native pipeline")
+        backend = step.pool
+        done = {region.matrix_id for region in writer.written}
+        coordinates, regions, head_by_coordinate = [], [], {}
+        for index, matrix_id in enumerate(ids):
+            region = backend.contract.descriptors[matrix_id].region
+            if (
+                matrix_id in done
+                or not covers(writer.plan.writes, region)
+                or not covers(step.access.writes, region)
+                or not covers(step.access.reads, region)
+            ):
+                raise ValueError("Native pipeline exceeds declared or unwritten coverage")
+            head = backend._heads[matrix_id]
+            coordinate = (head.start // (head.rows * head.columns),)
+            coordinates.append(coordinate)
+            regions.append(region)
+            head_by_coordinate[coordinate] = (index, head)
+
+        source = step._source
+        snapshot = step._readers[source].snapshot
+        plan = build_head_commit_plan(
+            backend, source, snapshot, writer.target, writer.transaction,
+            workspace_for_head=lambda mid, shape: 0,
+        )
+
+        def kernel(inputs, out, workspace, tile, active_stream):
+            if len(inputs.pages) != 1 or workspace is not None:
+                raise RuntimeError("Expected one immutable input head")
+            index, head = head_by_coordinate[tile.coordinate]
+            shape = (head.rows, head.columns)
+            src = inputs.pages[0].view(shape)
+            read_head(index, src)
+            launch_prepared_head(prepare_head(index), src, out.view(shape))
+
+        report = execute_page_output_pipeline(
+            writer.transaction, plan, kernel, coordinates=coordinates, stream=stream,
+        )
+        # Record coverage only once all staged heads are drained. A failed
+        # call poisons the transaction even if some earlier heads were staged.
+        writer.written.extend(regions)
+        return report
+    except BaseException:
+        step._failed = True
+        raise

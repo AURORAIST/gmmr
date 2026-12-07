@@ -126,7 +126,7 @@ def _query_head(reader, matrix_id, callback, stream):
 
 
 @torch.no_grad()
-def execute_native_forward(adapter, bindings, request):
+def execute_native_forward(adapter, bindings, request, *, pipeline=False):
     from memt_sglang.models.qwen.layer import QwenMemoryBlock
     from memt_sglang.models.deepseek.layer import DeepSeekMemoryBlock
 
@@ -173,14 +173,23 @@ def execute_native_forward(adapter, bindings, request):
     descriptors = adapter.contract.matrices
     reads = torch.empty((1, len(hidden), len(descriptors), adapter._head_cols),
                         device=hidden.device, dtype=dtype)
-    for index, descriptor in enumerate(descriptors):
-        def consume(state):
-            reads[:, :, index:index + 1, :].copy_(read(index, state))
-        if writer is not None:
-            writer.write_native_head(descriptor.matrix_id, prepared(index),
-                                     stream=stream, read_callback=consume)
-        else:
-            _query_head(reader, descriptor.matrix_id, consume, stream)
+    def consume(index, state):
+        reads[:, :, index:index + 1, :].copy_(read(index, state))
+
+    if writer is not None and pipeline:
+        writer.write_native_heads(
+            (descriptor.matrix_id for descriptor in descriptors),
+            prepared, consume, stream=stream,
+        )
+    else:
+        for index, descriptor in enumerate(descriptors):
+            def consume_one(state):
+                consume(index, state)
+            if writer is not None:
+                writer.write_native_head(descriptor.matrix_id, prepared(index),
+                                         stream=stream, read_callback=consume_one)
+            else:
+                _query_head(reader, descriptor.matrix_id, consume_one, stream)
     residual = finish(reads)
     if (residual.shape != (len(hidden), block.value_dim)
             or residual.dtype != hidden.dtype or residual.device != hidden.device):

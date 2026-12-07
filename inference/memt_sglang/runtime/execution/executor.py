@@ -43,6 +43,7 @@ class MemoryRuntime:
         gmmr_runtime=None,
         gmmr_page_bytes=1 << 20,
         gmmr_native=False,
+        gmmr_pipeline=False,
     ):
         self.pool = pool
         if not isinstance(pool, PagedStatePool):
@@ -52,7 +53,10 @@ class MemoryRuntime:
             raise TypeError("gmmr_native must be boolean")
         if gmmr_native and not self.external_storage:
             raise ValueError("Native GMMR execution requires external storage")
+        if type(gmmr_pipeline) is not bool or (gmmr_pipeline and not gmmr_native):
+            raise ValueError("GMMR pipeline requires explicit native execution")
         self.gmmr_native = gmmr_native
+        self.gmmr_pipeline = gmmr_pipeline
         if self.external_storage != (gmmr_runtime is not None):
             raise ValueError("External storage requires an explicit GMMR Runtime")
         if self.external_storage and any(
@@ -630,7 +634,7 @@ class MemoryRuntime:
             )
         bindings = self._matrix_step.bindings(read_slots, write_slots)
         if self.gmmr_native:
-            return adapter.execute_gmmr_native(bindings, request)
+            return adapter.execute_gmmr_native(bindings, request, pipeline=self.gmmr_pipeline)
         return adapter.execute(bindings, request)
 
     def _run_padded_query(self, layer, hidden, output, compute):

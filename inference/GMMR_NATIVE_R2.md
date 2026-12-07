@@ -79,3 +79,29 @@ resources still use external allocations. This is not a hard total HBM
 bound. Serial fences remain; no asynchronous overlap. No model numerical
 equivalence or CUDA execution has been verified. SGLang CLI integration
 remains outside this constructor-level entry point.
+
+
+## R2d — opt-in native commit overlap
+
+GMMR dependency: research/r2-device-candidate commit
+1c746ac684e8b980594d5f9d2ae818fd92ee488a.
+
+MemoryRuntime(..., gmmr_native=True, gmmr_pipeline=True) opts into the
+bound-transaction two-slot executor for Commit. It submits one layer's
+distinct head coordinates, calls the same prepared-head state scan and
+snapshot read on the current model stream, and stages all results into the
+same candidate transaction before returning. Every layer drains; no early
+publication, no speculative cross-layer overlap. Query-only execution
+remains synchronous. Default execution is unchanged. Budget rejection
+does not silently switch to serial; select gmmr_pipeline=False explicitly
+if the two-slot working set does not fit.
+
+The GMMR executor accounts for two managed state input/output/workspace
+sets, pinned staging and the pageable staging window. Projection, WY
+preparation, per-head operand slices, DeepSeek BF16 reads and normalization
+still use external Torch allocations. Zero scan workspace does not imply
+zero total model scratch. R2e must establish complete workspace admission
+before a total memory-budget claim.
+
+Source implementation only; no measured CUDA overlap, numerical equivalence
+or production forward result. Existing R1 and R2c acceptance remains pending.

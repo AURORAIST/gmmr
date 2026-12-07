@@ -314,6 +314,14 @@ class _Writer:
                                    read_callback=read_callback)
 
 
+    def write_native_heads(self, matrix_ids, prepare_head, read_head, *, stream=None):
+        """Experimental two-slot commit; all selected heads drain before return."""
+        from memt_sglang.runtime.matrix.gmmr_native_step import stage_prepared_heads
+
+        return stage_prepared_heads(self, matrix_ids, prepare_head, read_head,
+                                    stream=stream)
+
+
 @dataclass(frozen=True)
 class _BatchBindings:
     step: object
