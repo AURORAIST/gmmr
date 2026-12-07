@@ -46,6 +46,8 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
     No layer/head reordering of adapters with fixed scratch phases.
     With TileScratch, kernel receives an extra final argument: the active
     DeviceComputeScope. Its phases and borrowed views are local to each Tile.
+    When the full active window is blocked, the scheduler scans deferred and
+    future coordinates in bounded chunks; only coordinates are retained.
     """
     _validate(tx, plan)
     if type(ready_window) is not int or ready_window <= 0:
