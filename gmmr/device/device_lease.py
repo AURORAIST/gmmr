@@ -117,7 +117,7 @@ class DeviceLease:
                 return self._pool._copy_from_host_async(
                     self.lease_id, host_buffer, length, relative_offset, stream
                 )
-            except Exception:
+            except BaseException:
                 self._unsafe_after_event_error = True
                 raise
 
@@ -129,7 +129,7 @@ class DeviceLease:
                 return self._pool._copy_to_host_async(
                     self.lease_id, host_buffer, length, relative_offset, stream
                 )
-            except Exception:
+            except BaseException:
                 self._unsafe_after_event_error = True
                 raise
 

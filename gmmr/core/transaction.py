@@ -90,6 +90,7 @@ class Transaction:
         self._device_candidate = None
         self._device_candidate_failed = False
         self._device_tile_cleanup = None
+        self._device_pipeline = None
 
     def _ensure_open(self, *, for_rollback=False):
         if self._closed:
@@ -97,6 +98,8 @@ class Transaction:
         if self.base_snapshot.closed:
             raise SnapshotClosed("Transaction base Snapshot is closed")
         if not for_rollback:
+            if self._device_pipeline is not None:
+                raise RuntimeError("Transaction has an active device pipeline")
             if self._device_candidate is not None:
                 raise RuntimeError("Transaction has an active device candidate")
             if self._device_candidate_failed:
@@ -711,6 +714,9 @@ class Transaction:
 
     def rollback(self):
         self._ensure_open(for_rollback=True)
+        if self._device_pipeline is not None:
+            self._device_pipeline.close()
+            self._device_pipeline = None
         if self._device_candidate is not None:
             self._device_candidate.discard()
         if self._device_tile_cleanup is not None:
