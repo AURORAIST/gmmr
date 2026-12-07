@@ -124,4 +124,7 @@ class DeferredReadyWindow:
         )
         error.scanned_candidates = scanned
         error.deferred_queue_peak = self.deferred_peak
+        # No candidate can be executed to make progress. Release the retained
+        # coordinates immediately instead of holding the full queue in traceback.
+        self._deferred.clear()
         raise error from last_error
