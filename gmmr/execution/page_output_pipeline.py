@@ -6,7 +6,6 @@ Uses the existing allocator, asynchronous residency, events and pinned pools.
 """
 
 from collections import deque
-from itertools import islice
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 
@@ -15,6 +14,7 @@ import numpy as np
 from .._internal import check_storage_room, host_window
 from ..device.pinned_staging import PinnedHostStagingPool
 from ..errors import ResourceBudgetExceeded, StreamingPlanError
+from ..planning.ready_window import DeferredReadyWindow
 from .compute_scope import ScratchLifetimePlan
 from .page_output_executor import TileInputs, _validate
 
@@ -32,6 +32,7 @@ class PipelineAdmission:
     scratch_arena_bytes: int = 0
     scratch_alignment: int = 1
     backpressure_drains: int = 0
+    deferred_scan_candidates: int = 0
 
 
 def _tiles(plan, coordinates):
@@ -372,33 +373,41 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
                     if len(pipeline.pending) >= admission.depth:
                         pipeline.finalize_oldest()
             else:
-                source = iter(_tiles(plan, coords))
-                ready = list(islice(source, ready_window))
+                cursor = DeferredReadyWindow(
+                    plan, _tiles(plan, coords), window=ready_window
+                )
                 backpressure_drains = 0
-                while ready:
+                deferred_scan_candidates = 0
+                while cursor.ready:
                     try:
-                        selected_coordinate = selector(tuple(ready))
-                    except ResourceBudgetExceeded:
+                        selected_coordinate = selector(tuple(cursor.ready))
+                        selected = cursor.pop_selected(selected_coordinate)
+                    except ResourceBudgetExceeded as blocked_error:
                         # A previously launched Tile may be the only reason
-                        # the ready window is currently blocked. Drain exactly
-                        # the oldest flight, then take a fresh observation.
-                        # With no in-flight Tile left, propagate the bounded
-                        # window obstruction rather than spin or widen it.
-                        if not pipeline.pending:
-                            raise
-                        pipeline.finalize_oldest()
-                        backpressure_drains += 1
-                        continue
-                    selected = next((tile for tile in ready
-                                     if tile.coordinate == tuple(selected_coordinate)), None)
-                    if selected is None:
-                        raise ValueError("selector must return a coordinate from the ready window")
+                        # the current window is blocked. Drain it first and
+                        # re-observe the same bounded window.
+                        if pipeline.pending:
+                            pipeline.finalize_oldest()
+                            backpressure_drains += 1
+                            continue
+                        # With no in-flight work left, scan deferred and future
+                        # coordinates in bounded chunks. The queue stores only
+                        # coordinates and remains restricted to the declared
+                        # coordinate subset.
+                        selected, scanned = cursor.scan_after_blocked(
+                            selector, blocked_error
+                        )
+                        deferred_scan_candidates += scanned
+
                     pipeline.launch(selected, kernel)
-                    ready.remove(selected)
-                    ready.extend(islice(source, 1))
+                    cursor.refill()
                     if len(pipeline.pending) >= admission.depth:
                         pipeline.finalize_oldest()
-                admission = replace(admission, backpressure_drains=backpressure_drains)
+                admission = replace(
+                    admission,
+                    backpressure_drains=backpressure_drains,
+                    deferred_scan_candidates=deferred_scan_candidates,
+                )
             while pipeline.pending:
                 pipeline.finalize_oldest()
             pipeline.active = False
