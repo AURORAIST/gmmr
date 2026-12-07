@@ -131,6 +131,7 @@ class LivePipelineTests(unittest.TestCase):
                     self.assertEqual(order, [(2,), (0,), (1,)])
                     self.assertEqual(report.completed_tiles, 3)
                     self.assertEqual(report.deferred_scan_candidates, 1)
+                    self.assertEqual(report.deferred_queue_peak, 2)
                     self.assertEqual(report.pipeline_depth, 2)
                     tx.commit()
             finally:
@@ -163,11 +164,13 @@ class LivePipelineTests(unittest.TestCase):
                         np.add(inputs.pages[0], 1, out=output)
                     with self.assertRaisesRegex(
                         ResourceBudgetExceeded, "No resource-feasible Tile exists"
-                    ):
+                    ) as blocked:
                         execute_live_page_pipeline(
                             tx, plan, kernel, coordinates=((0,), (1,)),
                             ready_window=2,
                         )
+                    self.assertEqual(blocked.exception.scanned_candidates, 0)
+                    self.assertEqual(blocked.exception.deferred_queue_peak, 2)
                     with self.assertRaisesRegex(RuntimeError, "must roll back"):
                         tx.commit()
                 # Page (2,) would fit the remaining pool, but is outside the
