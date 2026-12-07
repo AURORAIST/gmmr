@@ -9,7 +9,7 @@ from gmmr.errors import ResourceBudgetExceeded
 from gmmr.execution.compute_scope import ScratchLifetime, ScratchSpec
 from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion
 from gmmr.planning.live_pages import execute_live_page_plan
-from gmmr.planning.resource_availability import observe_resources
+from gmmr.planning.resource_availability import ResourceObservation, observe_resources
 from gmmr.planning.tile_scratch import TileScratch
 
 
@@ -57,6 +57,28 @@ class ResourceAvailabilityTests(unittest.TestCase):
                 self.assertIs(observed.available_versions, available)
                 with self.assertRaises(TypeError):
                     index["forbidden"] = (0, 1)
+
+    def test_observation_copies_caller_supplied_indexes_before_freezing(self):
+        supplied_index = {"v1": (8, 16)}
+        supplied_versions = {"v1"}
+        observation = ResourceObservation(
+            alignment=1,
+            reclaimable_ranges=((0, 8), (8, 16)),
+            protected_bytes=0,
+            protected_resident_bytes=0,
+            residency_capacity_bytes=64,
+            fixed_inputs=frozenset(),
+            valid_versions=frozenset(),
+            evictable_ranges=(),
+            evictable_by_version=supplied_index,
+            _available_versions=supplied_versions,
+        )
+        supplied_index["v1"] = (24, 16)
+        supplied_versions.add("v2")
+        self.assertEqual(observation.evictable_by_version["v1"], (8, 16))
+        self.assertEqual(observation.available_versions, frozenset({"v1"}))
+        with self.assertRaises(TypeError):
+            observation.evictable_by_version["v2"] = (24, 16)
 
     def test_required_leased_page_is_not_double_charged(self):
         with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=24)) as rt:
