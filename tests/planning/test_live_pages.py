@@ -4,6 +4,7 @@ import unittest
 import numpy as np
 
 from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime
+from gmmr.errors import ResourceBudgetExceeded
 from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion
 from gmmr.planning.live_pages import execute_live_page_plan
 
@@ -77,6 +78,35 @@ class LivePageTests(unittest.TestCase):
                 if external["buffer"] is not None:
                     external["buffer"].close()
             np.testing.assert_array_equal(handle.read(), data + 1)
+
+    def test_fully_blocked_plan_scans_all_tiles_then_fails_without_dispatch(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=80)) as rt:
+            descriptor = MatrixDescriptor(
+                "float32", (10,), (4,), LayoutDescriptor("r35-no-fit", (0,), 0)
+            )
+            data = np.arange(10, dtype=np.float32)
+            handle = rt.create_matrix(descriptor, data)
+            external = rt.device_pool.allocate(80, owner="external-full-pool")
+            called = []
+            try:
+                with handle.begin_transaction() as tx:
+                    plan = PageOutputPlan(
+                        rt, (BoundSource(handle, tx.base_snapshot),),
+                        descriptor, Identity(),
+                    )
+                    def kernel(inputs, out, workspace, tile, stream):
+                        called.append(tile.coordinate)
+                        np.add(inputs.pages[0], 1, out=out)
+                    with self.assertRaisesRegex(
+                        ResourceBudgetExceeded, "No resource-feasible Tile exists"
+                    ):
+                        execute_live_page_plan(tx, plan, kernel, ready_window=1)
+                    with self.assertRaisesRegex(RuntimeError, "must roll back"):
+                        tx.commit()
+                self.assertEqual(called, [])
+                np.testing.assert_array_equal(handle.read(), data)
+            finally:
+                external.close()
 
     def test_failed_callback_poisoned_transaction(self):
         with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
