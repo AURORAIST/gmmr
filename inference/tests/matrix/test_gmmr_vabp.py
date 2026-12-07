@@ -1,8 +1,8 @@
 """R4 CPU integration: MemT Head Pages through GMMR live VABP.
 
 The kernel is replaced with a deterministic NumPy operation. This verifies
-coordinate binding, live residency selection, two-slot staging and candidate
-rollback without pretending to validate CUDA/Triton numerical kernels.
+Layer-scoped coordinate binding, live residency selection, two-slot staging
+and candidate rollback without pretending to validate CUDA/Triton kernels.
 """
 
 import unittest
@@ -33,25 +33,28 @@ class GMMRVABPTests(unittest.TestCase):
         )
         self.addCleanup(self.runtime.close)
         descriptors = tuple(
-            MatrixDescriptor(f"layer.0.head.{index}", (2, 2), (2, 2))
-            for index in range(3)
+            MatrixDescriptor(f"layer.{layer}.head.{index}", (2, 2), (2, 2))
+            for layer in range(2)
+            for index in range(2)
         )
         self.contract = MemoryContract(
             descriptors, CompatibilityDescriptor("MemT-test", "fp32", "head-page")
         )
         self.backend = GMMRMemoryStatePool(
             self.runtime, self.contract,
-            {0: tuple(item.matrix_id for item in descriptors)},
+            {
+                0: tuple(item.matrix_id for item in descriptors[:2]),
+                1: tuple(item.matrix_id for item in descriptors[2:]),
+            },
             page_bytes=16,
         )
         self.addCleanup(self.drop_all)
         self.regions = tuple(item.region for item in descriptors)
         self.backend.create("source")
         self.backend.create("candidate")
-        self.backend.write(
-            "source", 0,
-            torch.arange(12, dtype=torch.float32).view(1, 3, 2, 2),
-        )
+        for layer in (0, 1):
+            values = torch.arange(layer * 8, (layer + 1) * 8, dtype=torch.float32)
+            self.backend.write("source", layer, values.view(1, 2, 2, 2))
         self.backend.set_version("source", 1)
         self.backend.set_version("candidate", 0)
 
@@ -60,24 +63,23 @@ class GMMRVABPTests(unittest.TestCase):
             self.backend.drop(object_id)
         self.backend.collect()
 
-    def _warm_last_head(self, snapshot):
+    def _warm_layer0_tail(self, snapshot):
         handle = self.backend._slot("source").handle
-        with handle.lease_device_page((2,), snapshot=snapshot, owner="r4-test-warm"):
+        with handle.lease_device_page((1,), snapshot=snapshot, owner="r4-test-warm"):
             pass
-
-    @staticmethod
-    def _launch(operands, source, output):
-        np.add(source, 1, out=output)
 
     def _run(self, *, fail_at=None):
         order = []
+        layer0_regions = self.regions[:2]
         with self.backend.step(
-            AccessPlan(self.regions, self.regions), request_id="r4-vabp-cpu"
+            AccessPlan(self.regions, layer0_regions), request_id="r4-vabp-cpu"
         ) as step:
             step.add_reader("source")
-            step.add_writer("source", "candidate", UpdatePlan(self.regions))
+            # This is a partial-slot update: the backend copies the untouched
+            # Layer 1 pages into the same candidate transaction before staging.
+            step.add_writer("source", "candidate", UpdatePlan(layer0_regions))
             writer = step.bindings(("source",), ("candidate",)).writers[0]
-            self._warm_last_head(step._readers["source"].snapshot)
+            self._warm_layer0_tail(step._readers["source"].snapshot)
 
             def prepare(index, scratch_scope=None):
                 order.append(index)
@@ -97,9 +99,9 @@ class GMMRVABPTests(unittest.TestCase):
             ):
                 report = writer.write_native_heads(
                     self.backend.groups[0], prepare, read,
-                    live_schedule=True, ready_window=3,
+                    live_schedule=True, ready_window=2,
                 )
-                self.assertEqual(report.completed_tiles, 3)
+                self.assertEqual(report.completed_tiles, 2)
                 self.assertEqual(report.pipeline_depth, 2)
                 step.commit()
             self.backend.set_version("candidate", 2)
@@ -112,15 +114,16 @@ class GMMRVABPTests(unittest.TestCase):
                 for region in self.regions
             ]).unsqueeze(0)
 
-    def test_live_vabp_selects_warm_head_but_preserves_head_indices(self):
+    def test_live_vabp_selects_warm_head_and_never_dispatches_other_layer(self):
         order, report = self._run()
-        self.assertEqual(order, [2, 0, 1])
-        self.assertEqual(report.candidate_count, 6)
-        expected = torch.arange(12, dtype=torch.float32).view(1, 3, 2, 2) + 1
+        self.assertEqual(order, [1, 0])
+        self.assertEqual(report.candidate_count, 3)
+        expected = torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2)
+        expected[:, :2] += 1
         torch.testing.assert_close(self._read_all("candidate"), expected, rtol=0, atol=0)
         torch.testing.assert_close(
             self._read_all("source"),
-            torch.arange(12, dtype=torch.float32).view(1, 3, 2, 2),
+            torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2),
             rtol=0, atol=0,
         )
 
@@ -131,12 +134,12 @@ class GMMRVABPTests(unittest.TestCase):
         # previously published candidate roots remain byte-for-byte unchanged.
         torch.testing.assert_close(
             self._read_all("source"),
-            torch.arange(12, dtype=torch.float32).view(1, 3, 2, 2),
+            torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2),
             rtol=0, atol=0,
         )
         torch.testing.assert_close(
             self._read_all("candidate"),
-            torch.zeros((1, 3, 2, 2)),
+            torch.zeros((1, 4, 2, 2)),
             rtol=0, atol=0,
         )
         self.assertEqual(self.runtime.stats().active_snapshot_count, 0)
