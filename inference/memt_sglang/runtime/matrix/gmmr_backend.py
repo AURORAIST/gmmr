@@ -314,12 +314,19 @@ class _Writer:
                                    read_callback=read_callback)
 
 
-    def write_native_heads(self, matrix_ids, prepare_head, read_head, *, stream=None):
-        """Experimental two-slot commit; all selected heads drain before return."""
+    def write_native_heads(
+        self, matrix_ids, prepare_head, read_head, *, stream=None,
+        live_schedule=False, ready_window=8, scratch=None,
+    ):
+        """Stage one Layer's Heads; the caller still owns the slot commit."""
         from memt_sglang.runtime.matrix.gmmr_native_step import stage_prepared_heads
 
-        return stage_prepared_heads(self, matrix_ids, prepare_head, read_head,
-                                    stream=stream)
+        report = stage_prepared_heads(
+            self, matrix_ids, prepare_head, read_head, stream=stream,
+            live_schedule=live_schedule, ready_window=ready_window, scratch=scratch,
+        )
+        self.step.last_page_report = report
+        return report
 
 
 @dataclass(frozen=True)
@@ -350,6 +357,7 @@ class GMMRMemoryStep:
         self._readers = {}
         self._native_query_leases = []
         self._compute_scopes = []
+        self.last_page_report = None
         self._writer = None
         self._source = None
         self._closed = False
