@@ -45,7 +45,7 @@ class ExternalForwardTests(unittest.TestCase):
         self.runtime.begin(batch([rid]))
         outputs = []
         for layer in layers:
-            hidden = torch.full((1, 2), value)
+            hidden = torch.full((1, 2), float(value), dtype=torch.float32)
             out = torch.empty_like(hidden)
             self.runtime.run_layer(layer, hidden, out, self.compute)
             outputs.append(out)
