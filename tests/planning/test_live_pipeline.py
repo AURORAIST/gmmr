@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 
 from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime
-from gmmr.errors import StreamingPlanError
+from gmmr.errors import ResourceBudgetExceeded, StreamingPlanError
 from gmmr.device.device_pool import BytearrayDeviceBackend, DevicePool
 from gmmr.execution.compute_scope import ScratchLifetime, ScratchSpec
 from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion
@@ -137,6 +137,45 @@ class LivePipelineTests(unittest.TestCase):
                 if external["buffer"] is not None:
                     external["buffer"].close()
             np.testing.assert_array_equal(handle.read(), data + 1)
+
+    def test_coordinate_subset_scan_never_escapes_to_feasible_outside_page(self):
+        pool = DevicePool(80, backend=BytearrayDeviceBackend(), alignment=1)
+        with Runtime(working_set_bytes=0, budget=ResourceBudget(device_bytes=80),
+                     device_pool=pool, device_cache_bytes=80,
+                     owns_device_pool=True) as rt:
+            descriptor = MatrixDescriptor(
+                "float32", (10,), (4,), LayoutDescriptor("r4-subset", (0,), 0)
+            )
+            data = np.arange(10, dtype=np.float32)
+            handle = rt.create_matrix(descriptor, data)
+            external = rt.device_pool.allocate(56, owner="external-fixed")
+            called = []
+            try:
+                with handle.lease_device_page((0,)):
+                    pass
+                with handle.begin_transaction() as tx:
+                    plan = PageOutputPlan(
+                        rt, (BoundSource(handle, tx.base_snapshot),),
+                        descriptor, Identity(),
+                    )
+                    def kernel(inputs, output, workspace, tile, stream):
+                        called.append(tile.coordinate)
+                        np.add(inputs.pages[0], 1, out=output)
+                    with self.assertRaisesRegex(
+                        ResourceBudgetExceeded, "No resource-feasible Tile exists"
+                    ):
+                        execute_live_page_pipeline(
+                            tx, plan, kernel, coordinates=((0,), (1,)),
+                            ready_window=2,
+                        )
+                    with self.assertRaisesRegex(RuntimeError, "must roll back"):
+                        tx.commit()
+                # Page (2,) would fit the remaining pool, but is outside the
+                # declared subset and therefore must never be dispatched.
+                self.assertEqual(called, [])
+                np.testing.assert_array_equal(handle.read(), data)
+            finally:
+                external.close()
 
     def test_vabp_reorders_warm_tiles_inside_r2_two_slot_pipeline(self):
         with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=512)) as rt:
