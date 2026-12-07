@@ -130,11 +130,12 @@ class LivePipelineTests(unittest.TestCase):
                         tx, plan, kernel, coordinates=subset, ready_window=2,
                         scratch=scratch, scratch_admission=full_admission,
                     )
+                execution_order = tuple(reversed(subset))
                 report = execute_live_page_pipeline(
-                    tx, plan, kernel, coordinates=subset, ready_window=2,
+                    tx, plan, kernel, coordinates=execution_order, ready_window=2,
                     scratch=scratch, scratch_admission=subset_admission,
                 )
-                self.assertEqual(order, [(0,), (2,)])
+                self.assertEqual(order, [(2,), (0,)])
                 self.assertEqual(report.scratch_admission, subset_admission)
                 tx.commit()
 
