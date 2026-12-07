@@ -164,6 +164,15 @@ on a real CUDA host:
 - an injected mid-pipeline failure leaves the published source Manifest and
   content version unchanged.
 
+## Relationship to the GMMR R3.5 protocol
+
+The three-arm checkpoint experiment above isolates MemT integration and the
+scheduler effect while holding the GMMR two-slot pipeline fixed. It does not
+replace GMMR's four-mode FIFO/VABP × serial/pipeline benchmark matrix in
+`docs/design/R3.5_Performance_Measurement_Protocol.md`, and it does not prove
+physical H2D/Compute/D2H overlap. Keep the MemT correctness/transfer result and
+the generic GMMR scheduler/pipeline performance result as separate claims.
+
 ## Explicit limitations
 
 - This is real MemT memory-block/kernel integration, not a full backbone
