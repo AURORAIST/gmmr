@@ -84,6 +84,47 @@ class LivePipelineCudaTests(unittest.TestCase):
             self.assertEqual(residency_stats.active_page_leases, 0)
             self.assertEqual(pool_stats.allocated_bytes, residency_stats.resident_bytes)
 
+    def test_cuda_scratch_arena_is_tile_local_and_event_protected(self):
+        values = np.arange(8 * 16 * 1024, dtype=np.float32)
+        expected = (values + 1) * 2
+
+        from gmmr.execution.compute_scope import ScratchLifetime, ScratchSpec
+        from gmmr.planning import TileScratch
+
+        scratch = TileScratch(
+            (ScratchSpec("tmp", "float32", (16 * 1024,)),),
+            (ScratchLifetime("tmp", 0, 0),),
+        )
+        with Runtime.open(
+            device="cuda:0", budget=ResourceBudget(device_bytes=16 << 20)
+        ) as runtime:
+            handle = _make_matrix(runtime, values)
+
+            def transform(inputs, output, workspace, tile, stream, scope):
+                temporary = scope.view("tmp")
+                torch.add(inputs.pages[0], 1, out=temporary)
+                torch.mul(temporary, 2, out=output)
+
+            operation = PageTaskOperation(
+                Identity(), transform, ready_window=8, scratch=scratch, pipeline_depth=2
+            )
+            batch = BatchSpec((
+                TaskSpec("scratch", "page", (handle,), operation, destination=handle),
+            ))
+            result = VABPExecutor(runtime).execute(batch).results["scratch"]
+
+            self.assertTrue(result.live.cuda_pipeline)
+            self.assertEqual(result.live.pipeline_depth, 2)
+            self.assertEqual(result.live.scratch_admission.arena_bytes, 64 << 10)
+            np.testing.assert_array_equal(handle.read(), expected)
+
+            pool_stats = runtime.device_pool.stats()
+            residency_stats = runtime.device_residency.stats()
+            self.assertEqual(pool_stats.active_leases, 0)
+            self.assertEqual(pool_stats.deferred_release_allocations, 0)
+            self.assertEqual(residency_stats.active_page_leases, 0)
+            self.assertEqual(pool_stats.allocated_bytes, residency_stats.resident_bytes)
+
     def test_cuda_kernel_failure_fences_inflight_work_and_rolls_back(self):
         values = np.arange(4 * 16 * 1024, dtype=np.float32)
 
