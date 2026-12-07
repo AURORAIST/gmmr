@@ -260,6 +260,29 @@ def plot_e7(payloads, out):
         save(figure, out, f"e7-sensitivity-{tag}")
 
 
+def plot_e8(payloads, out):
+    for tag, payload in payloads.items():
+        arms = payload.get("arms") or []
+        if not arms:
+            continue
+        names = [arm["arm"] for arm in arms]
+        figure, axis = plt.subplots(figsize=(5.2, 3.0))
+        width = 0.35
+        for index, key in enumerate(("p50_ms", "p95_ms")):
+            axis.bar(
+                [position + index * width for position in range(len(names))],
+                [arm.get(key, 0.0) for arm in arms],
+                width,
+                label=key.replace("_ms", ""),
+                color=COLORS[index],
+            )
+        axis.set_xticks(range(len(names)), names)
+        axis.set_ylabel("round latency (ms)")
+        axis.set_title(f"E8 real trace vs HiCache baseline ({tag})")
+        axis.legend(frameon=False)
+        save(figure, out, f"e8-trace-baseline-{tag}")
+
+
 PLOTS = {
     "e1-capacity": plot_e1,
     "e2-crossover": plot_e2,
@@ -267,6 +290,7 @@ PLOTS = {
     "e4-fidelity": plot_e4,
     "e6-storage": plot_e6,
     "e7-sensitivity": plot_e7,
+    "e8-trace-baseline": plot_e8,
 }
 
 

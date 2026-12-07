@@ -15,6 +15,22 @@ produced by different models under the same `latest` name.
 | Main | `MemT-Qwen2-0.5B-Initial` | `memt_qwen2` | E1-E7 |
 | Appendix | `MemT-Qwen3.5-0.8B-Initial` | `memt_qwen3_5_dense` | E4, E6 |
 
+E8 is the external baseline and real-trace experiment; run it separately because
+it needs a local trace file:
+
+```bash
+python -m tools.experiments.run e8 \
+  --model /models/MemT-Qwen2-0.5B-Initial \
+  --base-model /models/Qwen2.5-0.5B-Instruct \
+  --trace /data/syfi_coding_trace.jsonl.gz
+```
+
+The trace is the public TraceLab coding-agent trace (CC BY 4.0), available at
+`https://github.com/uw-syfi/TraceLab/releases/download/v0.0.1/syfi_coding_trace.jsonl.gz`.
+E8 replays its round shape with per-turn eviction for MemT and compares against
+a vanilla SGLang server with hierarchical KV cache on the same-size base model.
+This is a serving-path comparison, not a model-quality comparison.
+
 Run the matrix from `inference/`:
 
 ```bash

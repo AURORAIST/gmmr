@@ -1,0 +1,211 @@
+"""E8: real-trace replay against MemT memory and a Vanilla SGLang HiCache baseline.
+
+The trace supplies round structure and token counts; prompts are deterministic
+token ids of the same lengths. MemT is measured with per-turn eviction so each
+round exercises a restore. The baseline sends the full history to a vanilla
+SGLang server with hierarchical KV cache enabled, which is the KV-centric
+serving path for the same-size base model.
+"""
+
+import argparse
+import statistics
+
+from .common import (
+    Client,
+    Server,
+    acquire_with_retry,
+    create_with_retry,
+    print_table,
+    write_result,
+)
+from .workloads import load_trace
+
+MEMT_ARMS = ("memory+kv", "memory")
+
+
+def _summary(rows, arm):
+    latencies = sorted(row["latency_ms"] for row in rows if row["arm"] == arm)
+    if not latencies:
+        return None
+    return {
+        "arm": arm,
+        "rounds": len(latencies),
+        "mean_ms": statistics.fmean(latencies),
+        "p50_ms": statistics.median(latencies),
+        "p95_ms": latencies[min(len(latencies) - 1, int(0.95 * len(latencies)))],
+        "max_ms": latencies[-1],
+        "cached_tokens": sum(
+            row.get("cached_tokens") or 0 for row in rows if row["arm"] == arm
+        ),
+    }
+
+
+def run_memt(client, specs, *, retain_kv, max_new_tokens):
+    arm = "memory+kv" if retain_kv else "memory"
+    prefix = "memt-kv" if retain_kv else "memt-mem"
+    rows = []
+    for spec in specs:
+        session = f"{prefix}-{spec['id']}"
+        history = []
+        created = False
+        steps = [spec["prompt"]] + list(spec["steps"])
+        for step_index, tokens in enumerate(steps):
+            if retain_kv:
+                history.extend(tokens)
+                input_ids = history
+            else:
+                input_ids = tokens
+            if not created:
+                status, body = create_with_retry(client, session, retain_kv=retain_kv)
+                if status != 200:
+                    raise RuntimeError(f"create {session}: {status} {body}")
+                created = True
+            status, lease_body = acquire_with_retry(client, session)
+            if status != 200:
+                raise RuntimeError(f"acquire {session}: {status} {lease_body}")
+            lease = lease_body["lease"]
+            import time
+
+            started = time.perf_counter()
+            status, body = client.generate(
+                session, input_ids, lease=lease, max_new_tokens=max_new_tokens
+            )
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            client.release(session, lease)
+            if status != 200:
+                raise RuntimeError(f"generate {session}: {status} {body}")
+            meta = body.get("meta_info") or {}
+            rows.append(
+                {
+                    "arm": arm,
+                    "session": spec["source"],
+                    "step": step_index,
+                    "latency_ms": latency_ms,
+                    "cached_tokens": meta.get("cached_tokens"),
+                }
+            )
+            if retain_kv:
+                history.extend(body.get("output_ids") or [])
+            status, body = client.evict(session)
+            if status != 200:
+                raise RuntimeError(f"evict {session}: {status} {body}")
+            created = False
+    return rows
+
+
+def run_vanilla(client, specs, *, max_new_tokens):
+    rows = []
+    import time
+
+    for spec in specs:
+        history = []
+        for step_index, tokens in enumerate([spec["prompt"]] + list(spec["steps"])):
+            history.extend(tokens)
+            started = time.perf_counter()
+            status, body = client.generate_native(
+                history, max_new_tokens=max_new_tokens
+            )
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            if status != 200:
+                raise RuntimeError(f"vanilla generate {spec['id']}: {status} {body}")
+            meta = body.get("meta_info") or {}
+            rows.append(
+                {
+                    "arm": "vanilla-hicache",
+                    "session": spec["source"],
+                    "step": step_index,
+                    "latency_ms": latency_ms,
+                    "cached_tokens": meta.get("cached_tokens"),
+                }
+            )
+            history.extend(body.get("output_ids") or [])
+    return rows
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, help="MemT checkpoint")
+    parser.add_argument("--base-model", required=True, help="same-size base checkpoint")
+    parser.add_argument("--trace", required=True, help="TraceLab JSONL or .jsonl.gz")
+    parser.add_argument("--sessions", type=int, default=8)
+    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--max-total-tokens", type=int, default=8192)
+    parser.add_argument("--max-new-tokens", type=int, default=8)
+    parser.add_argument("--capacity", type=int, default=2)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--keep", action="store_true")
+    args = parser.parse_args(argv)
+
+    specs = load_trace(
+        args.trace,
+        limit=args.sessions,
+        steps=args.steps,
+        max_total_tokens=args.max_total_tokens,
+    )
+    if not specs:
+        raise SystemExit("trace produced no eligible sessions")
+    results = {
+        "config": vars(args),
+        "sessions": [
+            {
+                "id": spec["id"],
+                "source": spec["source"],
+                "prompt_tokens": len(spec["prompt"]),
+                "append_tokens": [len(step) for step in spec["steps"]],
+                "think_ms": spec["think_ms"],
+            }
+            for spec in specs
+        ],
+        "arms": [],
+    }
+    memt = Server(
+        model=args.model,
+        port=args.port,
+        capacity=args.capacity,
+        env={"MEMT_SNAPSHOT_RETENTION": "0"},
+    )
+    vanilla = Server(
+        model=args.base_model,
+        port=args.port,
+        state_dir=memt.state_dir.with_name(memt.state_dir.name + "-vanilla"),
+        kind="sglang",
+    )
+    common_rows = []
+    try:
+        memt.start()
+        client = Client(memt.port)
+        common_rows += run_memt(
+            client, specs, retain_kv=True, max_new_tokens=args.max_new_tokens
+        )
+        common_rows += run_memt(
+            client, specs, retain_kv=False, max_new_tokens=args.max_new_tokens
+        )
+        vanilla.start()
+        client = Client(vanilla.port)
+        common_rows += run_vanilla(
+            client, specs, max_new_tokens=args.max_new_tokens
+        )
+    finally:
+        if not args.keep:
+            memt.stop()
+            memt.cleanup()
+            vanilla.stop()
+            vanilla.cleanup()
+
+    results["rounds"] = common_rows
+    results["arms"] = [
+        summary
+        for arm in ("memory+kv", "memory", "vanilla-hicache")
+        if (summary := _summary(common_rows, arm)) is not None
+    ]
+    path = write_result("e8-trace-baseline", results)
+    print_table(
+        results["arms"],
+        ["arm", "rounds", "mean_ms", "p50_ms", "p95_ms", "max_ms", "cached_tokens"],
+    )
+    print(f"result: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

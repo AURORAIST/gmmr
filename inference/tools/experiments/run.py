@@ -1,4 +1,4 @@
-"""Run one E1-E7 experiment: python -m tools.experiments.run e4 [args...]."""
+"""Run one E1-E8 experiment: python -m tools.experiments.run e4 [args...]."""
 
 import importlib
 import sys
@@ -11,6 +11,7 @@ COMMANDS = {
     "e5": "e5_crash",
     "e6": "e6_storage",
     "e7": "e7_sensitivity",
+    "e8": "e8_trace_baseline",
 }
 
 
