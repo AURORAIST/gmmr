@@ -56,6 +56,7 @@ def load_chat_format(
         "memt-flash",
         "memt-pro",
         "memt-qwen2-adapted",
+        "memt-qwen35-adapted",
     }:
         raise ValueError("Expected a MemT-1.0-Nano, Flash or Pro model directory")
     if chat_encoding_spec not in {"auto", None, "dsv4"}:
@@ -64,6 +65,7 @@ def load_chat_format(
         "memt-nano",
         "memt-pro",
         "memt-qwen2-adapted",
+        "memt-qwen35-adapted",
     }:
         if deepseek_encoder is not None or chat_encoding_spec == "dsv4":
             raise ValueError("DeepSeek encoding requires MemT-1.0-Flash")

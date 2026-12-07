@@ -14,7 +14,7 @@ def snapshot_identity(config, tokenizer):
     if model == "memt-qwen2-adapted":
         backbone = fields["backbone_configs"]
         codec = "qwen2-text-raw-v1"
-    elif model == "memt-nano":
+    elif model in {"memt-nano", "memt-qwen35-adapted"}:
         backbone = fields["backbone_configs"]
         codec = "qwen-text-raw-v1"
     elif model == "memt-pro":

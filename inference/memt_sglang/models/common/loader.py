@@ -9,6 +9,7 @@ patching its resolver.
 """
 
 MEMT_ARCHITECTURES = {
+    "memt_qwen3_5_dense": "MemTQwen35DenseForCausalLM",
     "memt_qwen2": "MemTQwen2ForCausalLM",
     "memt_qwen3_5_moe": "MemTQwen3_5MoeForCausalLM",
     "memt_deepseek_v4": "MemTDeepseekV4ForCausalLM",

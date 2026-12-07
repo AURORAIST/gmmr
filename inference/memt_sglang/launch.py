@@ -242,7 +242,7 @@ def prepare(argv):
                 os.environ.setdefault("SGLANG_DSV4_" + name, value)
     if model == "memt-flash":
         engine.append("--enable-dp-attention")
-    if model == "memt-pro" and not any(
+    if model in {"memt-pro", "memt-qwen35-adapted"} and not any(
         value == "--mamba-ssm-dtype" or value.startswith("--mamba-ssm-dtype=")
         for value in rest
     ):
@@ -405,6 +405,10 @@ def bootstrap(*, worker=True, replay_observer=None):
         from memt_sglang.models.qwen2.hf_config import register_qwen2_config
 
         register_qwen2_config()
+    elif model == "memt-qwen35-adapted":
+        from memt_sglang.models.qwen35.hf_config import register_qwen35_config
+
+        register_qwen35_config()
     elif model == "memt-nano":
         from memt_sglang.models.qwen.hf_config import register_qwen_config
 
@@ -588,6 +592,7 @@ def main(argv=None):
     )
     identity["memory_encoding"] = {
         "memt-qwen2-adapted": "qwen2-text-raw-v1",
+        "memt-qwen35-adapted": "qwen-text-raw-v1",
         "memt-nano": "qwen-text-raw-v1",
         "memt-flash": "deepseek-v4-native-raw-v1",
         "memt-pro": "nemotron-text-raw-v1",

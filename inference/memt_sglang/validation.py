@@ -50,6 +50,13 @@ DISALLOWED_SERVER_FLAGS = (
     "enable_hierarchical_cache",
 )
 MODEL_SERVER_VALUES = {
+    "memt-qwen35-adapted": {
+        "enable_dp_attention": (False,),
+        "dp_size": (1,),
+        "tp_size": (1,),
+        "kv_cache_dtype": ("auto", "bfloat16"),
+        "mamba_ssm_dtype": ("float32",),
+    },
     "memt-qwen2-adapted": {
         "enable_dp_attention": (False,),
         "dp_size": (1,),
@@ -86,6 +93,8 @@ def validate_model_config(config):
     model = memt_model(config)
     if model == "memt-qwen2-adapted":
         from memt_sglang.models.qwen2.config import parse_memory_config
+    elif model == "memt-qwen35-adapted":
+        from memt_sglang.models.qwen35.config import parse_memory_config
     elif model == "memt-nano":
         from memt_sglang.models.qwen.config import parse_memory_config
     elif model == "memt-flash":
