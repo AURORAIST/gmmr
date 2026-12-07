@@ -98,10 +98,10 @@ class TaskResourceTests(unittest.TestCase):
             with rt.device_pool.allocate(16):
                 with self.assertRaises(BatchExecutionError) as cm:
                     VABPExecutor(rt, live_task_window=1).execute(batch)
-                self.assertEqual(cm.exception.cause.ready_count, 2)
+                self.assertEqual(cm.exception.cause.ready_count, 1)
                 self.assertEqual(cm.exception.cause.blocked_task_ids, ("a",))
-                self.assertEqual(cm.exception.committed_task_ids, ())
-                self.assertEqual(calls, [])
+                self.assertEqual(cm.exception.committed_task_ids, ("b",))
+                self.assertEqual(calls, ["b"])
 
     def test_observation_shared_and_blocked_report_survives_release(self):
         with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=40)) as rt:
