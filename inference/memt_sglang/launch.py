@@ -148,6 +148,15 @@ def prepare(argv):
     parser.add_argument(
         "--state-directory", help="Server-owned memory snapshot directory"
     )
+    from memt_sglang.runtime.snapshots import _SUPPORTED_BACKENDS
+
+    parser.add_argument(
+        "--state-backend",
+        choices=_SUPPORTED_BACKENDS,
+        help="Snapshot storage: shared .safetensors only (file), or per-rank "
+        "GMMR mirrors that survive loss of that file (gmmr). Defaults to "
+        "MEMT_STATE_BACKEND when set, else file.",
+    )
     options, rest = parser.parse_known_args(argv)
     from memt_sglang.runtime.config import control_timeout_seconds
 
@@ -155,6 +164,10 @@ def prepare(argv):
         os.environ["MEMT_CONTROL_TIMEOUT_SECONDS"] = str(
             options.control_timeout_seconds
         )
+    if options.state_backend is not None:
+        # Only an explicit flag overrides the environment; otherwise an exported
+        # MEMT_STATE_BACKEND still applies, and control.py defaults to file.
+        os.environ["MEMT_STATE_BACKEND"] = options.state_backend
     timeout = control_timeout_seconds()
     path = Path(options.model_path).expanduser().resolve()
     raw = (path / "config.json").read_bytes()
