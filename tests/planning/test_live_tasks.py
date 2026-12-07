@@ -65,6 +65,32 @@ class LiveTasksTests(unittest.TestCase):
         self.assertEqual(choice.deferred_scan_count, 1)
         self.assertEqual(choice.blocked_task_ids, ("a-blocked", "b-blocked"))
 
+    def test_live_task_scan_never_selects_a_task_before_its_dependencies(self):
+        dependencies = {
+            "a-blocked-prerequisite": frozenset(),
+            "b-not-ready": frozenset({"a-blocked-prerequisite"}),
+            "c-independent-feasible": frozenset(),
+        }
+        scores = {
+            "a-blocked-prerequisite": TaskPrefixScore(
+                0, 1, (((0,), "pool capacity"),), True
+            ),
+            "b-not-ready": TaskPrefixScore(0, 1, (), True),
+            "c-independent-feasible": TaskPrefixScore(8, 1, (), True),
+        }
+        scheduler = LiveTaskScheduler(
+            dependencies,
+            lambda task_id, observation: (scores[task_id], (task_id,)),
+            window=1,
+            observe=lambda: "one-observation",
+        )
+        self.assertEqual(scheduler.select(set()), "c-independent-feasible")
+        choice = scheduler.report().choices[0]
+        self.assertEqual(choice.ready_count, 2)
+        self.assertEqual(choice.scored_count, 2)
+        self.assertEqual(choice.deferred_scan_count, 1)
+        self.assertNotIn("b-not-ready", choice.blocked_task_ids)
+
     def test_task_window_blocked_reports_exhaustive_scan(self):
         dependencies = {
             "a": frozenset(),
