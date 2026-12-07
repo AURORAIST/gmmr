@@ -170,8 +170,8 @@ The follow-on R4 implementation is tracked in
 [`GMMR_R4_VABP_MEMT_VALIDATION.md`](GMMR_R4_VABP_MEMT_VALIDATION.md).
 
 - MemT branch: `integration/gmmr-r4-vabp`.
-- GMMR dependency: `research/r4-memt-vabp` at
-  `1fc78bf7b3131f034b364c8fd52fe8d0fc8c9d8c`.
+- GMMR dependency: `research/r4-memt-vabp-r35` at
+  `76a91f86d990af3dbdc1a35cea1f6e2a5ef3d3e9`.
 - New opt-in: `gmmr_vabp=True`, requiring `gmmr_native=True` and
   `gmmr_pipeline=True`.
 - Live selection is restricted to the current Layer's Head coordinates;
