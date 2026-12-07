@@ -96,6 +96,48 @@ class LivePipelineTests(unittest.TestCase):
             expected[4:6] += 1
             np.testing.assert_array_equal(handle.read(), expected)
 
+    def test_pipeline_scans_past_blocked_window_and_retries_deferred_coordinates(self):
+        pool = DevicePool(80, backend=BytearrayDeviceBackend(), alignment=1)
+        with Runtime(working_set_bytes=0, budget=ResourceBudget(device_bytes=80),
+                     device_pool=pool, device_cache_bytes=80,
+                     owns_device_pool=True) as rt:
+            descriptor = MatrixDescriptor(
+                "float32", (10,), (4,), LayoutDescriptor("r4-deferred", (0,), 0)
+            )
+            data = np.arange(10, dtype=np.float32)
+            handle = rt.create_matrix(descriptor, data)
+            external = {"buffer": rt.device_pool.allocate(56)}
+            try:
+                with handle.lease_device_page((0,)):
+                    pass
+                order = []
+                with handle.begin_transaction() as tx:
+                    plan = PageOutputPlan(
+                        rt, (BoundSource(handle, tx.base_snapshot),),
+                        descriptor, Identity(),
+                    )
+
+                    def kernel(inputs, output, workspace, tile, stream):
+                        order.append(tile.coordinate)
+                        np.add(inputs.pages[0], 1, out=output)
+                        if tile.coordinate == (2,):
+                            external["buffer"].close()
+                            external["buffer"] = None
+
+                    report = execute_live_page_pipeline(
+                        tx, plan, kernel, coordinates=((0,), (1,), (2,)),
+                        ready_window=2,
+                    )
+                    self.assertEqual(order, [(2,), (0,), (1,)])
+                    self.assertEqual(report.completed_tiles, 3)
+                    self.assertEqual(report.deferred_scan_candidates, 1)
+                    self.assertEqual(report.pipeline_depth, 2)
+                    tx.commit()
+            finally:
+                if external["buffer"] is not None:
+                    external["buffer"].close()
+            np.testing.assert_array_equal(handle.read(), data + 1)
+
     def test_vabp_reorders_warm_tiles_inside_r2_two_slot_pipeline(self):
         with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=512)) as rt:
             handle, data = matrix(rt, 8)
