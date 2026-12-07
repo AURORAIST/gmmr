@@ -200,42 +200,46 @@ def _execute_live_page_pipeline_locked(tx, plan, kernel, *, coordinates=None,
 
     def select(ready):
         started = perf_counter()
-        # Nonblocking reap makes completed uploads visible without waiting for
-        # the other in-flight Tile's compute or D2H completion.
-        manager.reap(wait=False)
-        observation = observe_resources(manager)
-        eligible = []
-        blocked = []
-        for index, tile in enumerate(ready):
-            reason = observation.obstruction(tile, plan.output.dtype, scratch_layout)
-            if reason is None:
-                eligible.append((index, tile))
-            else:
-                blocked.append((tile.coordinate, reason))
-        state["blocked"] += len(blocked)
-        if not eligible:
-            raise ResourceBudgetExceeded(
-                f"All ready pipeline Tiles blocked under current in-flight ownership: {blocked}")
+        try:
+            # Nonblocking reap makes completed uploads visible without waiting
+            # for the other in-flight Tile's compute or D2H completion.
+            manager.reap(wait=False)
+            observation = observe_resources(manager)
+            eligible = []
+            blocked = []
+            for index, tile in enumerate(ready):
+                reason = observation.obstruction(tile, plan.output.dtype, scratch_layout)
+                if reason is None:
+                    eligible.append((index, tile))
+                else:
+                    blocked.append((tile.coordinate, reason))
+            state["candidates"] += len(ready)
+            state["maximum"] = max(state["maximum"], len(ready))
+            state["blocked"] += len(blocked)
+            if not eligible:
+                raise ResourceBudgetExceeded(
+                    f"All ready pipeline Tiles blocked under current in-flight ownership: {blocked}"
+                )
 
-        def missing(item):
-            seen = set()
-            total = 0
-            for page in item[1].input_pages:
-                version = page.page_version_id
-                if version not in seen:
-                    seen.add(version)
-                    if version not in observation.available_versions:
-                        total += page.byte_length
-            return total
+            def missing(item):
+                seen = set()
+                total = 0
+                for page in item[1].input_pages:
+                    version = page.page_version_id
+                    if version not in seen:
+                        seen.add(version)
+                        if version not in observation.available_versions:
+                            total += page.byte_length
+                return total
 
-        selected, cost = choose_ready(eligible, cost=missing,
-                                      tie_break=lambda item: item[0])
-        state["candidates"] += len(ready)
-        state["maximum"] = max(state["maximum"], len(ready))
-        state["predicted"] += cost
-        state["completed"] += 1
-        state["seconds"] += perf_counter() - started
-        return selected[1].coordinate
+            selected, cost = choose_ready(
+                eligible, cost=missing, tie_break=lambda item: item[0]
+            )
+            state["predicted"] += cost
+            state["completed"] += 1
+            return selected[1].coordinate
+        finally:
+            state["seconds"] += perf_counter() - started
 
     try:
         admission = execute_page_output_pipeline(
