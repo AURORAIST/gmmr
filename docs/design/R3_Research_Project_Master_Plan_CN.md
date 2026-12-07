@@ -27,9 +27,10 @@
 | R3.5 真实 CUDA 性能与物理重叠 | 尚无当前 R3.4/VABP 结果 | 否 |
 | Task Ready Window 独立收益 | 尚未单独测量 | 否 |
 | R4.1 MemT Native VABP Integration | 两仓库代码与测试已提交；已迁入 `research/r4.2-prep-a` | 只能作为集成实现证据，不能替代 CUDA 验收 |
-| R3.5-Prep-A G1 | 每个 Observation 预构建不可变 Evictable Index 与 Available Version Set；回归测试已写 | 测试与 CPU 微基准尚未运行 |
-| R3.5-Prep-A G2 | Serial / Pipeline 共用坐标 Deferred Queue，完整扫描后才报全局阻塞；回归测试已写 | 测试尚未运行 |
-| R3.5-Prep-A G3 | Task 窗口阻塞后分块扫描；全阻塞 Prefix 会惰性扫描后缀，证明整个 Task 是否存在可执行 Tile | 测试尚未运行 |
+| R3.5-Prep-A G1 | 不可变索引实现与回归测试通过；剩余 best-fit 区间模拟成本尚未单独量化 | 功能验收通过；CPU 微基准待 Prep-B |
+| R3.5-Prep-A G2 | Serial / Pipeline 共用坐标 Deferred Queue；全扫描、有限终止、R4 坐标边界回归通过 | 已通过全量 pytest 验收 |
+| R3.5-Prep-A G3 | Task 窗口扫描、后缀可行性证明与 DAG 约束回归通过 | 已通过全量 pytest 验收 |
+| R3.5-Prep-C 软件验收 | pytest、静态检查、编译、Coverage、MkDocs Strict、Package / Twine | 已通过；421 项、1 skipped、Coverage 88% |
 
 ### 0.2 推进原则
 
@@ -627,8 +628,8 @@ benchmarks/
 ### 8.2 代码与工具准备
 
 - [ ] G1 每 Observation 一次索引/集合构造的回归测试通过；剩余 best-fit 区间模拟开销已量化。
-- [ ] G2 Serial 与 Pipeline DeferredReadyWindow 测试通过；全局无可行候选时有限终止，R4 坐标子集不越界。
-- [ ] G3 Task 窗口外扫描、全阻塞终止和 Prefix 不完整证明测试通过；DAG 依赖保持不变。
+- [x] G2 Serial 与 Pipeline DeferredReadyWindow 测试通过；全局无可行候选时有限终止，R4 坐标子集不越界。
+- [x] G3 Task 窗口外扫描、全阻塞终止和 Prefix 不完整证明测试通过；DAG 依赖保持不变。
 - [ ] G6 CUPTI Trace 支持非对称 H2D / D2H 期望字节。
 - [ ] 四模式 Runner 已实现。
 - [ ] Runner 的 CPU Backend 控制测试全部通过。
@@ -636,6 +637,10 @@ benchmarks/
 - [ ] 旧不等价 Baseline 不再被用作 VABP 对照。
 
 #### R3.5-Prep-A G1–G3 targeted CPU regression commands
+
+The complete pytest run reported 421 tests with 1 skipped and no failures;
+this includes the committed Prep-A regression suite. The G1 best-fit/range-copy
+microbenchmark remains a separate pending measurement.
 
 ```powershell
 python -m unittest tests.planning.test_resource_availability.ResourceAvailabilityTests.test_evictable_version_index_is_built_once_and_read_only -v
@@ -651,17 +656,18 @@ python -m unittest tests.planning.test_live_pipeline.LivePipelineTests.test_scra
 python -m unittest tests.planning.test_live_tasks -v
 ```
 
-These tests are committed but have **not** been executed in the current
-environment. A successful GitHub content write is not a test result.
+These targeted tests have been covered by the user's full local pytest run on
+the Prep-A code baseline. The targeted unittest commands above remain available
+for diagnosis, but the G1 CPU microbenchmark is not covered by that test result.
 
 ### 8.3 软件正确性验收
 
-- [ ] 当前分支完整 CPU Test Suite 通过。
-- [ ] Pyflakes / Compileall 通过。
-- [ ] Coverage 达到仓库门槛。
-- [ ] MkDocs Strict Build 通过。
-- [ ] Package Build / Twine Check 通过。
-- [ ] 所有新增 CPU 回归测试通过。
+- [x] 当前分支完整 CPU Test Suite 通过：pytest 421 项，1 skipped。
+- [x] Pyflakes / Compileall 通过。
+- [x] Coverage 达到仓库门槛：88%。
+- [x] MkDocs Strict Build 通过；设置 `NO_MKDOCS_2_WARNING=1` 后无项目 WARNING / ERROR，18 个设计页面均已纳入 nav。
+- [x] Package Build / Twine Check 通过：生成 sdist 与 wheel，twine check PASSED。
+- [x] 所有新增 CPU 回归测试包含在全量 pytest 验收中并通过。
 
 ### 8.4 目标 GPU 验收
 
@@ -671,6 +677,8 @@ environment. A successful GitHub content write is not a test result.
 - [ ] CUPTI 自检通过，H2D / D2H 非对称字节校验通过。
 - [ ] 至少一次 Nsight Systems 交叉核对。
 - [ ] GPU 温度、频率、外部进程和环境信息可以记录。
+
+软件验收（8.3）现已通过；这不代表 8.2 的 G1 微基准、G6/G7、Runner 或 8.4 目标 GPU 验收通过。
 
 **只有四组准入项全部勾选，才进入正式性能实验。**
 
@@ -733,9 +741,9 @@ Out-of-Core Execution、Page Residency 管理工作的对比，证明差异不�
 
 | 阶段 | 工作 | 交付物 | 结束条件 |
 |---|---|---|---|
-| R3.5-Prep-A | 设计审查与 G1–G13 问题关闭 | 本总文档、风险关闭记录 | 所有 P0 方案冻结 |
+| R3.5-Prep-A | 设计审查与 G1–G3 代码缺陷处理 | 本总文档、Prep-A Review、回归测试 | G1–G3 功能回归通过；G1 微基准单列待测 |
 | R3.5-Prep-B | 模型、Profiler、Runner、Schema | Trace Model、Runner、CUPTI 更新、CPU 测试 | Runner 可在 CPU Backend 生成完整 JSON |
-| R3.5-Prep-C | 软件验收 | 全套测试 / Coverage / Docs / Package 记录 | 全部通过 |
+| R3.5-Prep-C | 软件验收 | 全套测试 / Coverage / Docs / Package 记录 | **已通过：421 tests / 1 skipped / 88% / strict docs / build + twine** |
 | R3.5-Prep-D | 目标 GPU 正确性验收 | CUDA Acceptance Report | E0 全通过 |
 | R3.5-Freeze | 固定配置、环境、Trace、统计和分析脚本 | Experiment Freeze Manifest | Go / No-Go 清单全通过 |
 | R3.5-E1 | Tile 局部性四模式 | Raw JSON、上传统计、分析表 | 正反控制可解释 |
@@ -746,19 +754,22 @@ Out-of-Core Execution、Page Residency 管理工作的对比，证明差异不�
 
 ## 13. 当前下一步
 
-R3.5-Prep-A 的 G1–G3 代码处理已经提交到 `research/r4.2-prep-a`，
-但新增测试尚未运行，因此这三项仍是 **implementation-landed / validation-pending**，
-不能标记为完全关闭。
+R3.5-Prep-A 的 G1–G3 代码已提交，完整 pytest（421 项，1 skipped）通过，
+Pyflakes、Compileall 与 88% Coverage 通过。G2/G3 功能回归已验证；G1 的
+best-fit 区间模拟成本仍需单独做 CPU 微基准，因此不能宣称调度开销已全面优化。
+
+R3.5-Prep-C 软件验收已完成：MkDocs 18 个设计页面已纳入 nav；设置
+`NO_MKDOCS_2_WARNING=1` 后 `mkdocs build --strict` 无项目警告/错误；
+`python -m build` 生成 sdist 与 wheel，`twine check` 通过。此次导航修复
+提交为 `df65604dcdc040f8a70977e9a5ec1fc877d35fae`。
 
 下一步顺序：
-1. 在可访问仓库的开发机拉取 `research/r4.2-prep-a`，运行新增 G1/G2/G3
-   CPU 回归测试；先修复测试或实现问题。
-2. 运行完整 CPU Test Suite、Pyflakes、Compileall、Coverage、MkDocs Strict、
-   Package Build / Twine Check。
-3. 完成 G6/G7：CUPTI 非对称 H2D/D2H 字节、自检、ABI 版本记录和 Nsight 交叉核对。
-4. 实现并 CPU 验证四模式 Runner、Workload Generator 和 JSON Schema。
-5. 更新 MemT 验收文档，使其依赖统一的 R4.2-prep-a GMMR 基线。
-6. 最后才执行 R4.2 真实 CUDA 正确性验收；正式性能实验仍需通过全部 Go / No-Go 门槛。
+1. 进入 R3.5-Prep-B，先完成 G1 剩余区间模拟成本的 CPU 微基准与成本归因。
+2. 完成 G6/G7：CUPTI 非对称 H2D/D2H 字节、自检、ABI 版本记录和 Nsight 交叉核对。
+3. 实现并 CPU 验证四模式 Runner、Workload Generator 和 JSON Schema。
+4. 在目标 CUDA 机器执行 R3.4b / R4.2 MemT 数值、版本、Scratch、回滚和生命周期验收。
+5. 更新 MemT 验收依赖到最终通过软件验收的 GMMR 代码基线。
+6. 完成 Experiment Freeze Manifest 与全部 Go / No-Go 后，才启动正式性能实验。
 
 **当前正式性能实验状态：未启动。**
 
