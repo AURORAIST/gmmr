@@ -4,7 +4,6 @@ import unittest
 import numpy as np
 
 from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime
-from gmmr.errors import ResourceBudgetExceeded
 from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan
 from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion
 from gmmr.planning.live_pages import execute_live_page_plan
