@@ -3,7 +3,7 @@
 ## Branch baseline
 
 - GMMR: `AURORAIST/gmmr`, branch `research/r4-memt-vabp-r35`, dependency commit
-  `5e2c05ffe1d8f30251ae6326959e996b29d2de6e`.
+  `3979da4ae68e4d2bf0091e2ce4ab6b1634833adc`.
 - MemT: `AURORAIST/memt`, branch `integration/gmmr-r4-vabp`, based on
   `integration/gmmr-native-r2`.
 
