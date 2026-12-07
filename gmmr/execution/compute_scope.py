@@ -41,6 +41,92 @@ class ScratchSpec:
 
 
 @dataclass(frozen=True)
+class ScratchLifetime:
+    """Inclusive first/last phase of a named, single-stream scratch value."""
+    name: str
+    first: int
+    last: int
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.name, str) or not self.name
+            or type(self.first) is not int or type(self.last) is not int
+            or not 0 <= self.first <= self.last
+        ):
+            raise ValueError("Invalid scratch lifetime")
+
+
+@dataclass(frozen=True)
+class ScratchPlacement:
+    name: str
+    offset: int
+    nbytes: int
+    first: int
+    last: int
+
+
+@dataclass(frozen=True)
+class ScratchLifetimePlan:
+    placements: tuple[ScratchPlacement, ...]
+    arena_bytes: int
+    alignment: int
+    unshared_bytes: int
+    peak_live_bytes: int
+
+    @classmethod
+    def build(cls, specs, lifetimes, *, alignment):
+        """Deterministic aligned slot reuse; not an optimal packing solver."""
+        specs, lifetimes = tuple(specs), tuple(lifetimes)
+        if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1):
+            raise ValueError("Alignment must be a positive power of two")
+        if any(not isinstance(s, ScratchSpec) for s in specs):
+            raise TypeError("Expected ScratchSpec values")
+        if any(not isinstance(l, ScratchLifetime) for l in lifetimes):
+            raise TypeError("Expected ScratchLifetime values")
+        by_name = {s.name: s for s in specs}
+        life = {l.name: l for l in lifetimes}
+        if len(by_name) != len(specs) or len(life) != len(lifetimes) or set(by_name) != set(life):
+            raise ValueError("Exactly one lifetime is required per scratch name")
+        alignment = max((alignment, *(s.alignment for s in specs)))
+        def rounded(n):
+            return (n + alignment - 1) // alignment * alignment
+
+        # First and last are inclusive. Equal endpoints conflict. Slots may
+        # grow while planning; no physical address is assigned until the end.
+        slots = []
+        assignment = {}
+        events = {}
+        for l in sorted(lifetimes, key=lambda l: (l.first, l.last, l.name)):
+            size = rounded(by_name[l.name].nbytes)
+            available = [i for i, (_, end) in enumerate(slots) if end < l.first]
+            if available:
+                i = min(available, key=lambda i: (
+                    max(0, size - slots[i][0]), max(size, slots[i][0]), i
+                ))
+                slots[i] = (max(size, slots[i][0]), l.last)
+            else:
+                i = len(slots)
+                slots.append((size, l.last))
+            assignment[l.name] = i
+            n = by_name[l.name].nbytes
+            events[l.first] = events.get(l.first, 0) + n
+            events[l.last + 1] = events.get(l.last + 1, 0) - n
+        offsets, total = [], 0
+        for size, _ in slots:
+            offsets.append(total)
+            total += size
+        live = peak = 0
+        for phase in sorted(events):
+            live += events[phase]
+            peak = max(peak, live)
+        return cls(
+            tuple(ScratchPlacement(s.name, offsets[assignment[s.name]], s.nbytes,
+                                   life[s.name].first, life[s.name].last) for s in specs),
+            total, alignment, sum(rounded(s.nbytes) for s in specs), peak,
+        )
+
+
+@dataclass(frozen=True)
 class ExternalCudaEnvelope:
     """Allocator-reserved limit including model, pool and allocator cache.
 
@@ -82,7 +168,8 @@ class DeviceComputeScope:
     or other owners. Only one such scope per Runtime is supported.
     """
 
-    def __init__(self, runtime, specs, *, page_working_bytes, stream=None, external=None):
+    def __init__(self, runtime, specs, *, page_working_bytes, stream=None, external=None,
+                 lifetimes=None):
         if type(page_working_bytes) is not int or page_working_bytes < 0:
             raise ValueError("page_working_bytes must be a nonnegative integer")
         if external is not None and not isinstance(external, ExternalCudaEnvelope):
@@ -93,6 +180,11 @@ class DeviceComputeScope:
             raise TypeError("Expected ScratchSpec values")
         if len({s.name for s in self.specs}) != len(self.specs):
             raise ValueError("Duplicate scratch name")
+        self.lifetimes = None if lifetimes is None else tuple(lifetimes)
+        self.lifetime_plan = None
+        self._placements = {}
+        self._spec_by_name = {s.name: s for s in self.specs}
+        self._phase = 0
         self.page_working_bytes = page_working_bytes
         self.stream = stream
         self.external = external
@@ -143,8 +235,16 @@ class DeviceComputeScope:
                 raise ValueError("CUDA envelope/stream requires CUDA")
             if not cuda and any(s.dtype == "bfloat16" for s in self.specs):
                 raise ValueError("BF16 scratch requires the CUDA backend")
+            allocation_specs = self.specs
             scratch = sum(s.nbytes for s in self.specs)
             aligned = sum(s.nbytes + max(pool.alignment, s.alignment) - 1 for s in self.specs)
+            if self.lifetimes is not None:
+                self.lifetime_plan = ScratchLifetimePlan.build(
+                    self.specs, self.lifetimes, alignment=pool.alignment)
+                self._placements = {p.name: p for p in self.lifetime_plan.placements}
+                scratch = self.lifetime_plan.arena_bytes
+                aligned = scratch + (self.lifetime_plan.alignment - 1 if scratch else 0)
+                allocation_specs = (ScratchSpec("__scratch_arena", "uint8", (scratch,)),) if scratch else ()
             total = aligned + self.page_working_bytes
             if total > pool.capacity_bytes:
                 raise ResourceBudgetExceeded("Layer scratch and page working set exceed DevicePool")
@@ -160,13 +260,17 @@ class DeviceComputeScope:
                 rt._compute_scope = self
             self._active = True
             try:
-                for spec in self.specs:
+                for spec in allocation_specs:
                     buffer = rt.device_residency.allocate_workspace_buffer(
-                        spec.nbytes, alignment=spec.alignment, owner="compute:" + spec.name)
+                        spec.nbytes,
+                        alignment=(self.lifetime_plan.alignment if self.lifetime_plan is not None
+                                   else spec.alignment),
+                        owner="compute:" + spec.name)
                     self._owners.append([buffer, None])
                     lease = buffer.lease(owner="compute:" + spec.name)
                     self._owners[-1][1] = lease
-                    self._views[spec.name] = lease.view(spec.dtype, spec.shape)
+                    if self.lifetime_plan is None:
+                        self._views[spec.name] = lease.view(spec.dtype, spec.shape)
                 return self
             except BaseException as error:
                 try:
@@ -175,10 +279,34 @@ class DeviceComputeScope:
                     error.add_note(f"Compute scope cleanup remains owned: {cleanup}")
                 raise
 
+    def _check_stream(self):
+        if self._torch is not None and self._torch.cuda.current_stream(self._device) != self.stream:
+            raise RuntimeError("Scratch lifetime requires the owning compute stream")
+
+    def advance(self, phase):
+        """Declare all previous-phase uses submitted; same-stream order suffices.
+
+        Borrowed views must no longer be used after their declared last phase.
+        Retaining a raw NumPy/Torch view is not mechanically preventable.
+        """
+        if not self._active or self.lifetime_plan is None:
+            raise RuntimeError("No active scratch lifetime plan")
+        self._check_stream()
+        if type(phase) is not int or phase < self._phase:
+            raise ValueError("Scratch phases must advance monotonically")
+        self._phase = phase
+
     def view(self, name):
         if not self._active:
             raise RuntimeError("Compute scope is not active")
-        return self._views[name]
+        if self.lifetime_plan is None:
+            return self._views[name]
+        self._check_stream()
+        place = self._placements[name]
+        if not place.first <= self._phase <= place.last:
+            raise RuntimeError(f"Scratch {name} is not live in phase {self._phase}")
+        spec = self._spec_by_name[name]
+        return self._owners[0][1].view(spec.dtype, spec.shape, relative_offset=place.offset)
 
     def check_external(self):
         """Boundary observation, not a measurement of transient peak."""
