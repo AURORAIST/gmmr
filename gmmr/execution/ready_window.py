@@ -3,7 +3,7 @@
 The normal path remains bounded by the configured window. Only when every
 candidate in that window is resource-blocked do we scan deferred and future
 coordinates in bounded chunks. Deferred state stores coordinates, not
-materialized Tile plans.
+materialized Tile plans; its high-water mark is exposed for measurement.
 """
 
 from collections import deque
@@ -33,7 +33,7 @@ class DeferredReadyWindow:
         raise ValueError("selector must return a coordinate from the supplied window")
 
     def _defer(self, coordinates):
-        self._defer(coordinates)
+        self._deferred.extend(coordinates)
         self.deferred_peak = max(self.deferred_peak, len(self._deferred))
 
     def refill(self):
@@ -60,7 +60,7 @@ class DeferredReadyWindow:
         The old deferred queue is scanned once, in bounded chunks, followed by
         not-yet-seen source Tiles. Blocked candidates are rotated to the tail.
         This gives every deferred coordinate a chance after resource state
-        changes, without materializing the entire remaining plan.
+        changes, without materializing the entire remaining plan as Tile plans.
         """
         current_coordinates = [tile.coordinate for tile in self.ready]
         self.ready.clear()
@@ -76,19 +76,19 @@ class DeferredReadyWindow:
                 selected_coordinate = selector(tuple(candidates))
             except ResourceBudgetExceeded as exc:
                 last_error = exc
-                self._deferred.extend(coordinates)
+                self._defer(coordinates)
                 scanned += count
                 deferred_remaining -= count
                 continue
             except BaseException:
-                self._deferred.extend(coordinates)
+                self._defer(coordinates)
                 self._defer(current_coordinates)
                 raise
             selected = self._take_selected(candidates, selected_coordinate)
-            self._deferred.extend(
+            self._defer(
                 tile.coordinate for tile in candidates if tile is not selected
             )
-            self._deferred.extend(current_coordinates)
+            self._defer(current_coordinates)
             scanned += count
             return selected, scanned
 
@@ -101,24 +101,27 @@ class DeferredReadyWindow:
                 selected_coordinate = selector(tuple(candidates))
             except ResourceBudgetExceeded as exc:
                 last_error = exc
-                self._deferred.extend(coordinates)
+                self._defer(coordinates)
                 scanned += len(candidates)
                 continue
             except BaseException:
-                self._deferred.extend(coordinates)
-                self._deferred.extend(current_coordinates)
+                self._defer(coordinates)
+                self._defer(current_coordinates)
                 raise
             selected = self._take_selected(candidates, selected_coordinate)
-            self._deferred.extend(
+            self._defer(
                 tile.coordinate for tile in candidates if tile is not selected
             )
-            self._deferred.extend(current_coordinates)
+            self._defer(current_coordinates)
             scanned += len(candidates)
             return selected, scanned
 
-        self._deferred.extend(current_coordinates)
-        raise ResourceBudgetExceeded(
+        self._defer(current_coordinates)
+        error = ResourceBudgetExceeded(
             "No resource-feasible Tile exists in the remaining plan after "
             f"scanning {scanned} deferred/future candidate(s); "
             f"last window obstruction: {last_error}"
-        ) from last_error
+        )
+        error.scanned_candidates = scanned
+        error.deferred_queue_peak = self.deferred_peak
+        raise error from last_error
