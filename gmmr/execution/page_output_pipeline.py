@@ -33,6 +33,7 @@ class PipelineAdmission:
     scratch_alignment: int = 1
     backpressure_drains: int = 0
     deferred_scan_candidates: int = 0
+    deferred_queue_peak: int = 0
 
 
 def _tiles(plan, coordinates):
@@ -407,6 +408,7 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
                     admission,
                     backpressure_drains=backpressure_drains,
                     deferred_scan_candidates=deferred_scan_candidates,
+                    deferred_queue_peak=cursor.deferred_peak,
                 )
             while pipeline.pending:
                 pipeline.finalize_oldest()
