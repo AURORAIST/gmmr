@@ -180,6 +180,11 @@ def _failure_rollback_probe(runtime, sessions, blocks, hidden):
     if len(runtime._matrix_bridge.groups[layer]) < 2:
         raise RuntimeError("Failure probe requires at least two Head Pages")
 
+    published_handle = sessions.sessions["a"]
+    published_record = sessions.states.resolve(published_handle)
+    published_slot = published_record.external_slot.slot_id
+    published_version = published_record.content_version
+    published_manifest = runtime._matrix_bridge._slot(published_slot).manifest_id
     before = {
         item: _read_layer(runtime, sessions, "a", item)
         for item in layers
@@ -217,14 +222,30 @@ def _failure_rollback_probe(runtime, sessions, blocks, hidden):
     if not injected or calls < 2:
         raise RuntimeError("Native Page pipeline did not reach the injected failure")
     sessions.abort("a", "r4-failure")
+    after_record = sessions.states.resolve(sessions.sessions["a"])
+    after_slot = after_record.external_slot.slot_id
+    after_manifest = runtime._matrix_bridge._slot(after_slot).manifest_id
     after = {
         item: _read_layer(runtime, sessions, "a", item)
         for item in layers
     }
     _compare(before, after, label="failure_rollback", atol=0.0)
+    if (
+        after_slot != published_slot
+        or after_record.content_version != published_version
+        or after_manifest != published_manifest
+    ):
+        raise RuntimeError(
+            "Failed VABP candidate changed the published slot, Manifest or content version"
+        )
     return {
         "injected_head_calls": calls,
         "published_state_unchanged": True,
+        "published_slot_unchanged": True,
+        "published_manifest_unchanged": True,
+        "content_version_unchanged": True,
+        "content_version": published_version,
+        "manifest_id": published_manifest,
         "aborted_transaction": "r4-failure",
     }
 
