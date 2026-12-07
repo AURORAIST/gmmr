@@ -3,7 +3,8 @@
 ## Branch baseline
 
 - GMMR: `AURORAIST/gmmr`, unified branch `research/r4.2-prep-a`, dependency commit
-  `e31e511c645cac2890498ac4b23e049f4c3db809`.
+  `0218c603323cb73c07362bfc6596a7f1fdca2069`.
+- Unified GMMR Prep-A HEAD at this documentation revision: `0218c603323cb73c07362bfc6596a7f1fdca2069`.
 - Original R4.1 provenance: branch `research/r4-memt-vabp-r35`, commit
   `76a91f86d990af3dbdc1a35cea1f6e2a5ef3d3e9`; this branch diverged from the
   latest R3.5 line and is not the current dependency pin.
