@@ -89,6 +89,7 @@ class Transaction:
         self._relayout_applied = False
         self._device_candidate = None
         self._device_candidate_failed = False
+        self._device_tile_cleanup = None
 
     def _ensure_open(self, *, for_rollback=False):
         if self._closed:
@@ -712,6 +713,9 @@ class Transaction:
         self._ensure_open(for_rollback=True)
         if self._device_candidate is not None:
             self._device_candidate.discard()
+        if self._device_tile_cleanup is not None:
+            self._device_tile_cleanup.close()
+            self._device_tile_cleanup = None
         self._staged_pages.clear()
         self._close()
 
