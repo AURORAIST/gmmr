@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sys
+from dataclasses import asdict
 from importlib import metadata
 from pathlib import Path
 
@@ -161,6 +162,14 @@ def prepare(argv):
     parser.add_argument("--config", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
+        "--state-provider-mode", choices=("auto", "native", "legacy"), default="auto"
+    )
+    parser.add_argument("--enable-gdn-state-provider", action="store_true")
+    parser.add_argument("--gdn-state-provider-audit", action="store_true")
+    parser.add_argument("--gdn-state-offload", action="store_true")
+    parser.add_argument("--gdn-offload-hbm-bytes", type=int, default=32 << 20)
+    parser.add_argument("--gdn-offload-host-bytes", type=int, default=512 << 20)
+    parser.add_argument(
         "--control-timeout-seconds",
         type=float,
         help="Tokenizer/worker control timeout (default 180 seconds)",
@@ -212,6 +221,37 @@ def prepare(argv):
     runtime = validate_runtime_config(
         config, json.loads(options.json_model_override_args), capacity_overrides
     )
+    if runtime["matrix_hbm_bytes"] and not runtime["matrix_window_bytes"]:
+        from memt_sglang.runtime.state.geometry import streaming_window_bytes
+
+        runtime["matrix_window_bytes"], _ = streaming_window_bytes(
+            memory_config.state_shapes,
+            runtime["matrix_hbm_bytes"],
+            runtime["matrix_buffers"],
+        )
+    if runtime["matrix_hbm_bytes"]:
+        from memt_sglang.models.common.workspace import memt_workspace_requirements
+        from memt_sglang.runtime.matrix.workspace import plan_streaming_workspace
+
+        workspace = plan_streaming_workspace(
+            memt_workspace_requirements(
+                memory_config.state_shapes, runtime["matrix_window_bytes"]
+            ),
+            runtime["matrix_hbm_bytes"],
+            runtime["matrix_window_bytes"],
+            runtime["matrix_buffers"],
+            runtime["matrix_max_tokens"],
+        )
+        if (
+            options.matrix_max_tokens is not None
+            and options.matrix_max_tokens > workspace.max_tokens
+        ):
+            raise ValueError(
+                f"--matrix-max-tokens={options.matrix_max_tokens} exceeds the "
+                f"{workspace.max_tokens}-token workspace admitted by --matrix-hbm-bytes; "
+                "raise the HBM budget or lower the token limit"
+            )
+        runtime["matrix_max_tokens"] = workspace.max_tokens
     if runtime["host_state_capacity"]:
         from memt_sglang.runtime.state.host_budget import (
             HostPoolConfig,
@@ -265,6 +305,10 @@ def prepare(argv):
     strict_requested = (
         os.environ.get("MEMT_NUMERICS") == "strict"
         or "--enable-deterministic-inference" in engine
+        or (
+            os.environ.get("MEMT_NUMERICS", "auto") == "auto"
+            and model in {"memt-qwen2-adapted", "memt-qwen35-adapted"}
+        )
     )
     if strict_requested:
         if os.environ.get("MEMT_NUMERICS") == "fast":
@@ -294,6 +338,40 @@ def prepare(argv):
         if "--disable-custom-all-reduce" not in engine:
             engine.append("--disable-custom-all-reduce")
         engine.append("--enforce-disable-flashinfer-allreduce-fusion")
+    from memt_sglang.models.common.state_provider import native_state_api
+
+    state_api = native_state_api(options.state_provider_mode)
+    if options.gdn_state_offload:
+        options.enable_gdn_state_provider = True
+    if options.enable_gdn_state_provider or options.gdn_state_provider_audit:
+        if (
+            state_api is None
+            or getattr(state_api, "STATE_POOL_BINDING_API_VERSION", None) != 1
+        ):
+            raise RuntimeError(
+                "GDN state integration requires the updated native state-provider patch"
+            )
+        if options.enable_gdn_state_provider:
+            engine.append("--enable-gdn-state-provider")
+        if options.gdn_state_provider_audit:
+            engine.append("--gdn-state-provider-audit")
+        if options.gdn_state_offload:
+            from importlib import import_module
+
+            gdn_api = import_module("sglang.srt.model_executor.gdn_state_provider")
+            if getattr(gdn_api, "GDN_OFFLOAD_API_VERSION", None) != 1:
+                raise RuntimeError(
+                    "GDN offload requires the updated native offload patch"
+                )
+            engine.extend(
+                [
+                    "--gdn-state-offload",
+                    "--gdn-offload-hbm-bytes",
+                    str(options.gdn_offload_hbm_bytes),
+                    "--gdn-offload-host-bytes",
+                    str(options.gdn_offload_host_bytes),
+                ]
+            )
     identity = {
         "schema_version": 1,
         "control_timeout_seconds": timeout,
@@ -301,7 +379,35 @@ def prepare(argv):
         "chunk_tokens": memory_config.chunk_tokens,
         "sglang_version": SGLANG_VERSION,
         "sglang_reference_commit": SGLANG_REFERENCE_COMMIT,
+        "state_provider": {
+            "mode": "native" if state_api is not None else "legacy",
+            "api_version": 1 if state_api is not None else None,
+            "implementation_sha256": hashlib.sha256(
+                Path(state_api.__file__).read_bytes()
+            ).hexdigest()
+            if state_api is not None
+            else None,
+        },
+        "gdn_state_provider": {
+            "enabled": options.enable_gdn_state_provider,
+            "audit": options.gdn_state_provider_audit,
+            "implementation_sha256": hashlib.sha256(
+                (Path(state_api.__file__).parent / "gdn_state_provider.py").read_bytes()
+            ).hexdigest()
+            if options.enable_gdn_state_provider or options.gdn_state_provider_audit
+            else None,
+        },
         "config_sha256": hashlib.sha256(raw).hexdigest(),
+        "gdn_offload": {
+            "enabled": options.gdn_state_offload,
+            "hbm_budget_bytes": options.gdn_offload_hbm_bytes,
+            "host_budget_bytes": options.gdn_offload_host_bytes,
+            "implementation_sha256": hashlib.sha256(
+                (Path(state_api.__file__).parent / "gdn_offload.py").read_bytes()
+            ).hexdigest()
+            if options.gdn_state_offload
+            else None,
+        },
         "model_revision": config.get("_commit_hash"),
         "memt_checkpoint_id": config.get("memt_checkpoint_id"),
         "memt_runtime": runtime,
@@ -362,6 +468,7 @@ def prepare(argv):
             "whole_model_determinism": False,
         }
     if runtime["matrix_hbm_bytes"]:
+        identity["streaming_workspace"] = asdict(workspace)
         from memt_sglang.runtime.matrix.page_table import metadata_budget_bytes
 
         identity["state_capacity"]["host_bytes"] = identity["state_capacity"][
@@ -609,6 +716,7 @@ def main(argv=None):
     os.environ["SGLANG_OPT_FP8_WO_A_GEMM"] = "0"
     os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "memt_sglang.models.registry"
     os.environ["MEMT_SGLANG_MODEL"] = identity["model"]
+    os.environ["MEMT_STATE_PROVIDER_MODE"] = options.state_provider_mode
     os.environ["MEMT_MODEL_IDENTITY"] = identity["config_sha256"]
     os.environ["MEMT_STATE_DIRECTORY"] = (
         str(Path(options.state_directory).resolve()) if options.state_directory else ""
@@ -641,6 +749,11 @@ def main(argv=None):
     from memt_sglang.runtime.server.http import install_http
 
     args = prepare_server_args(engine)
+    from memt_sglang.runtime.state.workspace import streaming_admission
+
+    identity["streaming_admission"] = streaming_admission(
+        args, RuntimeConfig(**identity["memt_runtime"])
+    )
     resolve_mhc_prewarm(identity["model"], args.chunked_prefill_size)
     sync_graph_config(args)
     validate_server_args(

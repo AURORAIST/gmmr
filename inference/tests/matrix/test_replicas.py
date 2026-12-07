@@ -171,3 +171,41 @@ def test_recycled_slot_does_not_reassign_historical_costs_to_next_tenant():
     tenants = ledger.snapshot()["by_tenant"]
     assert tenants["a"]["h2d_bytes"] == 100
     assert tenants["b"]["h2d_bytes"] == 20
+
+
+def test_completion_query_failure_retries_one_unpin_and_retains_ticket():
+    pages, refs, windows = fixture()
+    ticket = windows.prefetch(refs[:1])
+    ticket.submitted, ticket.completion = True, ticket.ready
+    windows._inflight.append(ticket)
+    # First query sees completion; the PageManager query then fails. A retry
+    # must neither lose the submitted ticket nor enqueue a duplicate unpin.
+    with patch.object(
+        ticket.completion,
+        "query",
+        side_effect=[True, RuntimeError("event failed"), True],
+    ):
+        with pytest.raises(RuntimeError, match="event failed"):
+            windows._reclaim()
+        assert ticket in windows._inflight and len(pages._pending) == 1
+        assert pages.records[refs[0]].references == 2
+        windows.drain()
+    assert ticket.released and not windows._inflight and not windows.quarantine
+    assert not pages._pending and pages.records[refs[0]].references == 1
+
+
+def test_failed_drain_confirmation_keeps_lane_retryable():
+    pages, refs, windows = fixture()
+    ticket = windows.prefetch(refs[:1])
+    ticket.submitted, ticket.completion = True, ticket.ready
+    windows._inflight.append(ticket)
+    with patch.object(
+        ticket.completion, "synchronize", side_effect=RuntimeError("unconfirmed")
+    ):
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            windows.drain()
+    assert not ticket.released and ticket in windows._inflight
+    assert ticket.lane in windows.quarantine
+    windows.drain()
+    assert ticket.released and not windows._live and not windows._inflight
+    assert pages.records[refs[0]].references == 1

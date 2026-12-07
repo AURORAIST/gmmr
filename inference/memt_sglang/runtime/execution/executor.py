@@ -168,7 +168,8 @@ class MemoryRuntime:
             for rid in (forward_batch.rids or [])
         ]
         plan = StepPlan.from_batch(batch)
-        if self.pool.host_backed and plan.token_count > getattr(
+        managed_tokens = sum(sample.stop - sample.start for sample in plan.samples)
+        if self.pool.host_backed and managed_tokens > getattr(
             self.pool, "matrix_max_tokens", 256
         ):
             raise ValueError(
@@ -300,7 +301,7 @@ class MemoryRuntime:
                 sample.request.operation == "commit" for sample in plan.samples
             ),
         )
-        self.metrics.increment("memt_forward_tokens_total", plan.token_count)
+        self.metrics.increment("memt_forward_tokens_total", managed_tokens)
         return plan
 
     def metrics_snapshot(self):
@@ -339,6 +340,26 @@ class MemoryRuntime:
                 self.host_pool.config.backing_path is not None
             )
         matrix_ledger_snapshot = None
+        native_manager = getattr(self, "native_state_provider_manager", None)
+        if native_manager is not None:
+            native_pools = getattr(native_manager, "native_pools", {})
+            gauges.update(
+                memt_state_provider_native=1,
+                memt_state_provider_reserved_bytes=native_manager.reserved_bytes,
+                memt_state_provider_forward_total=native_manager.forwards_completed,
+                memt_state_provider_failed_forward_total=native_manager.forwards_failed,
+                memt_state_provider_native_pool_payload_bytes=sum(
+                    p.payload_bytes for p in native_pools.values()
+                ),
+                memt_state_provider_native_pool_count=len(native_pools),
+            )
+            gdn = native_pools.get("gdn")
+            if gdn is not None:
+                gauges.update(
+                    memt_gdn_state_layers=len(gdn.layer_ids),
+                    memt_gdn_state_slots=gdn.slot_capacity,
+                    memt_gdn_state_payload_bytes=gdn.payload_bytes,
+                )
         if self._matrix_bridge is not None and self._matrix_ledger is not None:
             pages = self._matrix_bridge.pages
             if pages.replicas is not None:
@@ -351,6 +372,24 @@ class MemoryRuntime:
                     ),
                 )
             matrix_ledger_snapshot = self._matrix_ledger.snapshot()
+            gauges.update(
+                {
+                    "memt_ledger_" + name: value
+                    for name, value in self._matrix_ledger.diagnostics().items()
+                }
+            )
+            if self._matrix_bridge.pages.device.type == "cuda":
+                import resource
+
+                gauges["memt_worker_cpu_maxrss_bytes"] = (
+                    resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+                )
+                gauges["memt_worker_cuda_allocated_bytes"] = (
+                    torch.cuda.memory_allocated(self._matrix_bridge.pages.device)
+                )
+                gauges["memt_worker_cuda_reserved_bytes"] = torch.cuda.memory_reserved(
+                    self._matrix_bridge.pages.device
+                )
             totals = matrix_ledger_snapshot["totals"]
             gauges["memt_ledger_hbm_byte_seconds"] = totals["logical_hbm_byte_seconds"]
             gauges["memt_ledger_physical_hbm_byte_seconds"] = totals[
@@ -510,16 +549,19 @@ class MemoryRuntime:
 
         adapter = self.matrix_adapter(layer, compute)
         if self.pool.host_backed:
-            # Full packed projections/gates/output and per-head writer operands.
-            # Check before projecting any payload; never materialize full state.
-            workspace = (
-                len(rows) * compute.num_heads * compute.head_dim * 32
-                + 4 * self._tiled_window_bytes
-            )
+            # Admit the declared phases before projecting any payload. Shape,
+            # dtype and kernel-specific formulas are owned by the adapter.
+            requirements = adapter.contract.workspace
+            if requirements is None:
+                raise ValueError("Host-backed adapters must declare workspace phases")
+            workspace = requirements.scratch_bytes(len(rows))
             pages = self._matrix_bridge.pages
             if workspace > pages.scratch_capacity:
                 raise MemoryError(
-                    "Packed projection and writer workspace exceed the HBM ticket"
+                    f"Layer {layer} needs a {workspace}-byte projection and writer "
+                    f"workspace (token operands plus stage/metadata reserve), but "
+                    f"the HBM ticket leaves {pages.scratch_capacity} bytes after the "
+                    f"declared window; raise the HBM budget or lower the window"
                 )
             pages.workspace_peak = max(getattr(pages, "workspace_peak", 0), workspace)
             self._matrix_ledger.record_scratch_peak(

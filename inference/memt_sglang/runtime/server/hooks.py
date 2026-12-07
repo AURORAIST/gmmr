@@ -287,6 +287,10 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
 def install_sglang_hooks() -> None:
     """Called by the external model package, after the strict version check."""
     require_sglang()
+    from memt_sglang.models.common.state_provider import native_state_api
+
+    if native_state_api() is not None:
+        return
     from sglang.srt.model_executor.model_runner import ModelRunner
 
     install_alloc_memory_pool_hook(ModelRunner)

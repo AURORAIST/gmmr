@@ -136,7 +136,10 @@ def run(
                             ],
                             "tenant_budget_bytes": 1 << 30,
                             "tenant_default_id": "big",
-                            "tenant_sessions": [["tenant-validation-b", "small"]],
+                            "tenant_sessions": [
+                                ["tenant-validation-b", "small"],
+                                ["tenant-validation-small", "small"],
+                            ],
                         }
                     }
                 ),
@@ -177,6 +180,12 @@ def run(
                     session_prefix="tenant-validation-" if tenants else None,
                 )
                 if tenants:
+                    from tenant_competition import run_http_competition
+
+                    competition = run_http_competition(url, checkpoint)
+                    (output / f"{profile}-competition.json").write_text(
+                        json.dumps(competition, indent=2) + "\n"
+                    )
                     with urlopen(url + "/memt/metrics", timeout=10) as response:
                         metrics = response.read().decode()
                     assert "memt_fair_served_total" in metrics

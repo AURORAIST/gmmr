@@ -14,6 +14,7 @@ from memt_sglang.runtime.residency.config import (
     materialized_state_capacity,
 )
 from memt_sglang.runtime.state.capacity import format_report, plan_capacity
+from memt_sglang.runtime.state.geometry import streaming_window_bytes
 from memt_sglang.runtime.state.host import HostStatePool
 from memt_sglang.runtime.state.host_budget import HostPoolConfig
 from memt_sglang.runtime.state.paged import PagedStatePool
@@ -61,7 +62,7 @@ def _tenant_pool(config):
     return pool
 
 
-def create_state_runtime(shapes, config, device):
+def create_state_runtime(shapes, config, device, *, register_shutdown=True):
     host = None
     backing = config.host_state_backing or None
     if backing and torch.distributed.is_initialized():
@@ -95,6 +96,35 @@ def create_state_runtime(shapes, config, device):
         host_budget_bytes=config.host_state_max_bytes if host is not None else None,
     )
     if config.matrix_hbm_bytes:
+        if not config.matrix_window_bytes:
+            window, target = streaming_window_bytes(
+                shapes, config.matrix_hbm_bytes, config.matrix_buffers
+            )
+            config = replace(config, matrix_window_bytes=window)
+            if window < target:
+                logger.warning(
+                    "Bounded HBM %d bytes admits a %d-byte window, below the %d-byte "
+                    "layer target: more window stages per layer are required",
+                    config.matrix_hbm_bytes,
+                    window,
+                    target,
+                )
+            else:
+                logger.info(
+                    "Bounded HBM resolved a %d-byte window: one stage per layer",
+                    window,
+                )
+        from memt_sglang.models.common.workspace import memt_workspace_requirements
+        from memt_sglang.runtime.matrix.workspace import plan_streaming_workspace
+
+        workspace = plan_streaming_workspace(
+            memt_workspace_requirements(shapes, config.matrix_window_bytes),
+            config.matrix_hbm_bytes,
+            config.matrix_window_bytes,
+            config.matrix_buffers,
+            config.matrix_max_tokens,
+        )
+        config = replace(config, matrix_max_tokens=workspace.max_tokens)
         report = replace(
             report,
             gpu_bytes=config.matrix_hbm_bytes,
@@ -118,7 +148,8 @@ def create_state_runtime(shapes, config, device):
     )
     gpu.matrix_max_tokens = config.matrix_max_tokens
     runtime = MemoryRuntime(gpu, host_pool=host, tenancy=_tenant_pool(config))
-    atexit.register(runtime.close)
+    if register_shutdown:
+        atexit.register(runtime.close)
     logger.info(
         "MemT state capacity: mode=%s GPU slots=%d bytes=%d Host slots=%d bytes=%d "
         "pinned staging bytes=%d host backing=%s",

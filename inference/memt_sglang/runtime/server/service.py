@@ -65,6 +65,7 @@ class SessionService:
         self.max_sessions = config.max_sessions_per_rank
         self.max_prefill_tokens = identity["max_prefill_tokens"]
         self.chunk_tokens = identity["chunk_tokens"]
+        self.streaming_admission = identity.get("streaming_admission")
         self.sessions = {}
         self.clock = clock
         self.native_stream_incremental = native_stream_incremental or (lambda: False)
@@ -104,6 +105,7 @@ class SessionService:
             "max_prefill_tokens": self.max_prefill_tokens,
             "snapshot_identity": self.snapshot_identity,
             "memory_encoding": self.memory_encoding,
+            "streaming_admission": self.streaming_admission,
         }
 
     def _check_epoch(self, epoch):
@@ -490,7 +492,7 @@ class SessionService:
 
     async def prepare(self, payload):
         self._check_epoch(payload.get("memt_epoch"))
-        request = validate_payload(payload, max_prefill_tokens=self.max_prefill_tokens)
+        request = validate_payload(payload)
         state = self._owned(request.session, payload.get("memt_lease"))
         if payload.get("session_params") and not state.retain_kv:
             raise SessionError("Session was not created with retain_kv")
@@ -501,6 +503,21 @@ class SessionService:
                 raise SessionError(
                     "KV continuation requires the exact acknowledged token prefix"
                 )
+        prefill_tokens = len(ids) - (
+            len(state.context_ids)
+            if request.operation == "query" and state.retain_kv
+            else 0
+        )
+        limit = self.max_prefill_tokens
+        if self.streaming_admission:
+            limit = min(limit, self.streaming_admission["max_input_tokens_per_request"])
+        if prefill_tokens > limit:
+            raise ValueError(
+                f"MemT prefill has {prefill_tokens} tokens, exceeding its admitted "
+                f"{limit}-token input/workspace limit; raise --matrix-hbm-bytes and "
+                "--matrix-max-tokens (and native --max-prefill-tokens if needed), "
+                "or lower --prefill-max-requests"
+            )
         permit = None
         if self.fairness is not None:
             permit = await self.fairness.acquire(

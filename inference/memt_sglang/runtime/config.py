@@ -97,8 +97,17 @@ class RuntimeConfig:
         if self.matrix_window_bytes % 4:
             raise ValueError("Matrix windows must align to FP32 elements")
         if self.matrix_hbm_bytes and (
-            not self.matrix_host_bytes or not self.matrix_window_bytes
-            or self.matrix_hbm_bytes < (self.matrix_buffers + 8) * self.matrix_window_bytes
+            not self.matrix_host_bytes
+            # A zero window means "derive it from the layer geometry": the window
+            # then serves one whole layer per stage, which is the granularity that
+            # keeps dispatch cost off the critical path.
+            or (
+                self.matrix_window_bytes
+                # One stage never exceeds the window, so its materialisation copy
+                # is at most one further window; the lanes cover the rest.
+                and self.matrix_hbm_bytes
+                < (self.matrix_buffers + 1) * self.matrix_window_bytes
+            )
         ):
             raise ValueError("Streaming budgets must cover Host, GPU windows and execution scratch")
         if self.matrix_hbm_bytes and self.host_state_capacity:

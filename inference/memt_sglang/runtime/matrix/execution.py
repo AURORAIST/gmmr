@@ -1,5 +1,6 @@
 """Run trusted adapters through declared regions and bounded scratch leases."""
 
+import sys
 from contextlib import ExitStack
 
 import torch
@@ -45,6 +46,13 @@ def _is_padding(object_id):
     return object_id is None or (type(object_id) is int and object_id < 0)
 
 
+def _drain_replicas(pages):
+    """Land every submitted window write before its transaction closes."""
+    replicas = getattr(pages, "replicas", None)
+    if replicas is not None:
+        replicas.drain()
+
+
 def _drive_stages(
     runtime, source, access, transaction, adapter, request, object_id, request_id
 ):
@@ -86,6 +94,7 @@ def _drive_stages(
                 following = None
         return peak
     finally:
+        failed = sys.exc_info()[0] is not None
         errors = []
         for binding in (current, following):
             if binding is not None:
@@ -93,6 +102,16 @@ def _drive_stages(
                     binding.close(discard=True)
                 except BaseException as error:
                     errors.append(error)
+        if failed and replicas is not None:
+            # A stage failure aborts its candidate. Submitted D2H still owns
+            # storage, but must not call back into a transaction after close.
+            for ticket in tuple(replicas._live.values()):
+                if any(tx is transaction for tx, _, _, _ in ticket.pending_writes):
+                    ticket.discard = True
+            try:
+                replicas.drain()
+            except BaseException as error:
+                errors.append(error)
         if errors:
             raise BaseExceptionGroup("Window cleanup failed; owners retained", errors)
 
@@ -445,6 +464,7 @@ class MatrixStep:
         """
         self._set_completion(completion)
         self._binding_stack.close()
+        _drain_replicas(self.runtime.pages)
         for transaction in self._transactions:
             transaction.commit(fence=not fenced)
         self._release_admissions()
@@ -457,6 +477,7 @@ class MatrixStep:
         self._set_completion(completion)
         try:
             self._binding_stack.close()
+            _drain_replicas(self.runtime.pages)
         finally:
             self._release_admissions()
             self._stack.close()
@@ -709,5 +730,7 @@ class MatrixRuntime:
             if transaction.base is not source:
                 raise RuntimeError("Plan base changed before write admission")
             run_stages(transaction)
+            # Windowed writes land while the transaction is still open.
+            _drain_replicas(self.pages)
             transaction.commit()
             return None

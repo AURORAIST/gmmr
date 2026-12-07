@@ -40,23 +40,27 @@ def packed_plan(lengths, device, *, chunk_tokens):
 
 
 @input_guard
-def token_memory_packed(
+def prepare_writer(
     q,
     k,
     v,
     log_decay,
     write,
-    read_states,
-    write_states,
     *,
     erase,
     lengths,
     scale,
     chunk_tokens,
-    read_slots=None,
-    write_slots=None,
-    paged=False,
 ):
+    """Prepare state-independent operands at the model's full head geometry.
+
+    Head slicing before this preparation changes the autotuned prefix-sum and
+    WY reduction layouts. A window must slice the prepared operands, not select
+    a different floating-point algorithm for each number of resident heads.
+    The returned tensors scale with tokens, never with the full state matrix.
+    Operands are ``(w, u, kg, gk, None)`` for the ordinary scan, or
+    ``(key, value, write_gate, gk, Akk)`` when WY preparation is fused into it.
+    """
     plan = writer_plan(packed_plan, lengths, q.device, chunk_tokens=chunk_tokens)
     cumulative_decay = chunk_local_cumsum(
         g=log_decay,
@@ -81,6 +85,40 @@ def token_memory_packed(
         disable_recompute=False,
         wy_aux=not fused,
     )
+    if fused:
+        return plan, (k, v, write, cumulative_decay, akk)
+    return plan, (write_transform, value_transform, scaled_key, cumulative_decay, None)
+
+
+@input_guard
+def token_memory_packed(
+    q,
+    k,
+    v,
+    log_decay,
+    write,
+    read_states,
+    write_states,
+    *,
+    erase,
+    lengths,
+    scale,
+    chunk_tokens,
+    read_slots=None,
+    write_slots=None,
+    paged=False,
+):
+    plan, (first, second, third, cumulative_decay, akk) = prepare_writer(
+        q,
+        k,
+        v,
+        log_decay,
+        write,
+        erase=erase,
+        lengths=lengths,
+        scale=scale,
+        chunk_tokens=chunk_tokens,
+    )
     if read_slots is None:
         read = memt_gdn2_read_fwd(q, read_states, plan, scale, out_dtype=v.dtype)
     else:
@@ -94,12 +132,12 @@ def token_memory_packed(
             paged=paged,
             value_dim=v.shape[-1],
         )
-    if fused:
+    if akk is not None:
         # The scan forms w and u from the solved inverse; neither reaches HBM.
         _, final_state = memt_gdn2_fwd_h_wy(
-            key=k,
-            value=v,
-            w_gate=write,
+            key=first,
+            value=second,
+            w_gate=third,
             gk=cumulative_decay,
             akk=akk,
             plan=plan,
@@ -111,9 +149,9 @@ def token_memory_packed(
         )
         return read, final_state
     _, final_state = memt_gdn2_fwd_h(
-        kg=scaled_key,
-        w_wy=write_transform,
-        u_wy=value_transform,
+        kg=third,
+        w_wy=first,
+        u_wy=second,
         gk=cumulative_decay,
         plan=plan,
         initial_state=write_states,

@@ -42,7 +42,7 @@ uv pip install '.[client]'
 
 ### 可选的 SGLang 源码补丁
 
-三项能力需要在 SGLang 内部改代码。它们是**三个独立补丁文件**，只应用到
+四项能力提供 SGLang 源码改动。它们是**四个独立补丁文件**，只应用到
 你指定的 checkout——安装 wheel 从不隐式修改已有的 SGLang：
 
 | 补丁 | 谁需要 | 不装会怎样 |
@@ -50,10 +50,12 @@ uv pip install '.[client]'
 | `patches/sglang-decode-owners.patch` | Flash memory decode graph | 启动直接拒绝该图（缺 `capture ownership API v1`），而不是去重放已回收的内存 |
 | `patches/sglang-stable-topk.patch` | `C4_STABLE_TOPK` | 启动拒绝稳定 top-k（缺 `API v1`），原生 top-k 仍可用 |
 | `patches/sglang-dsv4-numerics.patch` | Flash 上的 `MEMT_NUMERICS=strict` | strict 档不可用；没有代码读取它的开关 |
+| `patches/sglang-state-provider.patch` | 原生模型状态预算与 eager 生命周期 API v1 | `--state-provider-mode native` 拒绝启动；默认 auto 沿用旧接入 |
 
 ```bash
 python tools/apply_sglang_patch.py /path/to/sglang decode-owners --apply
 python tools/apply_sglang_patch.py /path/to/sglang stable-topk dsv4-numerics --apply
+python tools/apply_sglang_patch.py /path/to/sglang state-provider --apply
 ```
 
 每个文件在应用前都会与 `patches/manifest.json` 校验哈希，且各自都能独立应用到
@@ -61,6 +63,61 @@ python tools/apply_sglang_patch.py /path/to/sglang stable-topk dsv4-numerics --a
 的允许列表通过依赖自带的 `add_deterministic_attention_backend_choices()` 扩展，
 这部分不需要补丁。当前交付方式仍是补丁文件；改为 SGLang fork 上可审查的提交、
 以 commit 或包版本固定，是预期的替代方案，尚未完成。
+
+`state-provider` 还校验六个原生入口的基线文件哈希；允许已验证的 LF/CRLF 差异，
+不接受任意上游版本。使用补丁后的同一 0.5.16 checkout 启动，例如从本目录运行：
+
+```bash
+PYTHONPATH=/path/to/sglang/python:. python -m memt_sglang.launch \
+  --model-path /models/MemT-Qwen3.5-0.8B-Initial \
+  --state-provider-mode native --state-layout paged \
+  --tp-size 1 --ep 1 --dp-size 1 --attention-backend triton
+```
+
+`--state-provider-mode auto` 在检测到 API v1 时使用原生接入，否则使用旧接入；
+`native` 要求补丁，`legacy` 显式保留旧接入。`/memt/identity.state_provider` 返回
+实际模式、API 版本和实现哈希。原生模式由 `KVCacheConfigurator` 在规划 KV 前
+扣除完整 provider 票据，再初始化状态池；对流式窗口，尚未分配的工作区也会预留。
+它可能比旧接入留下更少的 KV 容量，不能将两者容量变化误读为内存泄漏。
+
+API v1 为 eager 执行提供初始化、forward begin/end 和可重试关闭回调，拒绝图捕获、
+推测解码及 post-capture KV 扩容。当前 MemT provider 另要求单 GPU、关闭 overlap、
+atomic prefill，不支持 mixed/chunked prefill。既有图模式或其他旧部署需选择 legacy。
+本次验证使用隔离的 SGLang 副本，未修改当前环境的已安装包。
+
+对于当前 Qwen3.5 GDN，可另加 `--enable-gdn-state-provider`，让原生 GDN 池成为
+第二个真实 provider。它要求上述 eager/单卡/原子 prefill 条件、关闭 radix cache，
+并拒绝 disaggregation、ReplaySSM、page-major、unified memory 和随机缓存舍入。
+它按原生配置绑定卷积与循环状态的层号、槽位、形状、stride 和 dtype；预算仍由
+SGLang 原生 Mamba 规划承担，provider 不再重复扣减。默认 GDN 保持 GPU 驻留。
+GDN 部分更新失败会禁止
+后续 forward，要求重启 worker，不能承诺回滚已经执行的原生内核。
+
+`--gdn-state-provider-audit` 可独立开启验证，默认关闭。它在 forward 后同步回读
+活动请求的 GDN 状态并计算指纹，最多保存 128 条记录；会增加开销，不能用来
+测吞吐。标准 `/server_info` 的 `internal_states` 返回 provider 绑定及可选审计结果；
+`/memt/identity.gdn_state_provider` 返回开关和实现哈希。
+需要原生 GDN CPU offload 时，另加以下参数（也会启用 GDN provider）：
+
+```bash
+--gdn-state-offload --gdn-offload-hbm-bytes 33554432 \
+  --gdn-offload-host-bytes 536870912 --max-running-requests 16
+```
+
+完整 GDN 状态直接分配在 pinned CPU 池中，GPU 只分配一个跨全部槽位的逐层
+工作窗口；启动时不创建完整 GPU GDN 池。每层原生卷积/循环内核执行前换入，
+完成后写回并同步，再复用工作窗口。槽位清零与 COW 在 CPU backing 上执行。
+CPU 上限包含完整状态与至多一层的 COW 张量临时空间；GPU 准入包含分配器取整，
+窗口实际分配超过预留会拒绝启动。这些预算只覆盖 GDN 状态存储，不包含模型、
+KV、投影激活、CUDA 上下文或库缓存。它们独立于 MemT 的 `--matrix-*-bytes`。
+
+当前模型、16 个请求槽位下，GDN GPU 负载为 17.6MiB，实测 CUDA 分配 18.6MiB，
+native KV 规划保守扣除 20MiB；CPU 状态约 316.8MiB，COW 张量临时空间上限
+17.6MiB，分别通过上述 32MiB/512MiB 上限。更大槽位或不同几何会重新准入，
+预算不够直接拒绝。当前路径要求显式 `--max-running-requests`，另不支持 memory
+saver；其他执行限制沿用 GDN provider。逐层同步搬运有延迟成本，不承诺提速。
+标准 `/server_info` 的 `gdn_offload` 返回实际窗口分配、预留、CPU 字节数和搬运计数。
+接口及验证边界见 [架构说明 §7.21–7.23](ARCHITECTURE_zh.md#723-原生-gdn-有界-cpu-offload)。
 
 模型权重和 tokenizer 文件通过 Hugging Face 分发：
 
@@ -83,6 +140,61 @@ sh start_memt_pro.sh /models/MemT-1.0-Pro
 sh start_memt_flash.sh /models/MemT-1.0-Flash \
   --port 30001 --state-directory /data/memt-state
 ```
+
+需要对 Qwen/Nano 或 Qwen2、Qwen3.5 dense 适配模型做跨批大小的精确对照时，
+设置 `MEMT_NUMERICS=strict`，启动器会开启 SGLang 原生确定性推理：
+
+```bash
+MEMT_NUMERICS=strict sh start_memt_nano.sh /models/MemT-1.0-Nano
+```
+
+`/memt/identity` 的 `numerics_tier` 返回实际生效的档位。strict 保留配置的请求并发，
+不将服务端限制为一次一个请求。Qwen2、Qwen3.5 dense 适配模型的默认 `auto`
+解析为 strict；其他模型的 auto 保留常规数值路径。显式 `MEMT_NUMERICS=fast`
+可选择常规路径，性能应与 strict 分开测量。dense Qwen 适配模型的 strict
+不需要 Flash 的 DSV4 数值补丁。E5 驱动默认使用 strict，`--numerics fast` 可记录
+常规路径的性能与差异，但发现差异仍会使精确性门禁失败。
+
+流式记忆的 `--matrix-hbm-bytes` 同时限制状态窗口和投影、写入准备、输出归一化
+工作区；模型参数、backbone 激活、原生 KV 缓存和首次库调优另计。当前固定版本的
+Triton 首次 autotune 会临时申请 256MiB L2 清理缓冲，不能将 16MiB 管理预算
+解释为整个进程的 CUDA 峰值。验收对首次库初始化另设 320MiB 附加上限并单独记录。
+启动器按模型几何和预算解析
+安全的 `--matrix-max-tokens`，这是每次 forward 的 **MemT token 总量**。
+显式设置超过预算的 token 数会在启动时拒绝。服务运行后的 `/memt/identity` 和
+`/memt/capabilities` 中，`streaming_admission` 给出总量及每请求输入上限；
+超限提交或查询返回 HTTP 400，不进入 GPU worker。
+
+`/memt/identity` 还通过 `streaming_workspace` 返回适配器声明的阶段工作区及窗口
+预算。MemT 公式由模型适配层提供，通用规划器只根据各阶段的字节上界求解 token
+上限；启动与执行前检查使用同一份声明。SGLang 原生通用接入进度见
+[架构说明 §7.20](ARCHITECTURE_zh.md#720-sglang-通用状态管理接入接口对齐与第一阶段)。
+
+例如，当前 Qwen3.5-0.8B、4MiB 单窗口在 16MiB 管理预算下最多容纳 72 个
+token，不能承诺接收 2,048-token 输入。长输入可以扩大有界工作区；下面配置已在
+RTX 5090 上验证 2,048-token 提交和 4,096-token 查询，客户端并发 1/4/16：
+
+```bash
+python -m memt_sglang.launch --model-path /models/MemT-Qwen3.5-0.8B-Initial \
+  --state-layout paged --matrix-window-bytes 4194304 --matrix-buffers 1 \
+  --matrix-hbm-bytes 1342177280 --matrix-host-bytes 536870912 \
+  --matrix-max-tokens 8192 --max-prefill-tokens 8192 --prefill-max-requests 16 \
+  --max-sessions-per-rank 16 --max-inflight-commits-per-rank 2 \
+  --max-running-requests 16 --context-length 8192 \
+  --tp-size 1 --ep 1 --dp-size 1 --attention-backend triton \
+  --dtype bfloat16 --mem-fraction-static 0.35 --random-seed 42 \
+  --min-kv-tokens 2048 --max-total-tokens 65536 \
+  --linear-attn-backend triton --sampling-backend pytorch \
+  --mamba-ssm-dtype float32 --moe-runner-backend triton \
+  --disable-custom-all-reduce
+```
+
+该配置保留 4MiB 状态窗口，管理 HBM 上限为 1,280MiB。原生 prefill token 预算
+对首个请求是软上限，因此服务另行检查输入：当原生批预算超过工作区时，
+每请求最多为 `matrix-max-tokens / prefill-max-requests` 向下取整；未指定请求数
+时解析为 1。有 retained KV 的查询只计算新追加的 prefill 尾段。
+流式记忆当前要求关闭原生 chunked prefill 和 mixed prefill/decode，启动器会拒绝
+冲突配置；长原子提交应使用足够的有界工作区。
 
 ### 脚本配置示例
 

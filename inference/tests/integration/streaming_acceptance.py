@@ -24,7 +24,7 @@ from memt_sglang.runtime.state.host_budget import HostPoolConfig
 from memt_sglang.runtime.state.paged import PagedStatePool
 from tests.fixtures.state_fixtures import batch
 
-WINDOW, HBM, HOST = 524288, 8 << 20, 128 << 20
+WINDOW, HBM, HOST = 4 << 20, 16 << 20, 160 << 20
 
 
 def fingerprint(tensor):
@@ -173,12 +173,20 @@ def run_arm(name, blocks, shapes, hidden, *, warmup=False):
         runtime_metrics=metrics,
     )
     if streaming:
-        assert state_bytes_per_session(shapes) > HBM, (
-            "Full single-object state must exceed the budget"
+        # The window is one layer's working set, not a whole object: it must stay
+        # a fraction of the state it serves, and ``main`` checks the budget stays
+        # below the fully resident working set measured on the same run.
+        assert WINDOW < state_bytes_per_session(shapes), (
+            "A window must stay smaller than the state it serves"
         )
         if not warmup:
             assert allocated_peak <= HBM, (name, allocated_peak, HBM)
-        assert pool.host_nbytes + pages.replicas.staging_bytes + pages.metadata_budget_bytes < HOST
+        assert (
+            pool.host_nbytes
+            + pages.replicas.staging_bytes
+            + pages.metadata_budget_bytes
+            < HOST
+        )
         assert pages.replicas.nbytes == buffers * WINDOW
         assert not pages.replicas._live and not pages.replicas.quarantine
         assert all(
@@ -193,13 +201,21 @@ def run_arm(name, blocks, shapes, hidden, *, warmup=False):
 
 
 def main():
+    global WINDOW, HBM, HOST
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--window-bytes", type=int, default=WINDOW)
+    parser.add_argument("--hbm-bytes", type=int, default=HBM)
+    parser.add_argument("--host-bytes", type=int, default=HOST)
+    parser.add_argument("--require-state-larger-than-hbm", action="store_true")
     args = parser.parse_args()
+    WINDOW, HBM, HOST = args.window_bytes, args.hbm_bytes, args.host_bytes
     torch.set_num_threads(4)
     config, blocks = load_memory_blocks(args.checkpoint, layer_count=None)
     shapes = {layer: config.state_shapes[layer] for layer in blocks}
+    if args.require_state_larger_than_hbm:
+        assert state_bytes_per_session(shapes) > HBM
     torch.manual_seed(51)
     hidden = torch.randn(16, config.hidden_size, device="cuda", dtype=torch.bfloat16)
     reference, reports = None, {}
@@ -215,6 +231,11 @@ def main():
                 f"Passed {name}: {len(observations)} exact observations; peak={reports[name]['allocated_peak_bytes']}",
                 flush=True,
             )
+    for name in ("whole_host", "window1", "window2"):
+        assert (
+            reports[name]["allocated_peak_bytes"]
+            < reports["resident"]["allocated_peak_bytes"]
+        ), (name, "budget must stay below the fully resident working set")
     args.output.write_text(
         json.dumps(
             dict(

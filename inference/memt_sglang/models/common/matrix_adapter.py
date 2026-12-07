@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import torch
 
+from memt_sglang.models.common.workspace import memt_workspace_requirements
 from memt_sglang.runtime.matrix.compatibility import CompatibilityDescriptor
 from memt_sglang.runtime.matrix.contract import ExecutionMode, MemoryContract
 from memt_sglang.runtime.matrix.descriptor import MatrixDescriptor
@@ -75,6 +76,9 @@ class MemTMatrixAdapter:
                 contract.matrices,
                 contract.compatibility,
                 modes=(ExecutionMode.FULL_WORKING_SET, ExecutionMode.TILED),
+                workspace=memt_workspace_requirements(
+                    {layer: pool.geometry.layer_shapes[layer]}, self._tiled_window_bytes
+                ),
             )
         self.contract = contract
         self._keys = tuple(
@@ -134,7 +138,10 @@ class MemTMatrixAdapter:
             reads=regions,
             writes=writes,
             stages=tuple(stages),
-            scratch_bytes=heads_per_stage * per_head_bytes * 8,
+            # A stage's reads are admitted from the window; scratch is only the
+            # copy path for regions that do not map onto a single tile, and one
+            # stage never materialises more than its own window-bounded read set.
+            scratch_bytes=heads_per_stage * per_head_bytes,
             mode=ExecutionMode.TILED,
             window_bytes=self._tiled_window_bytes,
         )
@@ -189,7 +196,7 @@ class MemTMatrixAdapter:
             context = request.projection or self.project_context(
                 request.hidden, request.commit, request.lengths
             )
-            self._tiled_proj, self._tiled_gates, self._flash_qk, self._flash_writer = (
+            self._tiled_proj, self._tiled_gates, self._flash_qk, self._tiled_writer = (
                 context
             )
             self._tiled_read = None
@@ -235,12 +242,38 @@ class MemTMatrixAdapter:
             if commit
             else None
         )
-        return (q, k, v, gate), gates, None, None
+        writer = None
+        if hidden.device.type == "cuda":
+            if commit:
+                from memt_sglang.models.qwen.ops.packed import prepare_writer
+
+                erase, write, decay = gates
+                q, k, erase = block._symmetric_inputs(q, k, erase)
+                _, writer = prepare_writer(
+                    q,
+                    k,
+                    v,
+                    decay,
+                    write,
+                    erase=erase,
+                    lengths=lengths or (len(hidden),),
+                    scale=block.read_scale,
+                    chunk_tokens=block.chunk_tokens,
+                )
+            else:
+                from memt_sglang.models.qwen.ops.normalization import l2norm
+
+                q = l2norm(q.contiguous())
+        return (q, k, v, gate), gates, None, writer
 
     @staticmethod
     def slice_context(context, start, stop):
         return tuple(
-            None if group is None else tuple(value[:, start:stop] for value in group)
+            None
+            if group is None
+            else tuple(
+                None if value is None else value[:, start:stop] for value in group
+            )
             for group in context
         )
 
@@ -280,8 +313,12 @@ class MemTMatrixAdapter:
             bindings.mark_written()
 
     def _stage_triton(self, block, q, k, v, state, request, h0, h1):
-        from memt_sglang.models.qwen.ops.normalization import l2norm
-        from memt_sglang.models.qwen.ops.packed import token_memory_packed
+        from memt_sglang.models.common.plan_cache import writer_plan
+        from memt_sglang.models.qwen.ops._triton.state import (
+            memt_gdn2_fwd_h,
+            memt_gdn2_fwd_h_wy,
+        )
+        from memt_sglang.models.qwen.ops.packed import packed_plan
         from memt_sglang.models.qwen.ops.query_plan import query_plan
         from memt_sglang.models.qwen.ops.read import memt_gdn2_read_fwd
 
@@ -302,7 +339,7 @@ class MemTMatrixAdapter:
                     query, state, lengths, block.read_scale
                 ), None
             w, u, kg, decay = (
-                value[:, :, h0:h1].contiguous() for value in self._flash_writer
+                value[:, :, h0:h1].contiguous() for value in self._tiled_writer
             )
             plan = writer_plan(
                 packed_plan, lengths, state.device, chunk_tokens=block.chunk_tokens
@@ -315,28 +352,52 @@ class MemTMatrixAdapter:
             )
             return read, final
         if not request.commit:
-            qn = l2norm(q[:, :, h0:h1, :].contiguous())
             plan = query_plan(lengths, state.device)
             rb = memt_gdn2_read_fwd(
-                qn, state.contiguous(), plan, block.read_scale, out_dtype=v.dtype
+                q[:, :, h0:h1].contiguous(),
+                state.contiguous(),
+                plan,
+                block.read_scale,
+                out_dtype=v.dtype,
             )
             return rb, None
-        erase, write, log_decay = self._tiled_gates
-        qs, ks, erases = block._symmetric_inputs(q, k, erase)
-        rb, nb = token_memory_packed(
-            qs[:, :, h0:h1, :].contiguous(),
-            ks[:, :, h0:h1, :].contiguous(),
-            v[:, :, h0:h1, :].contiguous(),
-            log_decay[:, :, h0:h1, :].contiguous(),
-            write[:, :, h0:h1, :].contiguous(),
-            state.contiguous(),
-            state.contiguous(),
-            erase=erases[:, :, h0:h1, :].contiguous(),
-            lengths=lengths,
-            scale=block.read_scale,
-            chunk_tokens=block.chunk_tokens,
-            paged=False,
+        first, second, third, decay, akk = (
+            None if value is None else value[:, :, h0:h1].contiguous()
+            for value in self._tiled_writer
         )
+        plan = writer_plan(
+            packed_plan, lengths, state.device, chunk_tokens=block.chunk_tokens
+        )
+        rb = memt_gdn2_read_fwd(
+            q[:, :, h0:h1].contiguous(),
+            state.contiguous(),
+            plan,
+            block.read_scale,
+            out_dtype=v.dtype,
+        )
+        if akk is None:
+            _, nb = memt_gdn2_fwd_h(
+                third,
+                first,
+                second,
+                decay,
+                plan,
+                initial_state=state,
+                output_final_state=True,
+                canonical=True,
+            )
+        else:
+            _, nb = memt_gdn2_fwd_h_wy(
+                first,
+                second,
+                third,
+                decay,
+                akk,
+                plan,
+                initial_state=state,
+                output_final_state=True,
+                canonical=True,
+            )
         return rb, nb
 
     def _stage_reference(self, block, q, k, v, state, request, h0, h1):
@@ -379,7 +440,7 @@ class MemTMatrixAdapter:
         self._tiled_read = self._tiled_proj = self._tiled_gates = None
         flash = self._flash_qk is not None
         self._flash_qk = None
-        self._flash_writer = None
+        self._tiled_writer = None
         if read.device.type == "cpu":
             return block._reference_output(read.squeeze(0), gate), None
         if flash:
@@ -393,7 +454,7 @@ class MemTMatrixAdapter:
 
     def discard_tiled_output(self):
         self._tiled_read = self._tiled_proj = self._tiled_gates = None
-        self._flash_qk = self._flash_writer = None
+        self._flash_qk = self._tiled_writer = None
 
     def execute(self, bindings, request):
         self._verify_parameters()

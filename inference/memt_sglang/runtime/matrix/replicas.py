@@ -36,6 +36,12 @@ class ReplicaTicket:
     released: bool = False
     failed: bool = False
     h2d_begin: object = None
+    submitted: bool = False
+    discard: bool = False
+    consumed: object = None
+    transfer_begin: object = None
+    pins_released: bool = False
+    timings_recorded: bool = False
 
 
 class PageReplicaManager:
@@ -50,6 +56,7 @@ class PageReplicaManager:
         self._lock = RLock()
         self._sequence = 0
         self._live = {}
+        self._inflight = []
         self._cached = {}
         self.quarantine = {}
         pin = self.device.type == "cuda"
@@ -95,6 +102,7 @@ class PageReplicaManager:
         with self._lock:
             if not 0 <= lane < self.buffers:
                 raise ValueError("Unknown DMA window")
+            self._release_lane(lane)
             if lane in self._live or lane in self.quarantine:
                 raise RuntimeError("DMA window still owns unconfirmed work")
             sizes = [self.pages.nbytes_of(ref) for ref in refs]
@@ -204,64 +212,126 @@ class PageReplicaManager:
         with self._lock:
             if ticket.released:
                 return
+            if ticket.submitted:
+                ticket.discard = ticket.discard or discard
+                return
             if self._live.get(ticket.lane) is not ticket:
                 raise RuntimeError("Late completion cannot release another operation")
             try:
-                if self.stream is not None:
-                    consumed = torch.cuda.Event(enable_timing=True)
-                    consumed.record(torch.cuda.current_stream(self.device))
-                    with torch.cuda.stream(self.stream):
-                        self.stream.wait_event(consumed)
-                        transfer_begin = torch.cuda.Event(enable_timing=True)
-                        transfer_begin.record()
-                        for _tx, _region, value, host in ticket.pending_writes:
-                            host.copy_(value, non_blocking=True)
-                        done = torch.cuda.Event(enable_timing=True)
-                        done.record()
-                    ticket.completion = done
-                    done.synchronize()
-                    self.trace.append(
-                        ("consumer", ticket.sequence, ticket.ready, consumed)
-                    )
-                    h2d_ms, d2h_ms = (
-                        ticket.h2d_begin.elapsed_time(ticket.ready),
-                        transfer_begin.elapsed_time(done),
-                    )
-                    self.counters["h2d_ms"] += h2d_ms
-                    self.counters["d2h_ms"] += d2h_ms
-                    if self.pages._ledger is not None:
-                        self.pages._ledger.record_transfer(
-                            *ticket.attribution, "h2d", 0, h2d_ms
-                        )
-                        self.pages._ledger.record_transfer(
-                            *ticket.attribution, "d2h", 0, d2h_ms
-                        )
-                else:
+                if self.stream is None:
                     ticket.ready.synchronize()
                     for _tx, _region, value, host in ticket.pending_writes:
                         host.copy_(value)
-                if not discard and not ticket.failed:
-                    for transaction, region, _value, host in ticket.pending_writes:
-                        transaction.write(region, host)
-                        count = host.numel() * 4
-                        self.counters["d2h_bytes"] += count
-                        self._transfer(ticket.attribution, "d2h", count)
-                self.pages._finish(
-                    ticket.pinned, ticket.owner, None, ticket.attribution
-                )
-                if self.pages._ledger is not None:
-                    self.pages._ledger.release_reservation(
-                        *ticket.attribution, (id(self), ticket.lane)
-                    )
-                self._cached[ticket.lane] = (ticket.refs, ticket.revisions)
-                ticket.released = True
-                del self._live[ticket.lane]
-                self.quarantine.pop(ticket.lane, None)
+                    self._count_output_transfer(ticket)
+                    self._settle(ticket, discard)
+                    return
+                consumed = torch.cuda.Event(enable_timing=True)
+                consumed.record(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(self.stream):
+                    self.stream.wait_event(consumed)
+                    transfer_begin = torch.cuda.Event(enable_timing=True)
+                    transfer_begin.record()
+                    for _tx, _region, value, host in ticket.pending_writes:
+                        host.copy_(value, non_blocking=True)
+                    done = torch.cuda.Event(enable_timing=True)
+                    done.record()
+                # Submission publishes the writes; the lane stays admitted until
+                # a later poll observes both the GPU consumer and this D2H drain.
+                # Blocking here would serialize every stage with the device and
+                # make a second lane unusable.
+                ticket.completion = done
+                ticket.consumed = consumed
+                ticket.transfer_begin = transfer_begin
+                ticket.discard = discard
+                ticket.submitted = True
+                self._inflight.append(ticket)
+                self._count_output_transfer(ticket)
             except BaseException:
                 ticket.failed = True
                 self.quarantine[ticket.lane] = ticket
                 self.counters["failed_operations"] += 1
                 raise
+
+    def _settle(self, ticket, discard=None):
+        """Return one lane once its writes are visible to the authoritative pages."""
+        if ticket.released:
+            raise RuntimeError("A window ticket was settled twice")
+        discard = ticket.discard if discard is None else discard
+        try:
+            if self.stream is not None and not ticket.timings_recorded:
+                self.trace.append(
+                    ("consumer", ticket.sequence, ticket.ready, ticket.consumed)
+                )
+                h2d_ms, d2h_ms = (
+                    ticket.h2d_begin.elapsed_time(ticket.ready),
+                    ticket.transfer_begin.elapsed_time(ticket.completion),
+                )
+                self.counters["h2d_ms"] += h2d_ms
+                self.counters["d2h_ms"] += d2h_ms
+                if self.pages._ledger is not None:
+                    self.pages._ledger.record_transfer(
+                        *ticket.attribution, "h2d", 0, h2d_ms
+                    )
+                    self.pages._ledger.record_transfer(
+                        *ticket.attribution, "d2h", 0, d2h_ms
+                    )
+                ticket.timings_recorded = True
+            if not discard and not ticket.failed:
+                for transaction, region, _value, host in ticket.pending_writes:
+                    # The lane stays admitted past ``finish``, so a deferred write
+                    # must land while its transaction is still open. Callers drain
+                    # the replicas before committing; this names the violated
+                    # invariant instead of surfacing it inside the transaction.
+                    if (
+                        transaction.closed
+                        or transaction.committed
+                        or transaction.failed
+                    ):
+                        raise RuntimeError(
+                            "Windowed write arrived after its transaction closed: "
+                            "drain the window lanes before committing"
+                        )
+                    transaction.write(region, host)
+            if not ticket.pins_released:
+                self.pages._finish(
+                    ticket.pinned, ticket.owner, ticket.completion, ticket.attribution
+                )
+                ticket.pins_released = True
+            if self.pages._ledger is not None:
+                self.pages._ledger.release_reservation(
+                    *ticket.attribution, (id(self), ticket.lane)
+                )
+            self._cached[ticket.lane] = (ticket.refs, ticket.revisions)
+            ticket.released = True
+            if ticket in self._inflight:
+                self._inflight.remove(ticket)
+            del self._live[ticket.lane]
+            self.quarantine.pop(ticket.lane, None)
+        except BaseException:
+            ticket.failed = True
+            self.quarantine[ticket.lane] = ticket
+            self.counters["failed_operations"] += 1
+            raise
+
+    def _reclaim(self):
+        """Settle every lane whose consumer and D2H writes have both finished."""
+        for ticket in tuple(self._inflight):
+            completion = ticket.completion
+            if completion is not None and not completion.query():
+                continue
+            self._settle(ticket)
+
+    def _release_lane(self, lane):
+        """Admit a lane now; wait only when no other lane can carry the stage."""
+        self._reclaim()
+        ticket = self._live.get(lane)
+        if ticket is None or ticket.completion is None:
+            return
+        # One physical lane forces each stage to drain before the next load, so
+        # the host waits for its own last write. Two lanes let the next stage
+        # use the idle one instead.
+        ticket.completion.synchronize()
+        self._settle(ticket)
 
     def _transfer(self, attribution, direction, count):
         self.pages.counters[direction + "_bytes"] += count
@@ -269,9 +339,25 @@ class PageReplicaManager:
         if ledger is not None:
             ledger.record_transfer(*attribution, direction, count)
 
+    def _count_output_transfer(self, ticket):
+        # PCIe work is a cost even when the candidate is subsequently aborted.
+        count = sum(host.numel() * 4 for _, _, _, host in ticket.pending_writes)
+        self.counters["d2h_bytes"] += count
+        self._transfer(ticket.attribution, "d2h", count)
+
     def drain(self):
         for ticket in tuple(self._live.values()):
             self.finish(ticket, discard=ticket.failed)
+        for ticket in tuple(self._live.values()):
+            if ticket.submitted:
+                try:
+                    if ticket.completion is not None:
+                        ticket.completion.synchronize()
+                    self._settle(ticket)
+                except BaseException:
+                    ticket.failed = True
+                    self.quarantine[ticket.lane] = ticket
+                    raise
         if self.quarantine:
             # A failed submit retains pins even if no public ticket was returned.
             if self.stream is not None:
@@ -283,6 +369,8 @@ class PageReplicaManager:
                     del self.quarantine[lane]
 
     def metrics(self):
+        with self._lock:
+            self._reclaim()
         overlap = 0.0
         if self.stream is not None and not self._live:
             inputs = {

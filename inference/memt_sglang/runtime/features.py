@@ -38,6 +38,13 @@ def candidate_slots_per_transaction():
 
 
 NUMERICS_TIERS = ("auto", "fast", "strict")
+# These backbones use SGLang's native batch-invariant operators. DSV4 arithmetic
+# switches belong to the DSV4 profile, not to dense Qwen checkpoint adaptations.
+QWEN_NUMERICS_MODELS = (
+    "memt-nano",
+    "memt-qwen2-adapted",
+    "memt-qwen35-adapted",
+)
 # These switches select the optional DSV4 reproducibility profile. Tensor
 # lifetime and replay buffer geometry are enforced independently of this policy.
 STRICT_NUMERICS_SWITCHES = (
@@ -63,12 +70,14 @@ def numerics_tier(*, environment=None, args=None, model=None):
     if value != "auto":
         return value
     requested = (
-        [] if model == "memt-nano" else strict_numerics_pending(environment=environment)
+        []
+        if model in QWEN_NUMERICS_MODELS
+        else strict_numerics_pending(environment=environment)
     )
     flag = (
         bool(getattr(args, "enable_deterministic_inference", False)) if args else False
     )
-    if model == "memt-nano" or (model is None and not requested):
+    if model in QWEN_NUMERICS_MODELS or (model is None and not requested):
         return "strict" if flag else "fast"
     stable_selection = model != "memt-flash" or enabled(
         "C4_STABLE_TOPK", environment=environment
@@ -117,7 +126,9 @@ def validate_numerics_tier(args, *, environment=None, model=None):
     """Reject a strict-only request made under `fast` instead of dropping it silently."""
     environment = os.environ if environment is None else environment
     requested = (
-        [] if model == "memt-nano" else strict_numerics_pending(environment=environment)
+        []
+        if model in QWEN_NUMERICS_MODELS
+        else strict_numerics_pending(environment=environment)
     )
     flag = bool(getattr(args, "enable_deterministic_inference", False))
     declared = environment.get("MEMT_NUMERICS", "auto")
@@ -126,7 +137,7 @@ def validate_numerics_tier(args, *, environment=None, model=None):
         # Nothing was asserted, so nothing can contradict: report and move on.
         return tier
     if tier == "strict":
-        switches = () if model == "memt-nano" else STRICT_NUMERICS_SWITCHES
+        switches = () if model in QWEN_NUMERICS_MODELS else STRICT_NUMERICS_SWITCHES
         missing = [name for name in switches if name not in requested]
         if model == "memt-flash" and not enabled(
             "C4_STABLE_TOPK", environment=environment

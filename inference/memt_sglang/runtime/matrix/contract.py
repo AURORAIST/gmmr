@@ -7,6 +7,7 @@ from typing import Any, Mapping, Protocol, TypeVar, runtime_checkable
 from memt_sglang.runtime.matrix.compatibility import CompatibilityDescriptor
 from memt_sglang.runtime.matrix.descriptor import MatrixDescriptor
 from memt_sglang.runtime.matrix.plans import ExecutionMode, OperationPlan
+from memt_sglang.runtime.matrix.workspace import WorkspaceRequirements
 
 
 @dataclass(frozen=True)
@@ -14,6 +15,7 @@ class MemoryContract:
     matrices: tuple[MatrixDescriptor, ...]
     compatibility: CompatibilityDescriptor
     modes: tuple[ExecutionMode, ...] = (ExecutionMode.FULL_WORKING_SET,)
+    workspace: WorkspaceRequirements | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "matrices", tuple(self.matrices))
@@ -24,6 +26,10 @@ class MemoryContract:
             raise ValueError("Contracts require uniquely named matrices")
         if not self.modes or any(x not in tuple(ExecutionMode) for x in self.modes):
             raise ValueError("Invalid execution capabilities")
+        if self.workspace is not None and not isinstance(
+            self.workspace, WorkspaceRequirements
+        ):
+            raise ValueError("Invalid adapter workspace requirements")
 
     @property
     def descriptors(self):

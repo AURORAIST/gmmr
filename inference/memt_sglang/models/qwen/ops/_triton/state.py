@@ -58,6 +58,7 @@ def memt_gdn2_fwd_h(
     state_slots: torch.Tensor | None = None,
     write_slots: torch.Tensor | None = None,
     paged: bool = False,
+    canonical: bool = False,
 ):
     """Scan token updates and return snapshots and candidate states.
 
@@ -89,8 +90,11 @@ def memt_gdn2_fwd_h(
     )
 
     # Autotuning would execute the same in-place update repeatedly.
-    kernel = _fwd_h_kernel if in_place else _dense_scan
-    launch = dict(BV=32, num_warps=2, num_stages=2) if in_place else {}
+    # Windowed candidates use dense operands but must retain the production
+    # paged writer's arithmetic layout regardless of their head subset size.
+    fixed = in_place or canonical
+    kernel = _fwd_h_kernel if fixed else _dense_scan
+    launch = dict(BV=32, num_warps=2, num_stages=2) if fixed else {}
     kernel[grid](
         kg=kg,
         w_wy=w_wy,
@@ -134,6 +138,7 @@ def memt_gdn2_fwd_h_wy(
     state_slots: torch.Tensor | None = None,
     write_slots: torch.Tensor | None = None,
     paged: bool = False,
+    canonical: bool = False,
 ):
     """Fused WY-U scan: form the write/value tiles inside the state recurrence.
 
@@ -164,8 +169,9 @@ def memt_gdn2_fwd_h_wy(
         else None
     )
     # Autotuning would execute the same in-place update repeatedly.
-    kernel = _fwd_h_wy_kernel if in_place else _wy_scan
-    launch = dict(BV=32, num_warps=2, num_stages=2) if in_place else {}
+    fixed = in_place or canonical
+    kernel = _fwd_h_wy_kernel if fixed else _wy_scan
+    launch = dict(BV=32, num_warps=2, num_stages=2) if fixed else {}
     kernel[grid](
         key=key,
         value=value,

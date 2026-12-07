@@ -6,7 +6,7 @@
 2. 60 多个模块分别负责什么、为什么这样分层；
 3. 要改一个功能时应该从哪个文件开始。
 
-先读 [README_zh.md](README_zh.md) 了解启动参数、HTTP 接口和客户端用法。本文说明当前代码结构；§7 记录通用矩阵记忆管理的设计与实施现状。`runtime/matrix/` 已实现通用核心（Contract / Page / Segment / Transaction）与 MemT 适配，A/B/C 三类矩阵共用同一管理核心；MemT paged-contract 路径已由通用核心管理逻辑页和候选事务，流式执行仍待完成（见 §7 实现现状）。
+先读 [README_zh.md](README_zh.md) 了解启动参数、HTTP 接口和客户端用法。本文说明当前代码结构；§7 记录通用矩阵记忆管理的设计与实施现状。`runtime/matrix/` 已实现通用核心（Contract / Page / Segment / Transaction）与 MemT 适配，A/B/C 三类矩阵共用同一管理核心；MemT 的单 GPU eager 流式执行已验收。SGLang 原生通用状态管理接入进度见 §7.20–7.23：MemT 流式 provider、原生 GDN 驻留 provider 及 GDN 有界 CPU offload 已接通；更多模型和执行模式仍待实施。
 
 ---
 
@@ -381,9 +381,9 @@ GPU 热命中保留驻留页，重复 Query 不发起 H2D。脏 GPU 副本必须
 
 `MEMORY_DECODE_GRAPH` 使用与 eager 相同的 `MemTMatrixAdapter` 页读取入口。捕获只固定页表缓冲区和物理 slab 的所有权；回放前用当批 `MatrixStep` 快照生成地址，检查代际和内容版本。缓存键包含实际页指针，因此同一逻辑槽号在 COW 后也会刷新，查询 pin 与快照保持到 completion event 完成。
 
-逐层流式驻留尚未实现。它需要 Step/Layer Lease、按层准入、跨 rank 的层执行协商、页级操作汇总，以及计算/DMA 事件确认后的窗口复用。单纯将 I/O 切成小页不会减少完整工作集的 HBM 占用。
+开启 `matrix_hbm_bytes` 后，完整 FP32 状态保存在 Host，固定预分配的一至两组 HBM 窗口跨对象、跨层复用。DMA stream 通过 ready/consumer/completion 事件保护输入、输出与 pinned staging；Root 只在所有回写确认后发布。该模式目前限定单 GPU eager，启动时拒绝 graph 和多 rank。
 
-已覆盖 Publish、Reset、槽代际复用、同槽 COW 换页和 Host 驻留换入的 CUDA Graph 回归。TILED 的跨层工作集复用和预取仍属于后续范围。
+驻留模式保留 Publish、Reset、槽代际复用、同槽 COW 换页和整段 Host 换入的 CUDA Graph 回归。TILED 的跨层复用、双窗口预取、多对象批次及失败回滚见 §7.19 的独立验收。
 
 ### 7.7 容量与性能口径
 
@@ -397,23 +397,25 @@ gpu_state_bytes       = sum_bucket(page_capacity * physical_page_bytes)
 
 `state/capacity.py` 与 `tools/capacity_report.py --state-layout paged` 使用同一公式，报告 payload、页数、对齐和常驻地址表。GPU pool 的 `nbytes` 与该规划一致；SGLang hook 使用对齐后的占用预留状态预算。WY/Reader workspace、批次页表和 native 模型/KV 开销仍按运行时临时开销计量。
 
-本阶段实现物理页独立分配、寻址与保护。仍按完整工作集预留 GPU 容量，没有逐层流式驻留带来的峰值 HBM 收益。一次稠密 Commit 会改写全部页，完整快照也继续传输整段数据；不声明增量快照或少传输收益。
+默认驻留模式按上述公式预留完整工作集。开启 Host 页流式模式后，HBM 窗口占用为 `buffers * window_bytes`，剩余声明 HBM 预算用于 packed 投影和 Writer workspace；Host 预检同时包含 canonical 页、pinned staging、radix 索引和有界诊断历史的保守额度。一次稠密 Commit 仍改写全部页，完整快照仍传输整段数据；降低 HBM 峰值伴随 PCIe 流量与延迟成本。
 
 稠密 COW 在读取旧 Candidate 时需要一份新的完整 Candidate 页集。物理页容量按 `gpu_slots + max_inflight_commits_per_rank` 预留完整 head 页集；逻辑 bundle 槽数仍为 `gpu_slots`。这份预留已统一计入 factory、容量报告、launcher identity 和 SGLang 状态预算。连续 backing 同样包含页地址元数据。事件保护或隔离页超出声明容量时明确报 `CapacityError`，不会静默扩容。
 
-### 7.8 当前实现与 V1.1 的差距
+### 7.8 当前实现与验收范围
+
+以下状态以 2026-12-06 的单 GPU eager 本地验收为准，证据登记在 §7.19。
 
 | 能力 | 当前状态 | 工程入口 |
 | --- | --- | --- |
-| MemT 完整 head 页与 Kernel 寻址 | 已实现；碎片布局、连续 Commit、padding、Host 往返和完整快照已有回归 | `state/page_pool.py`、`paged.py`、`models/common/page_access.py` |
-| Extent 与传输批次分离 | 已有 slab、页视图、通用二维 Tile 和相邻页 I/O 合并；尚无完整的独立页迁移完成记录 | `runtime/matrix/descriptor.py`、`state/copy_validation.py`、`transfer*.py` |
-| 副本与租约 | 已有整段 GPU/Host 版本、通用 PageRef、页 Generation、Pin 和传输保护；尚无完整的多副本独立迁移协议 | `runtime/matrix/`、`state/versions.py`、`residency/` |
-| Segment 与事务 | 通用 paged-contract 已由持久化 Manifest、私有 Candidate 和原子发布接管；会话控制面保留 Handle / Base Version 协议及完整快照 Clone | `runtime/matrix/`、`state/storage.py`、`session/worker_sessions.py` |
-| 通用矩阵与更新 | 已实现二维 Tile、持久化 Manifest、通用 Read/Write Set、全量/局部/稀疏/追加/缩小更新与原子提交；A/B/C 共用同一核心 | `runtime/matrix/`、`tests/matrix/` |
-| 有界工作集执行 | 通用核心强制 GPU 池 + scratch 预算硬上限（峰值不得超过声明预算）；已支持 FULL_WORKING_SET 和单对象 head 子集 TILED；多对象流式、双缓冲、跨层复用仍待验收 | `runtime/matrix/pages.py`、`execution.py` |
-| 兼容性、公平与账本 | 已实现 CompatibilityDescriptor / Policy（未知默认保守失效）与传输/复制字节计数；多用户公平与 tenant 配额不在研究范围内 | `runtime/matrix/compatibility.py` |
+| MemT head 页、数值与快照 | 多对象混合批次、连续 Commit、padding、Clone/Reset 和完整 safetensors 快照通过冻结基线对照 | `models/common/matrix_adapter.py`、`tests/integration/` |
+| 页副本与批次 DMA | Host 为权威副本；一至两组 HBM replica window，校验物理代际、修订和 operation；未确认完成保持隔离与计费 | `runtime/matrix/replicas.py`、`pages.py` |
+| Segment 与事务 | 持久化 byte-radix 页表；仅复制索引路径、保留历史 Root；全量/局部 COW、稀疏、追加/缩小及原子发布 | `runtime/matrix/page_table.py`、`segments.py`、`transactions.py` |
+| 5b–5d 流式执行 | 多对象稳定顺序执行、窗口跨层复用、连续多 Commit、双 lane DMA；不支持的 FULL 回退明确拒绝 | `runtime/matrix/execution.py`、`runtime/execution/executor.py` |
+| 5e 三类 Memory block | Qwen/Nemotron/DeepSeek 真实 block 的单/双窗口输出及 FP32 状态逐位一致；不同大模型 checkpoint 未在本机验证 | `tests/integration/family_tiled.py` |
+| 兼容性与失效 | 依赖闭包、四类判定、保守 Unknown、验证转换、原子重建/失效及模型绑定 | `runtime/matrix/compatibility.py`、`invalidation.py` |
+| tenant 与账本 | 可信配置绑定 session；配额、借用、归还、HTTP FIFO/轮转/老化、有界等待和队列；Host/HBM/候选/隔离计费 | `runtime/tenancy.py`、`server/fairness.py`、`matrix/ledger.py` |
 
-已有回归证明的是对应实现路径的正确性，不证明通用 V1.1 已完成，也不证明峰值 HBM 已降低。以下计划替代此前“先逐层窗口，再预取，最后 V 切片”的待办顺序。
+整段 Host cache 仍采用 §7.5 的 Segment LRU 策略；Host 页流式执行使用上述固定窗口策略。两者都走同一 matrix 执行契约。远期 F、跨机、流式 graph、自动崩溃恢复和研究创新比较不在本次验收范围。
 
 ### 7.9 V1.1 的目标、范围与模块边界
 
@@ -603,7 +605,7 @@ Ledger 异步或批量记录 HBM byte-seconds、传输字节/时间、旧内容�
 
 ### 7.18 实施顺序与项目化落点
 
-以下是新的八阶段计划，全部以待实施/待验收登记。阶段 1 的源码约束已做静态核对，受限 HBM 的运行证明尚未完成；现有 §10 的分页回归不能代替它。每阶段在原测试入口增加有意义的验证，通过后才接依赖阶段。
+八阶段实现与本地验收已按 §7.19 登记。阶段 1 保留原单层证明；阶段 2–8 增补了 radix 结构、异步失败清理、真实多层有界执行、三类 block 数值与 HTTP 多租户竞争证据。该登记限定本机已执行配置，不推导多卡或其他 checkpoint 的发布资格。
 
 | 阶段 | 交付与通过条件 | 主要依赖 |
 | --- | --- | --- |
@@ -639,24 +641,204 @@ GPU/Host 数据操作复用现有后端或放入对应迁移模块，模型公�
 
 ### 7.19 需求覆盖与最终验收
 
-| 编号 | 要求 | 必须提交的证据 |
+本地证据目录：`../../.trae/specs/stages2-8-completion/validation/`；完整命令、指标和限制见 [阶段 2–8 验收报告](../../.trae/specs/stages2-8-completion/report.md)。下面的“通过”指单 GPU eager 的已测范围。
+
+| 编号 | 要求 | 结果与证据 |
 | --- | --- | --- |
-| R1 通用性 | 同一核心管理固定持续更新、动态增长、局部/稀疏更新三类矩阵 | 同一 Page/Segment/Transaction API 下的数据重组、边缘 Tile 和历史 Root 对比；核心不导入 MemT 算法 |
-| R2 工作集成本 | 完整记忆大于配置的 GPU 状态工作集预算，仍可正确执行 | 在同一固定预算下完成 Query、多次 Commit、Publish/Abort；实测 managed HBM 峰值不超票据，报告整体进程峰值；超大完整工作集回退明确拒绝 |
-| R3 复制与迁移成本 | 局部更新共享未改页，完整覆盖不先复制旧目标，热命中不重复 H2D | 物理复制/生成/传输字节、索引新节点数与旧 Root 可读性；披露 MemT 稠密 Commit 的完整写入成本 |
-| R4 原子性与生命周期 | 不完整状态不发布，在途和最后有效副本不丢失 | 分配、Kernel、DMA、Root 校验和清理故障注入；迟到事件、代际复用、最终内容/引用/预算检查 |
-| R5 数值语义 | 输出和记忆状态都符合原始算法 | 先以既有部署后端为逐位一致基准，并用原始公式/高精度参考检查数学语义；覆盖 Reader、每次 Commit 最终状态和多步累积；任何例外需预先定义误差指标/阈值及任务质量验收，不能测试失败后放宽阈值 |
-| R6 兼容失效 | 语义不兼容数据不能复用，可证明无影响的区域可保留 | 精确相同、可转换、局部影响、上游共享影响、Unknown、转换失败和无重建来源场景；记录判定证据及原子发布结果 |
-| R7 多用户公平 | 基础配额可获得服务，借用在安全边界归还 | 大小用户竞争、长事务、持续到达、多 session 同 tenant 场景；报告 byte-time、等待分布、服务量、配额达标、借用归还与有界超时，不能以全局 LRU 代替 |
-| R8 Host 与总预算 | HBM、pageable Host、pinned staging、候选页和元数据均有界 | Host 不足时执行前回压；双缓冲和 quarantine 被计费；已确认完成的重复成功/失败周期没有资源增长，未确认资源保持计费并触发回压 |
+| R1 通用性 | 固定、动态增长、局部/稀疏矩阵共用核心 | 通过：`test_management.py`、`matrix-abc.json`；16,384 坐标页表更新仅新增单条 radix 路径，1,024 页发布只 retain 一个变更页，历史 Root 可读 |
+| R2 工作集成本 | 完整记忆大于 HBM 预算仍可运行 | 通过：`streaming-acceptance.json`；单对象 12 MiB > 预设 8 MiB；多次 Commit、Publish/Abort、Query、Clone/Reset 的四臂 94 项观测完全相等；包含窗口与 workspace 的实测峰值低于预算 |
+| R3 复制与迁移成本 | COW 共享、全覆盖直写、版本热命中 | 通过：`test_management.py`、`test_replicas.py`、`matrix-abc.json`；页修订一致热命中不重复 H2D；稠密 MemT 的完整 H2D/D2H 成本在四臂报告中单列 |
+| R4 原子性与生命周期 | 不完整状态不发布，在途资源不回收 | 通过：`test_atomic_rebuild.py`、`test_replicas.py`、`family-tiled.json`；覆盖分配/Kernel/事件查询/确认失败、迟到 operation、Root 冲突，以及延迟 GPU 后的 stage 异常和后续重用 |
+| R5 数值语义 | 输出、每次 Commit 状态及多步累积符合原算法 | 通过：C0 `c0.log` 三路径 diff=0；`streaming-batch.json` 与冻结 C1 的 108 项哈希相同；三类真实 block × 单/双窗口逐位一致；既有公式参考测试通过 |
+| R6 兼容失效 | 不兼容数据不复用，验证后原子发布 | 通过：兼容性四态、闭包外变化、转换失败、无来源、局部/上游/全局失效、整组 fence 失败、模型替换和重建 Base Root 冲突测试 |
+| R7 多用户公平 | 基础配额可服务，借用可归还 | 通过：`tenant-competition.json` 的大小用户/长持有/持续到达；FIFO、轮转、aging、超时和队列上限单测；`current-http/*-competition.json` 的三大租户会话与一个小租户会话真实并发请求全部完成，报告等待与服务量 |
+| R8 Host 与总预算 | 页、staging、候选、元数据和隔离均有界 | 通过：Host 分配前预检、持有到确认完成、隔离回收退款、晚绑定峰值与槽复用归因测试；窗口/Host/元数据额度、HBM byte-time、allocator 保留量和进程 RSS 均记录；request 诊断保留最近 2,048 项，事件历史有界 |
 
 对照必须固定 checkpoint、输入序列、数值设置、用户负载、HBM/Host 预算，分别报告吞吐、P95/P99、传输量、HBM byte-time、冷/热状态和元数据成本。降低峰值不等于提高吞吐，新增 PCIe 流量与等待时间也必须报告。
 
 流式峰值测量时不得在 GPU 另存完整输入矩阵或完整 oracle 状态绕过池预算。基准与流式臂串行运行，基准结果先归档到 CPU 并释放 GPU 引用；同步后重置峰值计数，再测流式臂。报告活动分配与 allocator 保留量，并以管理器分配账目交叉检查，防止“窗口很小但池外仍有完整矩阵”的假收益。
 
-完成设计覆盖不等于完成需求。当前 V1.1 已给出 R1–R8 的实现契约和验证入口；代码仍处于 §7.8 的状态。只有逐项提交证据后才能登记“已解决”。相关工作与 CUDA VMM/普通 Buffer 等系统能力的对照另行开展，Page Table、COW、Manifest 或 DMA 双缓冲本身不作为已证明的研究创新。
+本次结果证明已测单 GPU eager 配置可用。冷启动/autotune 的临时分配单独披露，不包含在稳态 8 MiB 结论中；驻留和整段 Host 臂在同一 8 MiB 上限下不可容纳，只作为超预算参考。不同大模型权重、多 rank、流式 graph 与崩溃恢复仍须分别验收。与 CUDA VMM/普通 Buffer 的研究比较另行开展，Page Table、COW、Manifest 或 DMA 双缓冲本身不作为研究创新结论。
 
 ---
+
+### 7.20 SGLang 通用状态管理接入：接口对齐与第一阶段
+
+依据当前实际运行的 SGLang 0.5.16 源码，优先复用下列边界。它们不是一个已经支持任意矩阵的统一接口，接入时需要保留各类状态的语义。
+
+| SGLang 现有接口 | 原有职责 | 我们的接入边界 |
+| --- | --- | --- |
+| `ModelRegistry`、`LinearAttnModelSpec` | 识别架构、配置和计算后端，声明线性注意力缓存能力 | 模型发现与能力声明；MemT 是额外记忆残差，不能为了接入而冒充原生 GDN 状态 |
+| `BaseLinearStateParams`、`Mamba2StateShape` | 声明 conv/temporal 状态的形状、dtype、层和 TP 分片 | 借鉴状态描述方式；适配器仍需说明其实际布局、访问范围与数值规则 |
+| `KVCacheConfigurator` | 分配原生 KV/循环状态预算，选择池与分配器 | 在原生 KV 容量确定前预留托管状态和工作区；正式 provider 接入仍待替代当前 hook |
+| `PoolEntry`、`HostPoolGroup` | 组织不同状态池、层映射、分配/回收与 Host/Device 搬运 | 对齐池和传输生命周期；不因名字相似就认为索引空间可以直接互换 |
+| `FULL/SWA/MAMBA`、`CacheInitParams` | 按组件管理前缀缓存、锁、逐出和迁移 | 复用适用的生命周期；MemT 发布/候选事务不能直接视为可复用前缀缓存 |
+
+第一阶段已经抽离**工作区需求与预算求解**：
+
+1. `runtime/matrix/workspace.py` 定义不导入 torch、SGLang 或模型代码的 `WorkspacePhase` 和 `WorkspaceRequirements`。每阶段声明 `fixed_bytes + tokens × bytes_per_token`；临时分配重叠的内存必须计入同一阶段，跨层顺序执行取峰值，物理窗口 lane 另计。
+2. `models/common/workspace.py` 持有当前 MemT 的状态扫描与输出归一化公式、head 几何及元数据预留。其他算法必须声明自己的需求，不套用 MemT 公式。当前 MemT 页面和 kernel 仍保留原 FP32 约束。
+3. `MemoryContract.workspace` 携带适配器声明。启动和 worker 装配使用同一 provider；实际执行在投影前读取适配器契约进行预算检查，缺少声明或预算不足立即拒绝。通用预算求解器不读取 `num_heads`、`head_dim` 或 `[1,H,K,V]`。
+4. `/memt/identity` 的 `streaming_workspace` 导出解析后的 token 上限、物理 lane 字节、管理 HBM 和阶段声明，便于核对实际生效配置。HTTP 准入规则及原有 numerics 行为保持不变。
+
+该契约当前表达关于 token 数的仿射上界；非线性或其他工作量维度需由适配器给出已证明的保守上界或扩展契约，不自动推断。声明不等于分配隔离，物理峰值仍通过 GPU 验收交叉检查。
+
+该工作区拆分阶段本身未修改 SGLang 源文件、未新增上游 CLI 开关，也未将原生 Mamba/GDN 池切换到我们的流式执行。随后原生预算和 eager 生命周期接入见 §7.21，真实 GDN 驻留池适配见 §7.22。当前模型和单张 RTX 5090 保持不变。
+
+本阶段验证：421 项测试、389 个子测试通过，CUDA 未跳过；全部六个记忆层的六组 GPU 工作区验收通过，准入上界与上一版完全一致；2,048-token 提交、4,096-token 查询在并发 1/4/16 下共 192 次 HTTP 查询与驻留臂输出、状态及重复轮次精确一致。默认 16MiB 预算仍解析为 72-token 上限，73-token 查询/提交返回 400 后同一会话可继续使用。完整证据为工作区 `RSI/.trae/specs/sglang-native-memt-mainline/evidence/a9-generic-workspace.json`；这些检查证明本次契约拆分保持原有行为，不代表原生非 MemT provider 已接通。
+
+### 7.21 SGLang 原生 State Provider API v1
+
+原生接入以独立的 `patches/sglang-state-provider.patch` 交付，针对固定 SGLang
+0.5.16，核心不导入 `memt_sglang`。首阶段接入以下三个文件；§7.22 再扩展至六个：
+
+| 文件 | 原生职责 |
+| --- | --- |
+| `model_executor/state_provider.py` | 注册 provider、冻结预算计划、生命周期状态机、异常回收与可重试关闭 |
+| `mem_cache/kv_cache_configurator.py` | 在 provider 分配前从 native KV 预算扣除完整声明票据，然后初始化 provider |
+| `model_executor/model_runner.py` | 发现 provider、完成 KV 后校验、在 eager 实际执行边界调用 begin/end |
+
+模型在加载阶段调用 `register_state_provider(model, provider)`。provider 实现
+`plan(runner) -> StateProviderPlan(name, reserved_bytes)`、`initialize`、
+`after_kv_initialized`、`begin_forward`、`end_forward(success)` 和 `close`。
+plan 只声明需求，不能分配负载。预算先于初始化计算，初始化之后禁止再次按相同
+票据扣减预算，避免实际分配和声明重复计费。完整 HBM 票据包含尚未分配的工作区；
+先前旧接入只让 native 规划看到已分配的物理窗口，原生接入修正了这一缺口。
+
+初始化失败会按逆序清理已经开始的 provider，禁止在同一 worker 重试分配。
+forward begin 部分失败或模型抛错时逆序回调 `end_forward(False)`；完成回调失败
+会使 manager 进入失败态。关闭失败保留未释放的 owner 并禁止新 forward，可以
+再次关闭；已成功关闭的 provider 不会重复关闭。provider 负责 CUDA 完成围栏和
+自身事务语义；该 API 不保证多个 provider 的跨对象原子发布，也不提供 kernel 抢占。
+
+MemT 实现在 `models/common/state_provider.py`，仍使用既有状态池和计算适配器。
+原生模式不安装 `ModelRunner.alloc_memory_pool` 的旧 monkeypatch，模型包装器也
+不再重复调用 runtime.begin/finish；会话控制、权重识别和模型投影适配仍保留原有
+MemT 接入逻辑。未注册 provider 的普通模型与 draft worker 保留原生池选择；
+普通模型不自动获得额外记忆语义。
+
+API v1 限 eager，启动前拒绝图捕获、推测解码与 post-capture KV 扩容；MemT
+provider 另限制单 GPU、串行调度、原子 prefill。本阶段尚无真实 GDN 接入，随后
+驻留池接入见 §7.22；`PoolEntry/HostPoolGroup` 的数据适配和更广执行模式仍待实施。
+本次仅在隔离副本测试，未覆盖安装包；当前 Qwen3.5-0.8B 和 RTX 5090 不变。
+
+启动参数 `--state-provider-mode auto|native|legacy` 显式控制接入方式。
+identity 返回模式、版本和 API 实现哈希；metrics 的
+`memt_state_provider_reserved_bytes`、`memt_state_provider_forward_total`、
+`memt_state_provider_failed_forward_total` 用于核对实际执行。
+失败 forward 计数指模型执行/回调失败，不等于客户端断流次数；一次已完成的只读
+forward 可以在客户端断流后通过请求退休流程安全结束。
+
+验证与源码快照见 `RSI/.trae/specs/sglang-native-memt-mainline/evidence/a10-native-state-provider.json`。
+CPU 检查直接应用交付补丁并执行其中实际预算/分配方法，包含独立的非 MemT 状态
+provider；它证明接口可独立使用，不代表另一个真实模型已完成部署验收。
+
+两种依赖环境各通过 436 项测试、389 个子测试，CUDA 未跳过；192 次长输入查询
+和 96 次默认预算查询在并发 1/4/16 下逐位一致，长输入结果也与旧接入精确一致。
+读查询断流后会话可复用、发布状态不变；73-token 输入仍在 72-token 默认上限前
+拒绝。流式长输入臂的 native reservation 为 1,342,177,280 bytes，默认臂为
+16,777,216 bytes，均完整扣除票据；resident provider 预留状态池和地址表，临时
+激活仍由公共运行空间承担，不能将这张票据解释为整个进程峰值。
+
+### 7.22 第二个真实 provider：原生 GDN 驻留池
+
+在同一 Qwen3.5-0.8B checkpoint 和单张 RTX 5090 上，原生 GDN 成为第二个真实
+provider。新增原生 `model_executor/gdn_state_provider.py`，不导入 MemT；
+`server_args.py` 提供两个 opt-in 开关，`scheduler.py` 在标准 `/server_info` 返回
+绑定和审计状态。交付仍为独立补丁，安装包未被覆盖。
+
+通用接口新增 `StateTensorSpec`、`NativeStatePoolBinding` 与
+`StateProviderPlan.budget_owner`。它们描述实际层号、槽位、轴、shape、stride、
+dtype 和字节数。GDN 读取原生 `BaseLinearStateParams`，校验真实 native pool，
+包括 dummy slot、原生层映射、连续独立存储和后端缓存的逐层视图。
+
+| 本次实际绑定 | shape | dtype |
+| --- | --- | --- |
+| 卷积状态 `conv.0` | `[18, 17, 6144, 3]`，层/槽/通道/历史 | BF16 |
+| 循环状态 `temporal` | `[18, 17, 16, 128, 128]`，层/槽/头/value/key | FP32 |
+
+18 个 GDN 层来自当前模型配置；17 个槽包含 16 个可分配槽和一个原生 dummy 槽。
+总 payload 为 332,144,640 bytes（约 316.8MiB），已由原生 Mamba 预算承担，
+因此 `budget_owner="native"` 的 provider 额外预留必须为零。MemT 仍独立声明
+完整票据。开启 GDN provider 前后，两者合计外部预留和 65,536-token 容量均不变。
+
+`ModelRunner` 先建立原生配置元数据，再注册 GDN 并冻结所有 provider 计划；
+KV 分配后绑定池。每次 begin 校验池、层映射、张量对象、地址和布局没有变化。
+生命周期范围覆盖原生 deferred Mamba clear/COW 和模型执行，计算内核与原生
+分配/回收算法均保持原实现。`close` 解除逻辑使用，物理池仍归原生 allocator。
+原生状态部分更新后若 forward 失败，会使 manager 失效并要求 worker 重启；
+没有为 GDN 添加快照回滚，也没有跨 provider 原子发布保证。
+
+`--enable-gdn-state-provider` 默认关闭；当前只验收单卡 CUDA、串行 eager、
+关闭 radix cache 和原子 prefill。图捕获、推测执行、disaggregation、ReplaySSM、
+page-major、unified memory 和随机缓存舍入均拒绝。`--gdn-state-provider-audit`
+可单独用于开启/关闭 provider 的对照；同步回读活动请求，最多保留 128 条指纹。
+审计有额外开销，不参与性能结论。
+
+两种依赖环境各通过 444 项测试、389 个子测试，CUDA 无跳过。192 次长输入
+查询（2048-token 文档/4096-token 查询、并发 1/4/16）在驻留/4MiB MemT 窗口
+之间逐位一致，也与上一阶段精确一致。另有默认 16MiB 预算下 48 次查询，覆盖
+并发 1/4/16、超限拒绝和只读查询断流后的会话复用。
+独立启停 GDN provider 的相同输入测试各记录 54 次 forward 状态，覆盖全部
+18 层的卷积及循环状态；两组指纹逐项相同，每类状态各有 45 个不同指纹，确认
+真实状态持续更新。输出 token、文本和 MemT 发布状态也完全一致。
+
+验证记录见 `RSI/.trae/specs/sglang-native-memt-mainline/evidence/a11-native-gdn-provider.json`。
+这一步完成驻留池的通用绑定、计费归属和生命周期接入。GDN 尚未使用 MemT
+流式窗口，本阶段没有新增 GDN CPU offload 或节省 GDN 显存的结论；随后逐层
+offload 见 §7.23。其他模型、矩阵几何和执行模式需要独立验收。
+
+### 7.23 原生 GDN 有界 CPU offload
+
+同一 checkpoint 和单张 RTX 5090 下，新增原生 `model_executor/gdn_offload.py`。
+`--gdn-state-offload` 默认关闭；开启后使用 `HybridReqToTokenPool` 的显式 pool
+factory 创建 CPU backing 和一个 GPU 层窗口，不先创建完整 GPU GDN 池。
+补丁现触及九个原生文件，新增修改范围是池 factory、GDN backend 层调用边界和
+offload 实现；卷积与 GDN 计算内核、模型投影和 native 槽位分配算法均未修改。
+
+CPU backing 保持原生 `[layer, slot, ...]` 布局、BF16/FP32 dtype 和所有槽位，
+包括 dummy slot。GPU 窗口保持原生逐层张量布局；只有持有当前层 lease 时，
+`mamba2_layer_cache` 才返回这个窗口，禁止缓存并跨层使用。GDN backend 的
+完整 decode/extend 调用处于 lease 内，先 H2D、执行原生内核、再 D2H，在当前
+CUDA stream 同步后才能复用窗口或修改 CPU backing。没有 DMA/计算重叠。
+
+deferred clear/COW 仍在 provider forward 生命周期内，但数据操作改在 CPU
+backing 上完成；COW 保持源快照语义，逐层逐张量处理，临时张量不超过一层。
+native 请求槽位的分配与退休保持原算法。布局、地址、重复层、缺失层或中途
+失败会禁止继续执行；部分原生更新不能回滚，仍要求重启 worker。物理池的
+所有权仍属于 native request/cache 生命周期，provider close 不独立释放原生池。
+
+预算由同一原生配置推导，在任何状态张量分配之前检查。CPU 上限覆盖全池负载
+与一层 COW 张量临时空间；索引/对象元数据、进程 RSS 和库分配不属于该票据。
+GPU 按各张量向 2MiB 取整保守预留，实际分配大于预留则拒绝；native KV 规划
+只扣该窗口预留，不再扣全层 GPU 状态，manager 也不重复扣 GDN 票据。
+
+| 当前 18 层、17 槽（含 dummy） | bytes | MiB |
+| --- | --- | --- |
+| 原生 GDN 驻留 GPU 张量 | 332,144,640 | 316.8 |
+| offload GPU 窗口负载 | 18,452,480 | 17.6 |
+| offload GPU 实际分配（含 allocator 取整） | 19,501,056 | 18.6 |
+| native KV 扣除的 GPU 预留 | 20,971,520 | 20.0 |
+| CPU backing / COW 张量临时空间上限 | 332,144,640 / 18,452,480 | 316.8 / 17.6 |
+
+本次配置上限为 GPU 32MiB、CPU 512MiB。单独状态池探针同时测量了启动峰值，
+没有完整 GPU 状态池的临时峰值；相对原生驻留池实际减少 312,643,584 bytes
+（约 298.2MiB）。该结果只覆盖 GDN 状态池，不能解释为整个模型/进程峰值。
+端到端验收中 token 容量仍为 65,536，因为测试使用相同显式容量上限，不能据此
+声称已经测得容量或吞吐提升。
+
+驻留/CPU offload 的 54 次状态审计逐项相同，涵盖全部 18 层两类状态；输出
+token、文本和 MemT 发布状态精确一致。另有 192 次长输入查询和 48 次默认预算
+查询，覆盖并发 1/4/16、槽位复用、超限拒绝和只读断流后的会话复用；长输入也
+与上一阶段 GDN 驻留实现逐位一致。两种依赖环境各通过 453 项测试、389 个
+子测试，无 CUDA 跳过。独立 GPU 探针还比较了真实 CUDA 索引下的 clear/COW
+和整池最终内容。
+
+验收与源码快照见 `RSI/.trae/specs/sglang-native-memt-mainline/evidence/a12-gdn-offload.json`。
+当前要求单卡串行 eager、关闭 radix cache、原子 prefill、显式请求数上限，拒绝
+memory saver 和 §7.22 的其他未支持模式。逐层窗口随槽位数增长，预算不足会
+拒绝，不提供任意槽位数下恒定大小的 head/slot 分块，也未加入异步预取。
+跨模型、外部 offload 基线和 E6 硬件轴仍未完成。
 
 ## 8. 使用方式
 

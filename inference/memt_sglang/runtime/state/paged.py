@@ -61,7 +61,9 @@ class PagedStatePool(StatePool):
             raise ValueError("Bounded HBM requires explicit Host and window budgets")
         if (
             self.host_backed
-            and matrix_hbm_bytes < (matrix_buffers + 8) * matrix_window_bytes
+            # One stage never exceeds the window, so its materialisation copy is
+            # at most one further window; the admitted lanes cover the rest.
+            and matrix_hbm_bytes < (matrix_buffers + 1) * matrix_window_bytes
         ):
             raise ValueError(
                 "HBM budget must cover physical windows and declared execution scratch"

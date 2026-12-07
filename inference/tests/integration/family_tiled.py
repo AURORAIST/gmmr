@@ -138,6 +138,10 @@ def run(family, buffers):
             def fail_after_work(bindings, request, stage):
                 execute(bindings, request, stage)
                 stages[0] += 1
+                if stages[0] == 1:
+                    # Keep previous DMA genuinely pending across the injected
+                    # exception; fast kernels can hide a close-before-drain bug.
+                    torch.cuda._sleep(20_000_000)
                 if stages[0] == 2:
                     raise RuntimeError("injected stage failure")
 

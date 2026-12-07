@@ -40,6 +40,37 @@ class StateGeometry:
         return sum(prod(shape) * FP32_ITEMSIZE for shape in self.layer_shapes.values())
 
 
+def streaming_window_bytes(layer_shapes, hbm_bytes, buffers=1):
+    """Resolve the residency window that serves one whole layer per stage.
+
+    A commit stage holds a head's authoritative page and its candidate together,
+    so the smallest legal window is two head pages and the largest useful one is
+    twice the widest layer. Below that target every extra stage costs a fixed
+    dispatch cost, so the window is capped by what the HBM budget can hold:
+    ``(buffers + 1) * window`` covers the admitted lanes and one materialised
+    stage.
+    """
+    if type(buffers) is not int or buffers not in (1, 2):
+        raise ValueError("Streaming uses one or two physical windows")
+    layer_bytes = per_head = 0
+    for shape in layer_shapes.values():
+        if len(shape) != 4 or shape[0] != 1:
+            raise ValueError("Paged state expects local layer shape [1,H,K,V]")
+        _, heads, key, value = shape
+        per_head = max(per_head, key * value * FP32_ITEMSIZE)
+        layer_bytes = max(layer_bytes, heads * key * value * FP32_ITEMSIZE)
+    floor = 2 * per_head
+    capacity = hbm_bytes // (buffers + 1)
+    if capacity < floor:
+        raise ValueError(
+            f"An HBM budget of {hbm_bytes} bytes cannot hold one commit window of "
+            f"{floor} bytes at {buffers} lane(s)"
+        )
+    target = 2 * layer_bytes
+    window = min(target, capacity) - min(target, capacity) % floor
+    return window or floor, target
+
+
 def state_bytes_per_session(layer_shapes: Mapping[int, tuple[int, ...]]) -> int:
     """Validate model-provided local state geometry and count its FP32 storage."""
     return StateGeometry(layer_shapes).state_bytes

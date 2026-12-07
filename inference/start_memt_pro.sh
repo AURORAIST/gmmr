@@ -7,6 +7,18 @@ fi
 model_path=$1
 shift
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+# State streaming: a nonempty MEMT_MATRIX_HBM_BYTES keeps authoritative pages in
+# Host and serves them through bounded GPU windows. The window defaults to one
+# whole layer; MEMT_MATRIX_WINDOW_BYTES pins it explicitly.
+if [ -n "${MEMT_MATRIX_HBM_BYTES:-}" ]; then
+    set -- --matrix-hbm-bytes "$MEMT_MATRIX_HBM_BYTES" \
+        --matrix-host-bytes "${MEMT_MATRIX_HOST_BYTES:-536870912}" \
+        --matrix-buffers "${MEMT_MATRIX_BUFFERS:-1}" "$@"
+    if [ -n "${MEMT_MATRIX_WINDOW_BYTES:-}" ]; then
+        set -- --matrix-window-bytes "$MEMT_MATRIX_WINDOW_BYTES" "$@"
+    fi
+fi
+
 exec "${MEMT_PYTHON:-python}" -m memt_sglang.launch \
     --model-path "$model_path" --port "${MEMT_PORT:-30000}" \
     --state-layout paged \

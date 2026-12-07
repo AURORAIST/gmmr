@@ -1,0 +1,1385 @@
+diff --git a/python/sglang/srt/model_executor/state_provider.py b/python/sglang/srt/model_executor/state_provider.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/model_executor/state_provider.py
+@@ -0,0 +1,347 @@
++"""Opt-in model state budgets and eager forward lifecycle.
++
++Providers own their state semantics and completion fences. SGLang reserves the
++declared bytes before sizing native KV, initializes providers once, and invokes
++balanced eager forward callbacks. This module imports no tensor/model package.
++"""
++
++import atexit
++from contextlib import contextmanager, nullcontext
++from dataclasses import asdict, dataclass
++from math import prod
++from typing import Protocol
++
++STATE_PROVIDER_API_VERSION = 1
++STATE_POOL_BINDING_API_VERSION = 1
++
++
++@dataclass(frozen=True)
++class StateProviderPlan:
++    name: str
++    reserved_bytes: int
++    budget_owner: str = "provider"
++
++    def __post_init__(self):
++        if not isinstance(self.name, str) or not self.name:
++            raise ValueError("State providers require a nonempty name")
++        if type(self.reserved_bytes) is not int or self.reserved_bytes < 0:
++            raise ValueError("State provider reservation must be nonnegative bytes")
++        if self.budget_owner not in {"provider", "native"}:
++            raise ValueError("State budget owner must be provider or native")
++        if self.budget_owner == "native" and self.reserved_bytes:
++            raise ValueError("Native-owned pools must not be reserved a second time")
++
++
++@dataclass(frozen=True)
++class StateTensorSpec:
++    name: str
++    shape: tuple[int, ...]
++    strides: tuple[int, ...]
++    axes: tuple[str, ...]
++    dtype: str
++    itemsize: int
++
++    def __post_init__(self):
++        for key in ("shape", "strides", "axes"):
++            object.__setattr__(self, key, tuple(getattr(self, key)))
++        if not self.name or not self.dtype or not self.shape:
++            raise ValueError("State tensors require a name, dtype and shape")
++        if any(type(x) is not int or x <= 0 for x in self.shape):
++            raise ValueError("State tensor dimensions must be positive integers")
++        if len(self.strides) != len(self.shape) or any(
++            type(x) is not int or x < 0 for x in self.strides
++        ):
++            raise ValueError("Invalid state tensor strides")
++        if (
++            len(self.axes) != len(self.shape)
++            or len(set(self.axes)) != len(self.axes)
++            or any(not isinstance(x, str) or not x for x in self.axes)
++        ):
++            raise ValueError("State tensors require unique logical axis names")
++        if type(self.itemsize) is not int or self.itemsize <= 0:
++            raise ValueError("State tensor itemsize must be positive")
++
++    @property
++    def payload_bytes(self):
++        return prod(self.shape) * self.itemsize
++
++
++@dataclass(frozen=True)
++class NativeStatePoolBinding:
++    pool_id: str
++    layer_ids: tuple[int, ...]
++    slot_capacity: int
++    tensors: tuple[StateTensorSpec, ...]
++
++    def __post_init__(self):
++        object.__setattr__(self, "layer_ids", tuple(self.layer_ids))
++        object.__setattr__(self, "tensors", tuple(self.tensors))
++        if (
++            not self.pool_id
++            or not self.layer_ids
++            or len(set(self.layer_ids)) != len(self.layer_ids)
++        ):
++            raise ValueError("Native state pool requires unique layer IDs")
++        if any(type(x) is not int or x < 0 for x in self.layer_ids):
++            raise ValueError("Native state layer IDs must be nonnegative integers")
++        if type(self.slot_capacity) is not int or self.slot_capacity <= 0:
++            raise ValueError("Native state slot capacity must be positive")
++        if not self.tensors or any(
++            not isinstance(x, StateTensorSpec) for x in self.tensors
++        ):
++            raise ValueError("Native state pool requires tensor declarations")
++        if len({x.name for x in self.tensors}) != len(self.tensors):
++            raise ValueError("Native state tensor names must be unique")
++        for spec in self.tensors:
++            for name, expected in (
++                ("layer", len(self.layer_ids)),
++                ("slot", self.slot_capacity),
++            ):
++                if name in spec.axes and spec.shape[spec.axes.index(name)] != expected:
++                    raise ValueError(
++                        f"Native state {name} axis disagrees with its binding"
++                    )
++
++    @property
++    def payload_bytes(self):
++        return sum(spec.payload_bytes for spec in self.tensors)
++
++
++class StateProvider(Protocol):
++    def plan(self, runner) -> StateProviderPlan: ...
++    def initialize(self, runner) -> None: ...
++    def after_kv_initialized(self, runner) -> None: ...
++    def begin_forward(self, batch) -> None: ...
++    def end_forward(self, success: bool) -> None: ...
++    def close(self) -> None: ...
++
++
++def register_state_provider(model, provider):
++    """Register on the loaded model before ModelRunner allocates its pools."""
++    if getattr(model, "_sglang_state_providers_frozen", False):
++        raise RuntimeError("Cannot register state after pool planning")
++    methods = (
++        "plan",
++        "initialize",
++        "after_kv_initialized",
++        "begin_forward",
++        "end_forward",
++        "close",
++    )
++    if any(not callable(getattr(provider, name, None)) for name in methods):
++        raise TypeError("State provider does not implement the lifecycle protocol")
++    previous = tuple(getattr(model, "_sglang_state_providers", ()))
++    if any(item is provider for item in previous):
++        raise ValueError("State provider already registered")
++    model._sglang_state_providers = (*previous, provider)
++
++
++class StateProviderManager:
++    @classmethod
++    def for_runner(cls, runner):
++        providers = (
++            ()
++            if runner.is_draft_worker
++            else tuple(getattr(runner.model, "_sglang_state_providers", ()))
++        )
++        if providers:
++            graph = getattr(
++                getattr(runner, "server_args", None), "cuda_graph_config", None
++            )
++            if graph is not None:
++                for name in ("prefill", "decode"):
++                    phase = (
++                        graph[name] if isinstance(graph, dict) else getattr(graph, name)
++                    )
++                    backend = (
++                        phase["backend"] if isinstance(phase, dict) else phase.backend
++                    )
++                    if backend != "disabled":
++                        raise ValueError(
++                            "State provider API v1 requires graph backends disabled before capture"
++                        )
++            if getattr(runner, "post_capture_kv_active", False):
++                raise ValueError(
++                    "State provider API v1 does not support post-capture KV resizing"
++                )
++            speculation = getattr(runner, "spec_algorithm", None)
++            if speculation is not None and not speculation.is_none():
++                raise ValueError(
++                    "State provider API v1 does not support speculative state rollback"
++                )
++        runner.model._sglang_state_providers_frozen = True
++        return cls(providers, runner)
++
++    def __init__(self, providers, runner):
++        self.providers = tuple(providers)
++        self.runner = runner
++        self.plans = tuple(provider.plan(runner) for provider in self.providers)
++        if any(not isinstance(plan, StateProviderPlan) for plan in self.plans):
++            raise TypeError("State provider plan must be StateProviderPlan")
++        if len({p.name for p in self.plans}) != len(self.plans):
++            raise ValueError("State provider names must be unique")
++        self.reserved_bytes = sum(p.reserved_bytes for p in self.plans)
++        self.native_pools = {}
++        self.status = "planned"
++        self.active = False
++        self.closed = False
++        self._started = []
++        self._forward = []
++        self.forwards_completed = 0
++        self.forwards_failed = 0
++
++    def reserve_from(self, available_bytes):
++        """Called before provider allocations, so reservations are charged once."""
++        if self.providers and self.status != "planned":
++            raise RuntimeError(
++                "State budgets must be profiled before provider allocation"
++            )
++        if type(available_bytes) is not int or available_bytes < 0:
++            raise ValueError("Native KV budget must be nonnegative bytes")
++        remaining = available_bytes - self.reserved_bytes
++        if remaining <= 0:
++            raise MemoryError(
++                f"State providers reserve {self.reserved_bytes} bytes from "
++                f"{available_bytes} bytes, leaving no native KV budget"
++            )
++        return remaining
++
++    def initialize(self):
++        if self.status != "planned" or self.closed:
++            raise RuntimeError("State provider initialization is not retryable")
++        try:
++            for provider in self.providers:
++                # Include partial initialization in cleanup ownership.
++                self._started.append(provider)
++                provider.initialize(self.runner)
++            self.status = "allocated"
++        except BaseException as error:
++            self.fail(error)
++            raise
++
++    def bind_native_pool(self, provider_name, binding):
++        if self.status != "allocated":
++            raise RuntimeError(
++                "Native pools bind after allocation and before readiness"
++            )
++        plan = next((p for p in self.plans if p.name == provider_name), None)
++        if plan is None or plan.budget_owner != "native":
++            raise ValueError("Native bindings require a native-owned provider plan")
++        if not isinstance(binding, NativeStatePoolBinding):
++            raise TypeError("Expected NativeStatePoolBinding")
++        if provider_name in self.native_pools or any(
++            x.pool_id == binding.pool_id for x in self.native_pools.values()
++        ):
++            raise ValueError("Native state pool is already bound")
++        self.native_pools[provider_name] = binding
++
++    def after_kv_initialized(self):
++        if self.status != "allocated":
++            raise RuntimeError("State provider pools are not initialized")
++        try:
++            for provider in self.providers:
++                provider.after_kv_initialized(self.runner)
++            self.status = "ready"
++            if self.providers:
++                atexit.register(self.close)
++        except BaseException as error:
++            self.fail(error)
++            raise
++
++    def forward_step(self, batch):
++        if not self.providers:
++            return nullcontext()
++        return self._forward_step(batch)
++
++    @contextmanager
++    def _forward_step(self, batch):
++        if self.status != "ready" or self.active or self.closed:
++            raise RuntimeError("State providers are not ready for a new forward")
++        self.active = True
++        self._forward = []
++        try:
++            for provider in self.providers:
++                self._forward.append(provider)
++                provider.begin_forward(batch)
++            yield
++        except BaseException as error:
++            self.forwards_failed += 1
++            self._finish(False, original=error)
++            raise
++        else:
++            try:
++                self._finish(True)
++            except BaseException:
++                self.forwards_failed += 1
++                raise
++            self.forwards_completed += 1
++        finally:
++            self.active = False
++            self._forward = []
++
++    def _finish(self, success, original=None):
++        errors = []
++        for provider in reversed(self._forward):
++            try:
++                provider.end_forward(success)
++            except BaseException as error:
++                errors.append(error)
++                success = False
++        if errors:
++            self.status = "failed"
++            if original is not None:
++                for error in errors:
++                    original.add_note(f"State provider cleanup failed: {error!r}")
++            else:
++                raise BaseExceptionGroup("State provider completion failed", errors)
++
++    def require_eager(self, mode):
++        if self.providers:
++            raise ValueError(
++                f"State provider API v1 supports eager execution, not {mode}"
++            )
++
++    def fail(self, original):
++        self.status = "failed"
++        try:
++            self.close()
++        except BaseException as error:
++            original.add_note(
++                f"State provider initialization cleanup failed: {error!r}"
++            )
++
++    def close(self):
++        if self.closed:
++            return
++        if self.active:
++            raise RuntimeError("Cannot close state providers during a forward")
++        errors, retained = [], []
++        for provider in reversed(self._started):
++            try:
++                provider.close()
++            except BaseException as error:
++                errors.append(error)
++                retained.append(provider)
++        self._started = list(reversed(retained))
++        self.closed = not self._started
++        if errors:
++            self.status = "failed"
++            raise BaseExceptionGroup("State provider shutdown failed", errors)
++
++    def diagnostics(self):
++        return dict(
++            status=self.status,
++            active=self.active,
++            closed=self.closed,
++            names=[p.name for p in self.plans],
++            budget_owners={p.name: p.budget_owner for p in self.plans},
++            reserved_bytes=self.reserved_bytes,
++            native_pool_payload_bytes=sum(
++                x.payload_bytes for x in self.native_pools.values()
++            ),
++            native_pools={
++                name: asdict(pool) for name, pool in self.native_pools.items()
++            },
++            forwards_completed=self.forwards_completed,
++            forwards_failed=self.forwards_failed,
++        )
+diff --git a/python/sglang/srt/model_executor/gdn_state_provider.py b/python/sglang/srt/model_executor/gdn_state_provider.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/model_executor/gdn_state_provider.py
+@@ -0,0 +1,299 @@
++"""Resident native GDN pool adapter; computation/storage remain SGLang-owned.
++
++This is a second real state provider, not an offload backend. Native Mamba
++budgeting already charges the pool, so its binding must not reserve it again.
++"""
++
++from collections import OrderedDict, deque
++
++from sglang.srt.model_executor.state_provider import (
++    NativeStatePoolBinding,
++    StateProviderPlan,
++    StateTensorSpec,
++    register_state_provider,
++)
++
++GDN_STATE_PROVIDER_API_VERSION = 1
++GDN_OFFLOAD_API_VERSION = 1
++
++
++def _validate_mode(runner):
++    args = runner.server_args
++    config = runner.kv_cache_configurator
++    if config.hybrid_gdn_config is None or config.mambaish_config is None:
++        raise ValueError("GDN state provider requires a native GDN model")
++    if runner.is_draft_worker or runner.device != "cuda":
++        raise ValueError("GDN state provider currently requires a CUDA target worker")
++    if any(
++        getattr(args, name, 1) != 1
++        for name in ("tp_size", "ep_size", "dp_size", "pp_size", "nnodes")
++    ):
++        raise ValueError("GDN state provider currently requires one GPU rank")
++    if not args.disable_overlap_schedule or not args.disable_radix_cache:
++        raise ValueError(
++            "GDN state provider requires serialized execution and radix cache disabled"
++        )
++    if args.chunked_prefill_size != -1 or getattr(args, "enable_mixed_chunk", False):
++        raise ValueError("GDN state provider requires atomic prefill")
++    if getattr(args, "gdn_state_offload", False):
++        if not getattr(args, "enable_gdn_state_provider", False):
++            raise ValueError("GDN offload requires its native state provider")
++        if args.max_running_requests is None:
++            raise ValueError("GDN offload requires explicit max_running_requests")
++        if getattr(args, "enable_memory_saver", False):
++            raise ValueError("GDN offload does not support memory saver")
++    if getattr(args, "disaggregation_mode", "null") != "null":
++        raise ValueError("GDN state provider does not support disaggregated pools")
++    for name in (
++        "enable_linear_replayssm",
++        "enable_gdn_replayssm_spec",
++        "enable_page_major_kv_layout",
++        "enable_unified_memory",
++        "enable_mamba_cache_stochastic_rounding",
++    ):
++        if getattr(args, name, False):
++            raise ValueError(f"GDN state provider does not support {name}")
++    for name in ("prefill", "decode"):
++        graph = args.cuda_graph_config
++        phase = graph[name] if isinstance(graph, dict) else getattr(graph, name)
++        backend = phase["backend"] if isinstance(phase, dict) else phase.backend
++        if backend != "disabled":
++            raise ValueError("GDN state provider/auditor requires eager execution")
++
++
++def _tensors(pool):
++    return {
++        **{f"conv.{i}": t for i, t in enumerate(pool.mamba_cache.conv)},
++        "temporal": pool.mamba_cache.temporal,
++    }
++
++
++def describe_native_gdn_pool(runner):
++    request_pool = runner.req_to_token_pool
++    pool = request_pool.mamba_pool
++    params = runner.kv_cache_configurator.mambaish_config.mamba2_cache_params
++    layers = tuple(
++        layer
++        for layer, index in sorted(request_pool.mamba_map.items(), key=lambda p: p[1])
++    )
++    expected_layers = tuple(
++        layer
++        for layer in params.layers
++        if runner.kv_cache_configurator.layer_info.start_layer
++        <= layer
++        < runner.kv_cache_configurator.layer_info.end_layer
++    )
++    if sorted(request_pool.mamba_map.values()) != list(range(len(layers))):
++        raise ValueError("Native GDN layer mapping must be a bijection")
++    if layers != expected_layers:
++        raise ValueError("Native GDN layer mapping disagrees with its state parameters")
++    slots = pool.size + 1  # Native dummy slot is a real allocation.
++    tensors = _tensors(pool)
++    if len(pool.mamba_cache.conv) != len(params.shape.conv):
++        raise ValueError("Native GDN convolution count mismatch")
++    declarations = []
++    for name, tensor in tensors.items():
++        expected_device = (
++            "cpu" if getattr(pool, "is_gdn_offload", False) else runner.device
++        )
++        if tensor.device.type != expected_device:
++            raise ValueError("Native GDN tensor device disagrees with its runner")
++        if name == "temporal":
++            shape, dtype = params.shape.temporal, params.dtype.temporal
++            axes = ("layer", "slot", "head", "value", "key")
++        else:
++            shape, dtype = params.shape.conv[int(name.split(".")[1])], params.dtype.conv
++            axes = ("layer", "slot", "channel", "history")
++        if tuple(tensor.shape) != (len(layers), slots, *shape) or tensor.dtype != dtype:
++            raise ValueError(f"Native GDN {name} shape/dtype mismatch")
++        if (
++            not tensor.is_contiguous()
++            or tensor.untyped_storage().nbytes()
++            != tensor.numel() * tensor.element_size()
++        ):
++            raise ValueError(
++                "GDN provider requires independent contiguous native buffers"
++            )
++        declarations.append(
++            StateTensorSpec(
++                name,
++                tuple(tensor.shape),
++                tuple(tensor.stride()),
++                axes,
++                str(tensor.dtype),
++                tensor.element_size(),
++            )
++        )
++    binding = NativeStatePoolBinding(
++        "native_mamba_host"
++        if getattr(pool, "is_gdn_offload", False)
++        else "native_mamba",
++        layers,
++        slots,
++        tuple(declarations),
++    )
++    if binding.payload_bytes != pool.mamba_cache.mem_usage_bytes():
++        raise ValueError("Native GDN pool contains undeclared auxiliary state")
++    if getattr(pool, "is_gdn_offload", False):
++        pool._check()
++        return binding
++    # The resident backend caches per-layer tensor views; preserve them.
++    for layer, local in request_pool.mamba_map.items():
++        view = pool.mamba2_layer_cache(local)
++        if view.temporal.data_ptr() != tensors["temporal"][local].data_ptr() or any(
++            a.data_ptr() != b[local].data_ptr()
++            for a, b in zip(view.conv, pool.mamba_cache.conv, strict=True)
++        ):
++            raise ValueError(
++                f"Native GDN cached layer {layer} views disagree with storage"
++            )
++    return binding
++
++
++class NativeGDNStateProvider:
++    def plan(self, runner):
++        _validate_mode(runner)
++        return StateProviderPlan("gdn", 0, budget_owner="native")
++
++    def initialize(self, runner):
++        self.runner = runner
++        self.binding = None
++        self.failed = self.closed = False
++        self.active = False
++
++    def after_kv_initialized(self, runner):
++        self.binding = describe_native_gdn_pool(runner)
++        runner.state_providers.bind_native_pool("gdn", self.binding)
++        self.pool = runner.req_to_token_pool.mamba_pool
++        self.request_pool = runner.req_to_token_pool
++        self.layer_map = dict(self.request_pool.mamba_map)
++        self.identities = {
++            name: (id(t), t.data_ptr()) for name, t in _tensors(self.pool).items()
++        }
++
++    def begin_forward(self, batch):
++        if self.failed or self.closed or self.binding is None or self.active:
++            raise RuntimeError("Native GDN binding is not ready")
++        if (
++            self.runner.req_to_token_pool is not self.request_pool
++            or self.request_pool.mamba_pool is not self.pool
++            or self.request_pool.mamba_map != self.layer_map
++        ):
++            self.failed = True
++            raise RuntimeError("Native GDN pool or layer mapping changed")
++        current = _tensors(self.pool)
++        if self.identities != {
++            name: (id(t), t.data_ptr()) for name, t in current.items()
++        }:
++            self.failed = True
++            raise RuntimeError(
++                "Native GDN buffers were rebound after provider initialization"
++            )
++        for spec in self.binding.tensors:
++            tensor = current[spec.name]
++            if (
++                tuple(tensor.shape) != spec.shape
++                or tuple(tensor.stride()) != spec.strides
++                or str(tensor.dtype) != spec.dtype
++            ):
++                self.failed = True
++                raise RuntimeError("Native GDN buffer layout changed")
++        if getattr(self.pool, "is_gdn_offload", False):
++            self.pool.begin_forward()
++        self.active = True
++
++    def end_forward(self, success):
++        self.active = False
++        if getattr(self.pool, "is_gdn_offload", False):
++            self.pool.end_forward(success)
++        if not success:
++            self.failed = True
++            raise RuntimeError(
++                "Native GDN may be partially updated; worker restart required"
++            )
++
++    def close(self):
++        if self.active:
++            raise RuntimeError("Cannot unbind GDN during an active forward")
++        # Native request/cache ownership still owns the physical storage.
++        self.closed = True
++
++
++class GDNStateAuditor:
++    """Opt-in, bounded synchronous state hashes; not a production fast path."""
++
++    def __init__(self, runner, limit=128):
++        self.runner, self.limit = runner, limit
++        self.rows = deque(maxlen=limit)
++        self.requests = OrderedDict()
++        self.request_count = self.total = 0
++
++    def record(self, batch):
++        import hashlib
++
++        import torch
++
++        rids = getattr(batch, "rids", None)
++        if not rids or getattr(batch, "req_pool_indices", None) is None:
++            return
++        pool = self.runner.req_to_token_pool
++        slots = pool.translate_mamba_indices(
++            pool.get_mamba_indices(batch.req_pool_indices[: len(rids)])
++        )
++        slots_cpu = slots.cpu().tolist()
++        tensors = _tensors(pool.mamba_pool)
++
++        def hash_layers(tensor, slot=None):
++            digest = hashlib.sha256()
++            for local in range(tensor.shape[0]):
++                view = tensor[local] if slot is None else tensor[local, slot]
++                payload = view.contiguous().view(torch.uint8).cpu()
++                digest.update(memoryview(payload.numpy()))
++                del payload
++            return digest.hexdigest()
++
++        # Whole-pool fingerprints also cover dummy, free and inactive slots.
++        # Stream one layer at a time, without a second full CPU/GPU state copy.
++        pool_hashes = {name: hash_layers(tensor) for name, tensor in tensors.items()}
++        for i, rid in enumerate(rids):
++            if slots_cpu[i] < 0:
++                continue
++            if rid not in self.requests:
++                self.request_count += 1
++                self.requests[rid] = [self.request_count, 0]
++                if len(self.requests) > self.limit:
++                    self.requests.popitem(last=False)
++            ordinal, step = self.requests[rid]
++            self.requests[rid][1] += 1
++            hashes = {}
++            for name, tensor in tensors.items():
++                # Read only the active request; physical slot IDs are not part
++                # of the digest. uint8 also handles BF16 without NumPy casting.
++                hashes[name] = hash_layers(tensor, slots_cpu[i])
++            self.total += 1
++            self.rows.append(
++                dict(
++                    request_ordinal=ordinal,
++                    step=step,
++                    decode=batch.forward_mode.is_decode(),
++                    hashes=hashes,
++                    pool_hashes=pool_hashes,
++                )
++            )
++
++    def snapshot(self):
++        return dict(total_records=self.total, limit=self.limit, records=list(self.rows))
++
++
++def setup_gdn_state_provider(runner):
++    args = runner.server_args
++    enabled = getattr(args, "enable_gdn_state_provider", False)
++    audit = getattr(args, "gdn_state_provider_audit", False)
++    offload = getattr(args, "gdn_state_offload", False)
++    if not enabled and not audit and not offload:
++        return
++    _validate_mode(runner)
++    if enabled:
++        register_state_provider(runner.model, NativeGDNStateProvider())
++    if audit:
++        runner.gdn_state_auditor = GDNStateAuditor(runner)
+diff --git a/python/sglang/srt/model_executor/gdn_offload.py b/python/sglang/srt/model_executor/gdn_offload.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/model_executor/gdn_offload.py
+@@ -0,0 +1,392 @@
++"""Bounded, synchronous layer streaming for serialized native GDN execution."""
++
++from contextlib import contextmanager
++from dataclasses import dataclass
++from functools import partial, wraps
++from math import prod
++
++GDN_OFFLOAD_API_VERSION = 1
++GDN_ACTIVE_SLOTS_API_VERSION = 1
++
++
++@dataclass(frozen=True)
++class GDNOffloadPlan:
++    layers: int
++    slots: int
++    host_payload_bytes: int
++    gpu_window_bytes: int
++    gpu_reservation_bytes: int
++    host_scratch_bytes: int
++
++
++def plan_gdn_offload(params, layers, slots, hbm_bytes, host_bytes):
++    if layers <= 0 or slots <= 1 or hbm_bytes <= 0 or host_bytes <= 0:
++        raise ValueError(
++            "GDN offload requires positive bounded budgets and slot capacity"
++        )
++    if (
++        any(len(shape) != 2 for shape in params.shape.conv)
++        or len(params.shape.temporal) != 3
++    ):
++        raise ValueError(
++            "GDN offload requires native conv/channel-history and head/value/key layouts"
++        )
++    tensor_bytes = [
++        slots * prod(shape) * params.dtype.conv.itemsize for shape in params.shape.conv
++    ]
++    tensor_bytes.append(
++        slots * prod(params.shape.temporal) * params.dtype.temporal.itemsize
++    )
++    layer_bytes = sum(tensor_bytes)
++    # Include conservative CUDA allocator rounding, rather than admitting only
++    # logical payload bytes. Nonstandard allocator rounding is checked at bind.
++    granularity = 2 << 20
++    reservation = sum(
++        (size + granularity - 1) // granularity * granularity for size in tensor_bytes
++    )
++    host_payload = layers * layer_bytes
++    # CPU COW snapshots at most one tensor of one layer, even for overlapping slots.
++    plan = GDNOffloadPlan(
++        layers, slots, host_payload, layer_bytes, reservation, layer_bytes
++    )
++    if reservation > hbm_bytes or host_payload + plan.host_scratch_bytes > host_bytes:
++        raise ValueError(
++            f"GDN offload budget exceeded: GPU reservation {reservation}/{hbm_bytes}, "
++            f"CPU payload+scratch {host_payload + plan.host_scratch_bytes}/{host_bytes}"
++        )
++    return plan
++
++
++def configurator_offload_plan(config):
++    args = config.server_args
++    params = config.mambaish_config.mamba2_cache_params
++    layers = sum(
++        config.layer_info.start_layer <= i < config.layer_info.end_layer
++        for i in params.layers
++    )
++    return plan_gdn_offload(
++        params,
++        layers,
++        args.max_mamba_cache_size + 1,
++        args.gdn_offload_hbm_bytes,
++        args.gdn_offload_host_bytes,
++    )
++
++
++def gdn_pool_factory(config):
++    if not getattr(config.server_args, "gdn_state_offload", False):
++        return None
++    return partial(
++        GDNOffloadPool,
++        hbm_bytes=config.server_args.gdn_offload_hbm_bytes,
++        host_bytes=config.server_args.gdn_offload_host_bytes,
++    )
++
++
++def gdn_layer_state(function):
++    """Keep the entire native conv/SSM call inside its exclusive layer lease."""
++
++    @wraps(function)
++    def wrapped(backend, layer, *args, **kwargs):
++        pool = backend.req_to_token_pool.mamba_pool
++        if not getattr(pool, "is_gdn_offload", False):
++            return function(backend, layer, *args, **kwargs)
++        local = backend.req_to_token_pool.mamba_map[layer.layer_id]
++        pool.prepare_slots(backend.forward_metadata)
++        with pool.layer_context(local):
++            return function(backend, layer, *args, **kwargs)
++
++    return wrapped
++
++
++class GDNOffloadPool:
++    """Native slot IDs, pinned CPU backing, and exactly one GPU layer buffer.
++
++    There is no temporary full GPU pool. All host writes complete before the
++    next layer or request operation. Unsupported native pool APIs fail explicitly.
++    """
++
++    is_gdn_offload = True
++
++    def __init__(
++        self,
++        *,
++        size,
++        cache_params,
++        mamba_layer_ids,
++        device,
++        hbm_bytes,
++        host_bytes,
++        **options,
++    ):
++        import torch
++        from sglang.srt.mem_cache.memory_pool import MambaPool
++
++        for name in (
++            "enable_memory_saver",
++            "enable_linear_replayssm",
++            "envelope_layout",
++            "enable_gdn_replayssm_spec",
++        ):
++            if options.get(name, False):
++                raise ValueError(f"GDN offload does not support {name}")
++        if options.get("speculative_num_draft_tokens") is not None:
++            raise ValueError("GDN offload does not support speculative storage")
++        self.plan = plan_gdn_offload(
++            cache_params, len(mamba_layer_ids), size + 1, hbm_bytes, host_bytes
++        )
++        self.size, self.device = size, device
++        self.enable_linear_replayssm = self.enable_gdn_replayssm_spec = False
++        self.replayssm_write_pos = self.replayssm_cache_base = (
++            self.replayssm_is_flush
++        ) = None
++        self.replayssm_is_kda = False
++        self.layer = None
++        self.active = self.failed = self.closed = False
++        self.visited = set()
++        self.h2d_bytes = self.d2h_bytes = self.layers_completed = 0
++        self.metadata_reads = self.slot_layers_copied = self.copy_ranges_total = 0
++        self.metadata = self.indices_tensor = self.transfer_ranges = None
++        self.active_slots = 0
++        self.host_clears = self.host_copies = 0
++        self.hbm_budget_bytes, self.host_budget_bytes = hbm_bytes, host_bytes
++        pin = str(device).startswith("cuda")
++        self.mamba_cache = MambaPool.State(
++            conv=[
++                torch.zeros(
++                    (self.plan.layers, size + 1, *shape),
++                    dtype=cache_params.dtype.conv,
++                    device="cpu",
++                    pin_memory=pin,
++                )
++                for shape in cache_params.shape.conv
++            ],
++            temporal=torch.zeros(
++                (self.plan.layers, size + 1, *cache_params.shape.temporal),
++                dtype=cache_params.dtype.temporal,
++                device="cpu",
++                pin_memory=pin,
++            ),
++        )
++        allocated_before = torch.cuda.memory_allocated(device) if pin else 0
++        self.window = MambaPool.State(
++            conv=[
++                torch.empty(
++                    (size + 1, *shape), dtype=cache_params.dtype.conv, device=device
++                )
++                for shape in cache_params.shape.conv
++            ],
++            temporal=torch.empty(
++                (size + 1, *cache_params.shape.temporal),
++                dtype=cache_params.dtype.temporal,
++                device=device,
++            ),
++        )
++        self.window_identity = self._window_identity()
++        self.gpu_allocated_bytes = (
++            torch.cuda.memory_allocated(device) - allocated_before
++            if pin
++            else self.plan.gpu_window_bytes
++        )
++        if self.gpu_allocated_bytes > self.plan.gpu_reservation_bytes:
++            raise RuntimeError("CUDA allocator rounding exceeds the GDN reservation")
++        assert self.mamba_cache.mem_usage_bytes() == self.plan.host_payload_bytes
++        assert self.window.mem_usage_bytes() == self.plan.gpu_window_bytes
++
++    def _window_identity(self):
++        return tuple(
++            (id(t), t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype)
++            for t in [*self.window.conv, self.window.temporal]
++        )
++
++    def _check(self):
++        if self.failed or self.closed:
++            raise RuntimeError("GDN offload pool is failed or closed")
++        if self._window_identity() != self.window_identity:
++            self.failed = True
++            raise RuntimeError("GDN offload window was rebound or its layout changed")
++
++    def _sync(self):
++        if str(self.device).startswith("cuda"):
++            import torch
++
++            torch.cuda.current_stream(self.device).synchronize()
++
++    def begin_forward(self):
++        self._check()
++        if self.active or self.layer is not None:
++            raise RuntimeError("GDN offload forward already active")
++        self.active = True
++        self.visited.clear()
++        self.metadata = self.indices_tensor = self.transfer_ranges = None
++        self.active_slots = 0
++
++    def prepare_slots(self, metadata):
++        """Read the native physical indices once per forward, then coalesce runs.
++
++        -1 is native padding, while 0 is a valid dummy write destination. Real
++        state slots must be unique. Metadata stays immutable across state layers.
++        """
++        import torch
++
++        self._check()
++        if not self.active or self.layer is not None:
++            raise RuntimeError("GDN transfer plan requires an active forward")
++        if self.metadata is not None:
++            if (
++                metadata is not self.metadata
++                or metadata.mamba_cache_indices is not self.indices_tensor
++            ):
++                self.failed = True
++                raise RuntimeError("GDN state indices changed during a forward")
++            return
++        try:
++            if getattr(metadata, "has_mamba_track_mask", False):
++                raise ValueError(
++                    "GDN active-slot offload does not support tracked radix state"
++                )
++            indices = metadata.mamba_cache_indices
++            if indices.ndim != 1 or indices.dtype not in (torch.int32, torch.int64):
++                raise ValueError(
++                    "GDN state indices must be a one-dimensional integer tensor"
++                )
++            ids = indices.detach().cpu().tolist()
++            if any(slot < -1 or slot > self.size for slot in ids):
++                raise ValueError("GDN state index is outside native slot capacity")
++            real = [slot for slot in ids if slot > 0]
++            if len(real) != len(set(real)):
++                raise ValueError("GDN real state slots must be unique within a batch")
++            selected = sorted(set(slot for slot in ids if slot >= 0))
++            ranges = []
++            for slot in selected:
++                if ranges and ranges[-1][1] == slot:
++                    ranges[-1] = (ranges[-1][0], slot + 1)
++                else:
++                    ranges.append((slot, slot + 1))
++            self.metadata, self.indices_tensor = metadata, indices
++            self.transfer_ranges = tuple(ranges)
++            self.active_slots = len(selected)
++            self.metadata_reads += 1
++        except BaseException:
++            self.failed = True
++            raise
++
++    def end_forward(self, success):
++        try:
++            if not success or self.layer is not None:
++                self.failed = True
++                raise RuntimeError("GDN offload partial update requires worker restart")
++            if self.visited and len(self.visited) != self.plan.layers:
++                self.failed = True
++                raise RuntimeError("GDN offload forward omitted state layers")
++        finally:
++            self.active = False
++
++    @contextmanager
++    def layer_context(self, local):
++        self._check()
++        if (
++            not self.active
++            or self.layer is not None
++            or local in self.visited
++            or self.transfer_ranges is None
++            or not 0 <= local < self.plan.layers
++        ):
++            self.failed = True
++            raise RuntimeError("GDN offload layer lease is invalid")
++        self.layer = local
++        try:
++            for host, gpu in zip(
++                [*self.mamba_cache.conv, self.mamba_cache.temporal],
++                [*self.window.conv, self.window.temporal],
++                strict=True,
++            ):
++                for start, end in self.transfer_ranges:
++                    gpu[start:end].copy_(host[local, start:end], non_blocking=True)
++            copied_bytes = self.active_slots * (
++                self.plan.gpu_window_bytes // self.plan.slots
++            )
++            self.h2d_bytes += copied_bytes
++            yield self.window
++            for host, gpu in zip(
++                [*self.mamba_cache.conv, self.mamba_cache.temporal],
++                [*self.window.conv, self.window.temporal],
++                strict=True,
++            ):
++                for start, end in self.transfer_ranges:
++                    host[local, start:end].copy_(gpu[start:end], non_blocking=True)
++            self._sync()  # Host backing must be complete before clear/COW/reuse.
++            self.d2h_bytes += copied_bytes
++            self.layers_completed += 1
++            self.slot_layers_copied += self.active_slots
++            self.copy_ranges_total += len(self.transfer_ranges)
++            self.visited.add(local)
++        except BaseException:
++            self.failed = True
++            self._sync()
++            raise
++        finally:
++            self.layer = None
++
++    def mamba2_layer_cache(self, layer_id):
++        self._check()
++        if self.layer != layer_id or not self.active:
++            raise RuntimeError("GDN GPU state requested outside its layer lease")
++        return self.window
++
++    def _indices(self, indices):
++        import torch
++
++        self._check()
++        if self.layer is not None:
++            raise RuntimeError("Cannot mutate GDN host slots during a layer lease")
++        ids = torch.as_tensor(indices, dtype=torch.int64, device="cpu").flatten()
++        if bool(((ids < 0) | (ids > self.size)).any()):
++            raise ValueError("GDN offload slot index out of range")
++        return ids
++
++    def clear_slots(self, indices):
++        ids = self._indices(indices)
++        for tensor in [*self.mamba_cache.conv, self.mamba_cache.temporal]:
++            tensor.index_fill_(1, ids, 0)
++        self.host_clears += len(ids)
++
++    def copy_from(self, src_indices, dst_indices):
++        src, dst = self._indices(src_indices), self._indices(dst_indices)
++        if (
++            len(src) > self.size + 1
++            or len(src) != len(dst)
++            or len(dst.unique()) != len(dst)
++        ):
++            raise ValueError(
++                "GDN COW requires matching sources and unique destinations"
++            )
++        for tensor in [*self.mamba_cache.conv, self.mamba_cache.temporal]:
++            for local in range(self.plan.layers):
++                # Simultaneous source snapshot semantics, including overlap.
++                tensor[local].index_copy_(0, dst, tensor[local].index_select(0, src))
++        self.host_copies += len(src)
++
++    def diagnostics(self):
++        return dict(
++            mode="cpu_layer_streaming",
++            transfer_policy="active_slots",
++            host_payload_bytes=self.plan.host_payload_bytes,
++            host_scratch_bound_bytes=self.plan.host_scratch_bytes,
++            gpu_window_bytes=self.plan.gpu_window_bytes,
++            gpu_reservation_bytes=self.plan.gpu_reservation_bytes,
++            gpu_allocated_bytes=self.gpu_allocated_bytes,
++            hbm_budget_bytes=self.hbm_budget_bytes,
++            host_budget_bytes=self.host_budget_bytes,
++            h2d_bytes=self.h2d_bytes,
++            d2h_bytes=self.d2h_bytes,
++            layers_completed=self.layers_completed,
++            active_slot_layers_copied=self.slot_layers_copied,
++            coalesced_ranges_copied=self.copy_ranges_total,
++            metadata_reads=self.metadata_reads,
++            last_active_slots=self.active_slots,
++            host_slots_cleared=self.host_clears,
++            host_slots_copied=self.host_copies,
++            active=self.active,
++            failed=self.failed,
++        )
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -537,6 +537,7 @@
+             req_to_token_pool=self.req_to_token_pool,
+             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+             memory_pool_config=self.memory_pool_config,
++            state_providers=getattr(self, "state_providers", None),
+             draft_model_idx=self.draft_model_idx,
+         )
+ 
+@@ -726,27 +727,42 @@
+         return max(capture_bs) * num_tokens_per_req
+ 
+     def alloc_memory_pool(self, memory_pool_config: Optional[MemoryPoolConfig] = None):
+-        """Allocate KV cache memory pools only (no backends or cuda graphs)."""
++        """Reserve model state before planning native KV, then initialize both."""
++        from sglang.srt.model_executor.state_provider import StateProviderManager
++
++        previous = getattr(self, "state_providers", None)
++        if previous is not None and previous.providers:
++            raise RuntimeError("State provider pools cannot be reinitialized; restart worker")
+         if memory_pool_config is not None:
+             self.memory_pool_config = memory_pool_config
+-
+         self.init_kv_cache_configurator()
+-        result = self.kv_cache_configurator.configure(
+-            pre_model_load_memory=self.pre_model_load_memory
+-        )
+-        self.max_total_num_tokens = result.max_total_num_tokens
+-        self.max_running_requests = result.max_running_requests
+-        self.req_to_token_pool = result.req_to_token_pool
+-        self.token_to_kv_pool = result.token_to_kv_pool
+-        self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
+-        self.memory_pool_config = result.memory_pool_config
+-        if self.is_hybrid_swa:
+-            self.full_max_total_num_tokens = result.full_max_total_num_tokens
+-            self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
+-        # Keep a reference so the shared byte buffer is not GC'd.
+-        self._unified_memory_pool = result.unified_memory_pool
++        from sglang.srt.model_executor.gdn_state_provider import setup_gdn_state_provider
+ 
+-        self._init_post_memory_pool_components()
++        setup_gdn_state_provider(self)
++        self.state_providers = StateProviderManager.for_runner(self)
++        self.kv_cache_configurator.state_providers = self.state_providers
++        try:
++            result = self.kv_cache_configurator.configure(
++                pre_model_load_memory=self.pre_model_load_memory
++            )
++            self.max_total_num_tokens = result.max_total_num_tokens
++            self.max_running_requests = result.max_running_requests
++            self.req_to_token_pool = result.req_to_token_pool
++            self.token_to_kv_pool = result.token_to_kv_pool
++            self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
++            self.memory_pool_config = result.memory_pool_config
++            if self.is_hybrid_swa:
++                self.full_max_total_num_tokens = result.full_max_total_num_tokens
++                self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
++            # Keep a reference so the shared byte buffer is not GC'd.
++            self._unified_memory_pool = result.unified_memory_pool
++
++            self._init_post_memory_pool_components()
++            self.state_providers.after_kv_initialized()
++
++        except BaseException as error:
++            self.state_providers.fail(error)
++            raise
+ 
+     def _init_post_memory_pool_components(self):
+         """Post-pool component wiring, split out of alloc_memory_pool so forks
+@@ -1406,6 +1422,7 @@
+ 
+             # Replay cuda graph if applicable
+             if can_run_graph:
++                self.state_providers.require_eager("decode graph")
+                 ret = self.decode_cuda_graph_runner.execute(
+                     forward_batch,
+                     pp_proxy_tensors=pp_proxy_tensors,
+@@ -1420,49 +1437,56 @@
+             # and the collectives depend on.
+             self._prepare_eager_forward_batch(forward_batch)
+ 
+-            # Deferred mamba COW/clear on the forward stream, before the extend
+-            # dispatch below reads the pool.
+-            self._maybe_execute_deferred_mamba_cow_and_clear(forward_batch)
+-
+-            if forward_batch.forward_mode.is_split_prefill():
+-                # Layer-split mode; stays on ModelRunner, not the eager runner.
+-                ret = self.forward_split_prefill(
+-                    forward_batch,
+-                    reinit_attn_backend=reinit_attn_backend,
+-                    forward_count=split_forward_count,
+-                )
+-            elif (
+-                forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
+-                and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
+-                and self.prefill_cuda_graph_runner is not None
+-                and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
+-                and get_cp_strategy() is None
+-            ):
+-                category = (
+-                    "target_verify"
+-                    if forward_batch.forward_mode.is_target_verify()
+-                    else "extend"
+-                )
+-                # Prefill cuda graph (piecewise).
+-                kwargs = self._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
+-                # TODO: device_timer.wrap is too broad here — it also includes
+-                # load_batch time. Move timing into the prefill cuda graph runner
+-                # to capture only the model.forward part.
+-                ctx = (
+-                    self.device_timer.wrap(metadata={"category": category})
+-                    if self.device_timer
+-                    else contextlib.nullcontext()
+-                )
+-                with ctx:
+-                    ret = self.prefill_cuda_graph_runner.execute(
+-                        forward_batch, **kwargs
++            with self.state_providers.forward_step(forward_batch):
++                # Deferred mamba COW/clear on the forward stream, before the extend
++                # dispatch below reads the pool.
++                self._maybe_execute_deferred_mamba_cow_and_clear(forward_batch)
++
++                if forward_batch.forward_mode.is_split_prefill():
++                    self.state_providers.require_eager("split prefill")
++                    # Layer-split mode; stays on ModelRunner, not the eager runner.
++                    ret = self.forward_split_prefill(
++                        forward_batch,
++                        reinit_attn_backend=reinit_attn_backend,
++                        forward_count=split_forward_count,
+                     )
+-                can_run_graph = True
+-            else:
+-                # Eager: decode / extend / idle dispatched inside the runner.
+-                ret = self.eager_runner.execute(
+-                    forward_batch, pp_proxy_tensors=pp_proxy_tensors
+-                )
++                elif (
++                    forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
++                    and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
++                    and self.prefill_cuda_graph_runner is not None
++                    and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
++                    and get_cp_strategy() is None
++                ):
++                    category = (
++                        "target_verify"
++                        if forward_batch.forward_mode.is_target_verify()
++                        else "extend"
++                    )
++                    self.state_providers.require_eager("prefill graph")
++                    # Prefill cuda graph (piecewise).
++                    kwargs = self._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
++                    # TODO: device_timer.wrap is too broad here — it also includes
++                    # load_batch time. Move timing into the prefill cuda graph runner
++                    # to capture only the model.forward part.
++                    ctx = (
++                        self.device_timer.wrap(metadata={"category": category})
++                        if self.device_timer
++                        else contextlib.nullcontext()
++                    )
++                    with ctx:
++                        ret = self.prefill_cuda_graph_runner.execute(
++                            forward_batch, **kwargs
++                        )
++                    can_run_graph = True
++                else:
++                    # Eager: decode / extend / idle dispatched inside the runner.
++                    ret = self.eager_runner.execute(
++                        forward_batch, pp_proxy_tensors=pp_proxy_tensors
++                    )
++
++            auditor = getattr(self, "gdn_state_auditor", None)
++            if auditor is not None:
++                auditor.record(forward_batch)
+ 
+             if (
+                 forward_batch.global_num_tokens_cpu is not None
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -178,6 +178,7 @@
+     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
+     memory_pool_config: Optional[MemoryPoolConfig]
+     draft_model_idx: Optional[int] = None
++    state_providers: Optional[Any] = None
+     mambaish_config: Optional[Any] = field(init=False)
+     hybrid_gdn_config: Optional[Any] = field(init=False)
+     is_inkling_mtp_draft: bool = field(init=False)
+@@ -226,6 +227,9 @@
+         else:
+             config = self._resolve_memory_pool_config(pre_model_load_memory)
+ 
++        if self.state_providers is not None:
++            self.state_providers.initialize()
++
+         sizes = self._derive_pool_sizes(config=config)
+ 
+         pools = self._init_pools(
+@@ -699,7 +703,10 @@
+         max_num_reqs: int,
+         extra_max_context_len: int,
+     ) -> ReqToTokenPool:
++        from sglang.srt.model_executor.gdn_offload import gdn_pool_factory
++
+         req_to_token_pool = HybridReqToTokenPool(
++            mamba_pool_factory=gdn_pool_factory(self),
+             size=max_num_reqs,
+             mamba_size=self.server_args.max_mamba_cache_size,
+             mamba_spec_state_size=max_num_reqs,
+@@ -1567,7 +1574,10 @@
+                 f"decoding, draft weights are now counted."
+             )
+ 
+-        return int(rest_memory * (1 << 30))  # return in bytes
++        available_bytes = int(rest_memory * (1 << 30))
++        if self.state_providers is not None:
++            available_bytes = self.state_providers.reserve_from(available_bytes)
++        return available_bytes
+ 
+     def _calculate_mamba_ratio(self) -> int:
+         if self.server_args.disable_radix_cache:
+@@ -1805,6 +1815,13 @@
+                 f"(4) use GPUs with more memory."
+             )
+ 
++        if getattr(server_args, "gdn_state_offload", False):
++            from sglang.srt.model_executor.gdn_offload import configurator_offload_plan
++
++            # The CPU pool is separately bounded; native KV sees only the actual
++            # one-layer CUDA allocation, including its dummy slot.
++            return total_rest_memory - configurator_offload_plan(self).gpu_reservation_bytes / (1 << 30)
++
+         mamba_state_memory = (
+             server_args.max_mamba_cache_size
+             * config.mamba2_cache_params.mamba_cache_per_req
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -2093,6 +2093,15 @@
+     # -------------------------------------------------------------------------
+     # Mamba cache and linear attn
+     # -------------------------------------------------------------------------
++    gdn_state_offload: A[bool, "Stream native GDN state from bounded CPU storage."] = False
++    gdn_offload_hbm_bytes: A[int, "Maximum native GDN GPU window bytes."] = 32 << 20
++    gdn_offload_host_bytes: A[int, "Maximum native GDN CPU payload plus COW scratch bytes."] = 512 << 20
++    enable_gdn_state_provider: A[
++        bool, "Bind native resident GDN state to the model state-provider API."
++    ] = False
++    gdn_state_provider_audit: A[
++        bool, "Synchronously hash native GDN state for bounded diagnostic comparison."
++    ] = False
+     max_mamba_cache_size: A[Optional[int], "The maximum size of the mamba cache."] = (
+         None
+     )
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -3885,6 +3885,26 @@
+             "graph": round(self.tp_worker.model_runner.graph_mem_usage, 2),
+         }
+         ret["effective_max_running_requests_per_dp"] = self.max_running_requests
++        # Cumulative allocator peaks include startup/warmup; read-only diagnostics.
++        if self.tp_worker.model_runner.device == "cuda":
++            import torch
++
++            ret["memory_usage"].update(
++                torch_allocated_bytes=torch.cuda.memory_allocated(),
++                torch_reserved_bytes=torch.cuda.memory_reserved(),
++                torch_allocated_peak_bytes=torch.cuda.max_memory_allocated(),
++                torch_reserved_peak_bytes=torch.cuda.max_memory_reserved(),
++            )
++        manager = getattr(self.tp_worker.model_runner, "state_providers", None)
++        if manager is not None:
++            ret["state_providers"] = manager.diagnostics()
++        pool = getattr(self.tp_worker.model_runner.req_to_token_pool, "mamba_pool", None)
++        if getattr(pool, "is_gdn_offload", False):
++            ret["gdn_offload"] = pool.diagnostics()
++        auditor = getattr(self.tp_worker.model_runner, "gdn_state_auditor", None)
++        if auditor is not None:
++            ret["gdn_state_audit"] = auditor.snapshot()
++
+ 
+         if self.server_args.elastic_ep_backend is not None:
+             from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -1125,6 +1125,7 @@
+         linear_replayssm_cache_len: int = 16,
+         mamba_envelope_layout: bool = False,
+         enable_gdn_replayssm_spec: bool = False,
++        mamba_pool_factory=None,
+     ):
+         super().__init__(
+             size=size,
+@@ -1133,6 +1134,8 @@
+             enable_memory_saver=enable_memory_saver,
+         )
+ 
++        if mamba_pool_factory is not None:
++            self.mamba_pool_cls = mamba_pool_factory
+         self.mamba_ping_pong_track_buffer_size = 2 if enable_overlap_schedule else 1
+         self.enable_mamba_extra_buffer = enable_mamba_extra_buffer
+         self.enable_mamba_extra_buffer_lazy = enable_mamba_extra_buffer_lazy
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -1,5 +1,7 @@
+ from typing import Optional, Tuple, Union
+ 
++from sglang.srt.model_executor.gdn_offload import gdn_layer_state
++
+ import torch
+ 
+ from sglang.kernels.ops.attention.fla.fused_gdn_gating import fused_gdn_gating
+@@ -351,6 +353,7 @@
+                 ]
+             )
+ 
++    @gdn_layer_state
+     def forward_decode(
+         self,
+         layer: RadixLinearAttention,
+@@ -442,6 +445,7 @@
+ 
+         return core_attn_out
+ 
++    @gdn_layer_state
+     def forward_extend(
+         self,
+         layer: RadixLinearAttention,

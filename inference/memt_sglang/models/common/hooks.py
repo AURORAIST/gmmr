@@ -100,8 +100,10 @@ class MemoryHooks:
             graph.injected.add((layer, len(residual)))
 
     def setup_execution(self, *, dp_attention=False):
+        from memt_sglang.models.common.state_provider import register_native_state
         from memt_sglang.runtime.features import enabled
 
+        register_native_state(self)
         self.memory_decode_graph = None
         self.dp_attention = dp_attention
         if enabled("MEMORY_DECODE_GRAPH"):
@@ -208,7 +210,14 @@ class MemoryHooks:
         runtime = getattr(self.model, "memt_runtime", None)
         if runtime is None:
             raise RuntimeError("MemT pool must be allocated before model forward")
-        runtime.begin(forward_batch)
+        native = getattr(self, "native_state_provider", None)
+        if native is not None:
+            if native.manager is None or not native.manager.active:
+                raise RuntimeError(
+                    "MemT forward requires the native SGLang state lifecycle"
+                )
+        else:
+            runtime.begin(forward_batch)
         success = False
         try:
             result = native_forward(
@@ -222,4 +231,5 @@ class MemoryHooks:
             return result
         finally:
             self.pending.clear()
-            runtime.finish(success=success)
+            if native is None:
+                runtime.finish(success=success)

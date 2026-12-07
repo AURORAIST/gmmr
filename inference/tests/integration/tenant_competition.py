@@ -8,6 +8,8 @@ Run directly for the JSON evidence report::
 
 import asyncio
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 from memt_sglang.protocol import CapacityError
 from memt_sglang.runtime.server.fairness import FairAdmission
@@ -24,6 +26,63 @@ SMALL_BYTES = 20
 BIG_BYTES = 20
 BIG_LONG_HOLD = 780
 BORROW_LIMIT = 100
+
+
+def run_http_competition(url, checkpoint, *, rounds=8):
+    """Three sessions of one tenant contend with a fourth, independent tenant."""
+    from transformers import AutoTokenizer
+
+    from memt_sglang.client import NativeClient, load_chat_format
+
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    formatting, _ = load_chat_format(
+        checkpoint, tokenizer=tokenizer, chat_template_kwargs={"enable_thinking": False}
+    )
+    admin = NativeClient(url)
+    sessions = []
+    try:
+        for suffix in ("big0", "big1", "big2", "small"):
+            session = admin.create_session("tenant-validation-" + suffix)
+            sessions.append(session)
+            admin.commit(
+                session, formatting.document("Alice's favorite color is turquoise.")
+            )
+        prompt = formatting.prompt(
+            [{"role": "user", "content": "What is Alice's favorite color?"}]
+        )
+
+        def query_repeatedly(session):
+            client, latency, outputs = NativeClient(url), [], []
+            with client.lease(session) as lease:
+                for _ in range(rounds):
+                    started = time.perf_counter()
+                    result = client.query(
+                        session,
+                        prompt,
+                        lease=lease,
+                        max_new_tokens=8,
+                        sampling={"temperature": 0},
+                    )
+                    latency.append(time.perf_counter() - started)
+                    outputs.append(result["text"])
+            return dict(served=len(outputs), latencies_seconds=latency, outputs=outputs)
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            values = list(executor.map(query_repeatedly, sessions))
+        assert all(value["served"] == rounds for value in values)
+        assert len({text for value in values for text in value["outputs"]}) == 1
+        for value in values:
+            ordered = sorted(value["latencies_seconds"])
+            value.update(
+                p95_seconds=ordered[int(0.95 * (len(ordered) - 1))],
+                p99_seconds=ordered[int(0.99 * (len(ordered) - 1))],
+            )
+        return dict(
+            passed=True, small_guarantee_rate=1.0, small=values[-1], big=values[:3]
+        )
+    finally:
+        for session in reversed(sessions):
+            admin.close(session)
 
 
 class _Clock:

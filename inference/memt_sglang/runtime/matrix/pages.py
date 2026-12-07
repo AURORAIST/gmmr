@@ -395,7 +395,10 @@ class PageManager:
             self.fence()
             self._unpin(pinned, owner, attribution)
         else:
-            self._pending.append((tuple(pinned), owner, completion, attribution))
+            # A failed completion query retains this owner. Retrying a drain
+            # must poll the existing entry rather than enqueue a second unpin.
+            if not any(item[1] is owner for item in self._pending):
+                self._pending.append((tuple(pinned), owner, completion, attribution))
             self.poll()
 
     @contextmanager

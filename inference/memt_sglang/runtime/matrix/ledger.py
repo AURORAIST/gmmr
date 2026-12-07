@@ -257,6 +257,16 @@ class Ledger:
                 "totals": totals,
             }
 
+    def diagnostics(self):
+        """Bounded-history sizes, read under the same lock as ledger updates."""
+        with self._lock:
+            return {
+                "request_records": len(self._request_order),
+                "request_record_limit": self.request_record_limit,
+                "cost_records": len(self._costs),
+                "live_reservations": len(self._logical),
+            }
+
     # -- internals --------------------------------------------------------
     def _cost(self, object_id, request_id):
         key = (object_id, request_id)
