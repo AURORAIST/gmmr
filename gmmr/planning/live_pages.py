@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from itertools import islice
 from time import perf_counter
 
+from ..execution.compute_scope import DeviceComputeScope
+
 from ..execution.page_output_executor import _validate, execute_page_tile
+from .tile_scratch import TileScratchAdmission, _page_upper, preflight_tile_scratch
 from .vabp import choose_ready
 
 
@@ -23,14 +26,17 @@ class LivePageReport:
     observed_upload_count: int
     observed_evictions: int
     selection_seconds: float
+    scratch_admission: TileScratchAdmission | None = None
 
 
-def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None):
+def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scratch=None):
     """Stage independent output Pages with a bounded, live ready window.
 
     No output publication. Caller owns snapshots and transaction; callback
     order must be unobservable except for its independent destination Page.
     No layer/head reordering of adapters with fixed scratch phases.
+    With TileScratch, kernel receives an extra final argument: the active
+    DeviceComputeScope. Its phases and borrowed views are local to each Tile.
     """
     _validate(tx, plan)
     if type(ready_window) is not int or ready_window <= 0:
@@ -45,6 +51,7 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None):
             # Full feasibility check before staging any output. The real
             # DevicePool still enforces its capacity on every allocation.
             plan.preflight()
+            scratch_admission = None if scratch is None else preflight_tile_scratch(plan, scratch)
             before = manager.stats()
             pending = iter(enumerate(plan.iter_tiles()))
             ready = list(islice(pending, ready_window))
@@ -75,7 +82,18 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None):
                 predicted += missing
                 # Reuse serial R2 execution; leases, fencing, allocation,
                 # staging, and failure ownership remain in that executor.
-                execute_page_tile(tx, plan, selected[1].coordinate, kernel, stream=stream)
+                tile = selected[1]
+                if scratch is None:
+                    execute_page_tile(tx, plan, tile.coordinate, kernel, stream=stream)
+                else:
+                    # Each Tile owns a fresh scope; phases never span Tiles.
+                    # Scope fences and releases the arena before the next choice.
+                    with DeviceComputeScope(rt, scratch.specs, lifetimes=scratch.lifetimes,
+                                            page_working_bytes=_page_upper(tile, plan),
+                                            stream=stream) as scope:
+                        def scoped_kernel(inputs, output, workspace, tile, stream):
+                            return kernel(inputs, output, workspace, tile, stream, scope)
+                        execute_page_tile(tx, plan, tile.coordinate, scoped_kernel, stream=scope.stream)
                 completed += 1
                 ready.remove(selected)
                 ready.extend(islice(pending, 1))
@@ -85,7 +103,7 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None):
                 after.upload_bytes - before.upload_bytes,
                 after.upload_count - before.upload_count,
                 after.eviction_count - before.eviction_count,
-                seconds,
+                seconds, scratch_admission,
             )
         except BaseException:
             tx._device_candidate_failed = True

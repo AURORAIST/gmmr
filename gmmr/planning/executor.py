@@ -13,6 +13,7 @@ from ..execution.streaming import StreamingExecutor
 from ..execution.page_output_plan import BoundSource, PageOutputPlan
 from ..core.transaction import CommitResult
 from .live_pages import LivePageReport, execute_live_page_plan
+from .tile_scratch import TileScratchAdmission, preflight_tile_scratch
 from .live_tasks import LiveTaskReport, LiveTaskScheduler, prefix_cost
 from .footprint import BatchBindings, VersionAwareCostModel
 from .task import BatchSpec
@@ -27,6 +28,7 @@ class TaskAdmission:
     source_descriptors: tuple
     output_descriptor: object | None
     access_plan: object
+    scratch_admission: TileScratchAdmission | None = None
 
 
 @dataclass(frozen=True)
@@ -258,16 +260,20 @@ class VABPExecutor:
                         for handle, snapshot in zip(task.sources, source_snapshots)
                     )
 
+                    scratch_admission = None
                     if task.kind == "page":
                         destination_snapshot = self._destination_snapshot(task, source_snapshots, stack)
                         output_descriptor = task.destination.descriptor(destination_snapshot)
                         # Admission checks geometry and current resource requirements.
                         # No bound plan or future PageVersion escapes this scope.
-                        access_plan = PageOutputPlan(
+                        page_plan = PageOutputPlan(
                             self.runtime, tuple(BoundSource(h, snap) for h, snap in
                                                 zip(task.sources, source_snapshots, strict=True)),
                             output_descriptor, operation.policy,
-                        ).preflight()
+                        )
+                        access_plan = page_plan.preflight()
+                        if operation.scratch is not None:
+                            scratch_admission = preflight_tile_scratch(page_plan, operation.scratch)
                         storage_required += output_descriptor.logical_nbytes
                         metadata_required += 2 * output_descriptor.page_count + 4
                     elif task.kind == "map":
@@ -331,6 +337,7 @@ class VABPExecutor:
                         source_descriptors=source_descriptors,
                         output_descriptor=output_descriptor,
                         access_plan=access_plan,
+                        scratch_admission=scratch_admission,
                     )
 
         # Check the aggregate upper bound up front. This is not a reservation;
@@ -462,7 +469,8 @@ class VABPExecutor:
                                         admission.output_descriptor, operation.policy,
                                     )
                                     live = execute_live_page_plan(tx, live_plan, operation.kernel,
-                                                                  ready_window=operation.ready_window)
+                                                                  ready_window=operation.ready_window,
+                                                                  scratch=operation.scratch)
                                     commit = tx.commit()
                                     result = PageTaskResult(commit, live, tuple(
                                         snap.manifest_id for snap in source_snapshots))

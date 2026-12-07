@@ -8,6 +8,7 @@ from typing import Literal
 from ..execution.page_output_plan import PageOutputDecomposition
 
 from ..adapters.contract import OperatorDescriptor
+from .tile_scratch import TileScratch
 
 
 @dataclass(frozen=True)
@@ -17,11 +18,14 @@ class PageTaskOperation:
     policy: PageOutputDecomposition
     kernel: object
     ready_window: int = 8
+    scratch: TileScratch | None = None
 
     def __post_init__(self):
         if not all(callable(getattr(self.policy, name, None)) for name in
                    ("validate_output", "read_regions", "workspace_bytes")):
             raise TypeError("page operation requires PageOutputDecomposition")
+        if self.scratch is not None and not isinstance(self.scratch, TileScratch):
+            raise TypeError("scratch must be TileScratch")
         if not callable(self.kernel):
             raise TypeError("page operation requires a callable kernel")
         if type(self.ready_window) is not int or self.ready_window <= 0:

@@ -14,6 +14,7 @@ from .footprint import (
     TaskFootprint,
     VersionAwareCostModel,
 )
+from .tile_scratch import TileScratch, TileScratchAdmission
 from .live_tasks import LiveTaskChoice, LiveTaskReport
 from .task import BatchSpec, PageTaskOperation, TaskSpec
 from .vabp import PlanReport, VABPPlanner
@@ -32,6 +33,8 @@ __all__ = [
     "PlanReport",
     "TaskFootprint",
     "TaskSpec",
+    "TileScratch",
+    "TileScratchAdmission",
     "VABPExecutor",
     "VABPPlanner",
     "VersionAwareCostModel",
