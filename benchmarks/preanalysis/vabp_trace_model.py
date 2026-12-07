@@ -1,10 +1,10 @@
 """Deterministic pre-analysis model for VABP ready-window locality.
 
 This is a trace model, NOT a GMMR runtime benchmark. It models one input
-PageVersion per Tile, equal-sized Pages, an LRU resident set, and output
-allocations reserved for each in-flight pipeline slot. It deliberately omits
-allocator fragmentation, real PageResidencyManager transitions, CUDA Events,
-DMA timing, and Scratch/workspace footprints.
+PageVersion per Tile, equal-sized Pages, LRU residency, active in-flight input
+leases, and the output allocations of the currently active pipeline slots.
+It deliberately omits allocator fragmentation, real PageResidencyManager
+transitions, CUDA Events, DMA timing, and Scratch/workspace footprints.
 """
 
 from __future__ import annotations
@@ -15,54 +15,135 @@ import random
 from collections import OrderedDict, deque
 
 
-def effective_input_pages(
+def max_input_pages_at_full_depth(
     *, pool_pages: int, residency_pages: int, pipeline_depth: int,
     output_pages_per_slot: int = 1,
 ) -> int:
-    """Input Page capacity after reserving the maximum in-flight outputs."""
-    pool_remainder = pool_pages - pipeline_depth * output_pages_per_slot
-    return min(residency_pages, pool_remainder)
+    """Maximum input Pages when all configured output slots are occupied."""
+    return min(
+        residency_pages,
+        pool_pages - pipeline_depth * output_pages_per_slot,
+    )
 
 
-def fifo_uploads(trace: list[tuple[int, ...]], capacity: int) -> int:
-    """Count cold PageVersion materializations for declaration-order LRU."""
-    if capacity <= 0:
-        raise ValueError("effective input capacity must be positive")
-    cache: OrderedDict[int, None] = OrderedDict()
+def _can_fit(
+    references: tuple[int, ...],
+    cache: OrderedDict[int, int],
+    pending_count: int,
+    *,
+    pool_pages: int,
+    residency_pages: int,
+    output_pages_per_slot: int,
+) -> bool:
+    """Check whether a candidate fits after reclaiming unrelated inactive Pages."""
+    required = set(references)
+    projected_inputs = len(cache) + sum(version not in cache for version in required)
+    projected_outputs = (pending_count + 1) * output_pages_per_slot
+    evictable = [
+        version for version, active in cache.items()
+        if active == 0 and version not in required
+    ]
+    while (
+        projected_inputs > residency_pages
+        or projected_inputs + projected_outputs > pool_pages
+    ):
+        if not evictable:
+            return False
+        evictable.pop(0)  # LRU order
+        projected_inputs -= 1
+    return True
+
+
+def _make_room(
+    references: tuple[int, ...],
+    cache: OrderedDict[int, int],
+    pending: deque[tuple[int, ...]],
+    *,
+    pool_pages: int,
+    residency_pages: int,
+    output_pages_per_slot: int,
+) -> bool:
+    """Evict LRU inactive, non-required Pages until inputs plus output fit."""
+    required = set(references)
+    missing = sum(version not in cache for version in required)
+    while (
+        len(cache) + missing > residency_pages
+        or len(cache) + missing
+        + (len(pending) + 1) * output_pages_per_slot > pool_pages
+    ):
+        victim = next(
+            (
+                version for version, active in cache.items()
+                if active == 0 and version not in required
+            ),
+            None,
+        )
+        if victim is None:
+            return False
+        del cache[victim]
+        missing = sum(version not in cache for version in required)
+    return True
+
+
+def fifo_uploads(
+    trace: list[tuple[int, ...]], *, pool_pages: int, residency_pages: int,
+    pipeline_depth: int, output_pages_per_slot: int = 1,
+) -> int:
+    """Count cold PageVersion materializations in declaration order."""
+    cache: OrderedDict[int, int] = OrderedDict()
+    pending: deque[tuple[int, ...]] = deque()
     uploads = 0
+
+    def retire_oldest() -> None:
+        versions = pending.popleft()
+        for version in versions:
+            cache[version] -= 1
+            cache.move_to_end(version)
+
     for references in trace:
-        for version in dict.fromkeys(references):
-            if version in cache:
-                cache.move_to_end(version)
-                continue
-            uploads += 1
-            if len(cache) >= capacity:
-                cache.popitem(last=False)
-            cache[version] = None
+        versions = tuple(dict.fromkeys(references))
+        while not _make_room(
+            versions, cache, pending,
+            pool_pages=pool_pages,
+            residency_pages=residency_pages,
+            output_pages_per_slot=output_pages_per_slot,
+        ):
+            if not pending:
+                raise RuntimeError("FIFO Tile cannot fit in the modeled resource state")
+            retire_oldest()
+
+        for version in versions:
+            if version not in cache:
+                cache[version] = 0
+                uploads += 1
+            cache[version] += 1
+            cache.move_to_end(version)
+
+        pending.append(versions)
+        if len(pending) >= pipeline_depth:
+            retire_oldest()
+
+    while pending:
+        retire_oldest()
     return uploads
 
 
 def vabp_uploads(
-    trace: list[tuple[int, ...]], *, capacity: int, ready_window: int,
-    pipeline_depth: int, page_bytes: int = 1 << 20,
+    trace: list[tuple[int, ...]], *, pool_pages: int, residency_pages: int,
+    ready_window: int, pipeline_depth: int, page_bytes: int = 1 << 20,
+    output_pages_per_slot: int = 1,
 ) -> dict:
-    """Model the current min-missing-bytes selector and bounded pipeline.
+    """Model min-missing-bytes selection against a dynamic live resource state.
 
-    Resident PageVersions include both VALID and UPLOADING replicas. Ties are
-    resolved by the current ready-window order. Active inputs cannot be evicted.
-    When every current candidate is blocked, the oldest in-flight Tile retires
-    and the same window is reconsidered, matching the pipeline's drain/replan
-    behavior. This model assumes uniform Tile footprints, so it does not model
-    the separate all-blocked-window/future-feasible-Tile limitation.
+    VALID and UPLOADING PageVersions both count as available. Output occupancy
+    changes with the number of active flights: at a depth-2 selector decision,
+    one prior flight may remain, so a transient extra inactive Page can be
+    visible even though it cannot all remain resident after the next launch.
+    Ties preserve current ready-window order.
     """
-    if capacity <= 0:
-        raise ValueError("effective input capacity must be positive")
-    if type(ready_window) is not int or ready_window <= 0:
-        raise ValueError("ready_window must be a positive integer")
-    if pipeline_depth not in (1, 2):
-        raise ValueError("pipeline_depth must be 1 or 2")
+    if ready_window <= 0 or pipeline_depth not in (1, 2):
+        raise ValueError("invalid scheduler parameters")
 
-    # PageVersion -> active in-flight lease count; insertion order is LRU order.
     cache: OrderedDict[int, int] = OrderedDict()
     pending: deque[tuple[int, ...]] = deque()
     ready: deque[tuple[int, tuple[int, ...]]] = deque()
@@ -80,22 +161,18 @@ def vabp_uploads(
             cache[version] -= 1
             cache.move_to_end(version)
 
-    def can_fit(references: tuple[int, ...]) -> bool:
-        required = set(references)
-        missing = sum(version not in cache for version in required)
-        projected = len(cache) + missing
-        evictable = sum(
-            active == 0 and version not in required
-            for version, active in cache.items()
-        )
-        excess = max(0, projected - capacity)
-        return excess <= evictable
-
     while ready:
-        eligible = [
-            item for item in ready
-            if can_fit(tuple(dict.fromkeys(item[1])))
-        ]
+        eligible = []
+        for item in ready:
+            references = tuple(dict.fromkeys(item[1]))
+            if _can_fit(
+                references, cache, len(pending),
+                pool_pages=pool_pages,
+                residency_pages=residency_pages,
+                output_pages_per_slot=output_pages_per_slot,
+            ):
+                eligible.append(item)
+
         if not eligible:
             if pending:
                 retire_oldest()
@@ -103,54 +180,45 @@ def vabp_uploads(
                 continue
             raise RuntimeError("all candidates in the current ready window are blocked")
 
-        # All Pages have equal byte length: existing VALID/UPLOADING versions
-        # have zero cost; missing versions cost page_bytes each.
-        chosen = next(
-            (
-                item for item in eligible
-                if all(version in cache for version in dict.fromkeys(item[1]))
-            ),
-            eligible[0],
-        )
+        def score(item):
+            unique = tuple(dict.fromkeys(item[1]))
+            return (
+                sum(page_bytes for version in unique if version not in cache),
+                item[0],
+            )
+
+        chosen = min(eligible, key=score)
         index, references = chosen
         versions = tuple(dict.fromkeys(references))
-        missing = [version for version in versions if version not in cache]
 
-        while len(cache) + len(missing) > capacity:
-            victim = next(
-                (
-                    version for version, active in cache.items()
-                    if active == 0 and version not in versions
-                ),
-                None,
-            )
-            if victim is None:
-                if pending:
-                    retire_oldest()
-                    blocked_replans += 1
-                    break
-                raise RuntimeError("no evictable PageVersion")
-            del cache[victim]
-        else:
-            for version in versions:
-                if version not in cache:
-                    cache[version] = 0
-                    uploads += 1
-                cache[version] += 1
-                cache.move_to_end(version)
+        while not _make_room(
+            versions, cache, pending,
+            pool_pages=pool_pages,
+            residency_pages=residency_pages,
+            output_pages_per_slot=output_pages_per_slot,
+        ):
+            if not pending:
+                raise RuntimeError("selected Tile cannot fit after observation")
+            retire_oldest()
+            blocked_replans += 1
 
-            pending.append(versions)
-            selected_indices.append(index)
-            ready.remove(chosen)
-            try:
-                ready.append(next(source))
-            except StopIteration:
-                pass
+        for version in versions:
+            if version not in cache:
+                cache[version] = 0
+                uploads += 1
+            cache[version] += 1
+            cache.move_to_end(version)
 
-            # The real pipeline retires the oldest flight immediately after
-            # the depth-th launch, so at most depth-1 flights remain at selection.
-            if len(pending) >= pipeline_depth:
-                retire_oldest()
+        pending.append(versions)
+        selected_indices.append(index)
+        ready.remove(chosen)
+        try:
+            ready.append(next(source))
+        except StopIteration:
+            pass
+
+        if len(pending) >= pipeline_depth:
+            retire_oldest()
 
     while pending:
         retire_oldest()
@@ -187,25 +255,29 @@ def run_model(
 ) -> dict:
     traces = build_traces(tile_count, seed)
     rows = []
-    capacities = {}
+    full_depth_capacity = {}
 
     for depth in (1, 2):
-        capacity = effective_input_pages(
+        capacity = max_input_pages_at_full_depth(
             pool_pages=pool_pages,
             residency_pages=residency_pages,
             pipeline_depth=depth,
         )
-        capacities[str(depth)] = capacity
+        full_depth_capacity[str(depth)] = capacity
         for window in windows:
             for name, trace in traces.items():
-                fifo = fifo_uploads(trace, capacity)
+                fifo = fifo_uploads(
+                    trace, pool_pages=pool_pages,
+                    residency_pages=residency_pages, pipeline_depth=depth,
+                )
                 live = vabp_uploads(
-                    trace, capacity=capacity, ready_window=window,
+                    trace, pool_pages=pool_pages,
+                    residency_pages=residency_pages, ready_window=window,
                     pipeline_depth=depth,
                 )
                 rows.append({
                     "pipeline_depth": depth,
-                    "effective_input_pages": capacity,
+                    "max_input_pages_at_full_depth": capacity,
                     "ready_window": window,
                     "pattern": name,
                     "fifo_uploads": fifo,
@@ -217,11 +289,9 @@ def run_model(
                     "selection_changed_order": live["selection_changed_order"],
                 })
 
-    # Separate capacity-fit negative control: four hot Pages fit in either
-    # pipeline mode after reserving one output Page per in-flight slot.
     fit_pool_pages, fit_residency_pages = 6, 4
     fit_capacity = {
-        str(depth): effective_input_pages(
+        str(depth): max_input_pages_at_full_depth(
             pool_pages=fit_pool_pages,
             residency_pages=fit_residency_pages,
             pipeline_depth=depth,
@@ -230,43 +300,47 @@ def run_model(
     }
     fit_rows = []
     for depth in (1, 2):
-        capacity = fit_capacity[str(depth)]
         trace = traces["cyclic"]
+        fifo = fifo_uploads(
+            trace, pool_pages=fit_pool_pages,
+            residency_pages=fit_residency_pages, pipeline_depth=depth,
+        )
         live = vabp_uploads(
-            trace, capacity=capacity, ready_window=8, pipeline_depth=depth
+            trace, pool_pages=fit_pool_pages,
+            residency_pages=fit_residency_pages,
+            ready_window=8, pipeline_depth=depth,
         )
         fit_rows.append({
             "pipeline_depth": depth,
-            "effective_input_pages": capacity,
+            "max_input_pages_at_full_depth": fit_capacity[str(depth)],
             "ready_window": 8,
             "pattern": "cyclic_hotset_fits",
-            "fifo_uploads": fifo_uploads(trace, capacity),
+            "fifo_uploads": fifo,
             "vabp_uploads": live["uploads"],
         })
 
-    # Guard the pre-analysis controls against accidental model drift.
     lookup = {
-        (r["pipeline_depth"], r["ready_window"], r["pattern"]): r
-        for r in rows
+        (row["pipeline_depth"], row["ready_window"], row["pattern"]): row
+        for row in rows
     }
     assert lookup[(1, 8, "cyclic")]["vabp_uploads"] == 6
     assert lookup[(2, 8, "cyclic")]["vabp_uploads"] == 10
     assert lookup[(2, 2, "cyclic")]["vabp_uploads"] == 64
     assert all(
-        r["fifo_uploads"] == r["vabp_uploads"] == 4
-        for r in rows if r["pattern"] == "grouped"
+        row["fifo_uploads"] == row["vabp_uploads"] == 4
+        for row in rows if row["pattern"] == "grouped"
     )
     assert all(
-        r["fifo_uploads"] == r["vabp_uploads"] == tile_count
-        for r in rows if r["pattern"] == "unique"
+        row["fifo_uploads"] == row["vabp_uploads"] == tile_count
+        for row in rows if row["pattern"] == "unique"
     )
     assert all(
-        r["fifo_uploads"] == r["vabp_uploads"] == 4
-        for r in fit_rows
+        row["fifo_uploads"] == row["vabp_uploads"] == 4
+        for row in fit_rows
     )
 
     return {
-        "schema": 1,
+        "schema": 2,
         "kind": "preanalysis_trace_model",
         "not_gmmr_runtime_validation": True,
         "assumptions": {
@@ -276,28 +350,29 @@ def run_model(
             "output_pages_per_inflight_slot": 1,
             "pool_pages": pool_pages,
             "residency_pages": residency_pages,
-            "effective_input_pages_by_pipeline_depth": capacities,
+            "max_input_pages_at_full_depth": full_depth_capacity,
             "pipeline_depths": [1, 2],
             "ready_windows": list(windows),
             "random_seed": seed,
             "selection": "minimum missing PageVersion bytes; ready-order tie break",
             "residency": "LRU; VALID and UPLOADING versions both count as available",
+            "output_occupancy": "dynamic; one output slot per active in-flight Tile",
         },
         "traces": {
-            name: [refs[0] for refs in trace]
+            name: [references[0] for references in trace]
             for name, trace in traces.items()
         },
         "rows": rows,
         "capacity_fit_control": {
             "pool_pages": fit_pool_pages,
             "residency_pages": fit_residency_pages,
-            "effective_input_pages_by_pipeline_depth": fit_capacity,
+            "max_input_pages_at_full_depth": fit_capacity,
             "rows": fit_rows,
         },
         "limitations": [
             "Does not execute GMMR or CUDA.",
             "Does not model actual DevicePool allocation offsets or fragmentation.",
-            "Does not model multiple input Pages, variable Tile footprints, Scratch, or workspace.",
+            "Does not model multiple input Pages with unequal sizes, variable Tile footprints, Scratch, or workspace.",
             "Does not model physical DMA, Events, kernel duration, or wall-clock time.",
             "Assumes uniform Page sizes and one output Page per in-flight slot.",
             "Does not model the current all-blocked-window/future-feasible-Tile limitation.",
