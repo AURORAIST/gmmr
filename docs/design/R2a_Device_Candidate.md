@@ -43,3 +43,16 @@ tile dependencies and how logical heads map to physical Pages before native
 kernel integration. This API is experimental, not promoted to Stable.
 
 Validation: targeted tests are provided; no GPU or integration result claimed.
+
+## Focused validation
+
+```bash
+python -m pytest tests/device/test_device_candidate.py -q
+```
+
+The tests cover full and edge pages, old Snapshot isolation, reuse of untouched
+PageVersions, failed body and staging, pool exhaustion, and active-scope
+rollback rejection. An optional CUDA case uses an explicit stream and checks
+the published payload. Tests are committed but not executed here: the sandbox
+cannot resolve GitHub and the GMMR package is absent. No CUDA performance or
+correctness result is claimed. Existing allocator/event tests remain relevant.

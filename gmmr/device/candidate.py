@@ -73,7 +73,10 @@ class DeviceCandidate:
             return view
         except BaseException as error:
             tx._device_candidate_failed = True
-            self._leave_stream(error)
+            try:
+                self._leave_stream(error)
+            except BaseException as cleanup:
+                error.add_note(f"Candidate stream cleanup failed: {cleanup}")
             self._discard_with_note(error)
             raise
 
