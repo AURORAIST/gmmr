@@ -22,6 +22,12 @@ MAX_SNAPSHOT_NAME_LENGTH = 120
 # Auto-evicted snapshots kept per rank; older ones are reclaimed on the next
 # eviction. 0 keeps every snapshot and disables reclamation.
 SNAPSHOT_RETENTION = 1024
+# Eviction victim ranking. "cost" prefers the session whose loss is cheapest to
+# undo and breaks ties by recency; "lru" is pure recency.
+EVICTION_POLICY = "cost"
+# Deferred snapshot writes queued behind the single writer thread. The bound is
+# backpressure: it keeps host copies from piling up if the disk falls behind.
+EVICTION_QUEUE_DEPTH = 64
 # Largest single SSE event accepted from the native stream.
 MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024
 
@@ -47,6 +53,13 @@ def snapshot_retention():
         raise ValueError("MEMT_SNAPSHOT_RETENTION must not be negative")
     return value
 
+
+def eviction_policy():
+    """Victim ranking for capacity eviction: ``"cost"`` or pure ``"lru"``."""
+    value = os.environ.get("MEMT_EVICTION_POLICY", EVICTION_POLICY).strip().lower()
+    if value not in ("cost", "lru"):
+        raise ValueError("MEMT_EVICTION_POLICY must be cost or lru")
+    return value
 
 
 @dataclass(frozen=True)

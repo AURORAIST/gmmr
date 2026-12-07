@@ -8,6 +8,7 @@ writes its final state back into its transaction's private candidate slot.
 
 import time
 from dataclasses import dataclass, field
+from math import prod
 
 from memt_sglang.protocol import (
     CapacityError,
@@ -74,23 +75,45 @@ class WorkerSessions:
             and not self.has_active_request(session)
         )
 
-    def least_recently_used(self, *, exclude=None):
-        """Return the evictable session whose last access is oldest.
+    def eviction_victim(self, *, exclude=None, cost=None):
+        """Return the idle session to evict, or ``None`` if none is idle.
 
-        ``exclude`` is an optional iterable of session IDs that must not be
-        picked even if they are idle. Returns ``None`` when every session is
-        busy or already excluded.
+        ``cost`` maps a session to what losing it would cost to restore; the
+        victim is the cheapest, oldest first. Recency is always the tie-break,
+        so ``cost=None`` is pure LRU and any cost function only reorders the
+        sessions it actually distinguishes. ``exclude`` names sessions that
+        must not be picked even if they are idle.
         """
         blocked = set(exclude or ())
         candidates = [
-            (self.last_accessed.get(session, 0.0), session)
+            (
+                cost(session) if cost is not None else 0.0,
+                self.last_accessed.get(session, 0.0),
+                session,
+            )
             for session in self.pool.sessions
             if session not in blocked and self._is_evictable(session)
         ]
         if not candidates:
             return None
         candidates.sort()
-        return candidates[0][1]
+        return candidates[0][2]
+
+    def eviction_cost(self, session):
+        """Bytes a restore of ``session`` would have to write back.
+
+        A session that never published has nothing to lose, so it costs nothing
+        to drop; every published session on a rank costs one full slot, since
+        all sessions share the model's layer geometry.
+        """
+        if not self.has_memory.get(session, False):
+            return 0.0
+        return float(
+            sum(
+                prod(tensor.shape[1:]) * tensor.element_size()
+                for tensor in self.pool.storage.values()
+            )
+        )
 
     def access(self, session):
         """Mark ``session`` as touched right now; used by control handlers."""

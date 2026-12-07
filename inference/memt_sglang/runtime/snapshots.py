@@ -1,7 +1,9 @@
 """Memory-only safetensors v1; atomic file replacement in a configured directory."""
 
 import json
+import logging
 import os
+import queue
 import re
 import tempfile
 import threading
@@ -10,7 +12,13 @@ from pathlib import Path
 import torch
 
 from memt_sglang.protocol import SNAPSHOT_FORMAT
-from memt_sglang.runtime.config import MAX_SNAPSHOT_NAME_LENGTH
+from memt_sglang.runtime.config import (
+    EVICTION_QUEUE_DEPTH,
+    MAX_SNAPSHOT_NAME_LENGTH,
+    snapshot_retention,
+)
+
+logger = logging.getLogger(__name__)
 
 # Optional GMMR backend: when enabled the per-rank GMMR store is the primary
 # copy and the shared .safetensors file becomes an interchange artifact, written
@@ -34,11 +42,30 @@ def _layer_shapes(pool):
     return {layer: tuple(data.shape[1:]) for layer, data in pool.storage.items()}
 
 
-def _pool_layers_as_numpy(pool, slot):
+def _host_copy(pool, slot):
+    """Copy one slot to host memory; the slot is reusable once this returns.
+
+    ``clone`` matters on a CPU pool, where ``cpu()`` is a no-op that would hand
+    back a view of a slot another session is about to overwrite.
+    """
     return {
-        layer: data[slot].detach().cpu().numpy()
-        for layer, data in pool.storage.items()
+        layer: data[slot].detach().cpu().clone() for layer, data in pool.storage.items()
     }
+
+
+def _numpy(layers):
+    return {layer: tensor.numpy() for layer, tensor in layers.items()}
+
+
+def snapshot_key(session, backend="file"):
+    """Storage key holding one session's auto-evicted snapshot.
+
+    The file backend names each snapshot after its file, so a session snapshot
+    carries the ``.safetensors`` suffix; GMMR addresses bare ids, and
+    ``list_snapshots`` strips the suffix again for both. Eviction, restore and
+    the reclamation ledger all go through this one rule.
+    """
+    return f"{session}.safetensors" if backend == "file" else session
 
 
 def _apply_layers(pool, slot, layers):
@@ -230,6 +257,34 @@ def prune_snapshots(
     return removed
 
 
+def reclaim_snapshots(
+    pool, directory, snapshot_id, *, identity=None, backend="file", rank=0, keep=None
+):
+    """Record a freshly evicted snapshot and drop the oldest overflow.
+
+    Reclamation is a cache policy: ``snapshot_id`` is protected so an eviction
+    never deletes what it just wrote, and a failure here must not turn a
+    successful eviction into a failed create. Returns the ids removed.
+    """
+    if keep is None:
+        keep = snapshot_retention()
+    record_evicted(directory, rank, snapshot_id)
+    try:
+        return prune_snapshots(
+            pool,
+            directory,
+            identity=identity,
+            backend=backend,
+            rank=rank,
+            keep=keep,
+            protect=(snapshot_id,),
+        )
+    except (ValueError, OSError):
+        # A misconfigured retention policy must not break eviction; the ledger
+        # still holds every id, so a later eviction can reclaim them.
+        return []
+
+
 def list_snapshots(pool, directory, *, identity=None, backend="file", rank=0):
     """Return every snapshot_id currently present on disk for this rank.
 
@@ -258,7 +313,7 @@ def list_snapshots(pool, directory, *, identity=None, backend="file", rank=0):
 
 def _backfill(store, snapshot_id, pool, slot, has_memory):
     _, _, _, StoreError = _import_gmmr()
-    layers = _pool_layers_as_numpy(pool, slot) if has_memory else {}
+    layers = _numpy(_host_copy(pool, slot)) if has_memory else {}
     try:
         store.save(snapshot_id, layers, has_memory=has_memory)
     except StoreError:
@@ -291,22 +346,19 @@ def snapshot_path(directory, name, *, suffix_required=True):
     return root / name
 
 
-def save_memory(pool, slot, path, *, identity, overwrite=False, has_memory=True):
+def save_tensors(tensors, path, *, identity, overwrite=False, has_memory=True):
     from safetensors.torch import save_file
 
     metadata = {"format": SNAPSHOT_FORMAT, "identity": identity}
-    tensors = (
-        {
-            f"memory.{layer}": data[slot].detach().cpu().contiguous()
-            for layer, data in pool.storage.items()
-        }
+    prepared = (
+        {f"memory.{layer}": tensor.contiguous() for layer, tensor in tensors.items()}
         if has_memory
         else {}
     )
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".memt-state-")
     os.close(descriptor)
     try:
-        save_file(tensors, temporary, metadata=metadata)
+        save_file(prepared, temporary, metadata=metadata)
         with open(temporary, "rb") as stream:
             os.fsync(stream.fileno())
         if overwrite:
@@ -363,6 +415,65 @@ def load_memory(pool, slot, path, *, identity):
     return bool(tensors)
 
 
+def _write_snapshot(
+    pool,
+    layers,
+    snapshot_id,
+    *,
+    directory,
+    identity,
+    backend="file",
+    overwrite=False,
+    has_memory=True,
+    rank=0,
+    export_file=False,
+):
+    """Persist already-captured memory with one shared snapshot ID.
+
+    ``backend="file"`` (the default) writes only the shared ``.safetensors``
+    file. ``backend="gmmr"`` makes the per-rank GMMR store at
+    ``<directory>/gmmr/rank-<rank>/`` the primary copy and writes no file unless
+    ``export_file`` is set, in which case the file is an interchange artifact
+    for other systems and versions rather than runtime storage.
+
+    ``pool`` is only used for layer geometry, never for slot contents, so this
+    is safe to call after the source slot has been released.
+    """
+    if backend not in _SUPPORTED_BACKENDS:
+        raise ValueError(f"Unknown snapshot backend {backend!r}")
+    path = snapshot_path(
+        directory, snapshot_id, suffix_required=(backend == "file" or export_file)
+    )
+    if backend == "file" or export_file:
+        save_tensors(
+            layers,
+            path,
+            identity=identity,
+            overwrite=overwrite,
+            has_memory=has_memory,
+        )
+    if backend == "gmmr":
+        store = _get_store(pool, directory, identity, rank)
+        _, _, SnapshotConflict, _ = _import_gmmr()
+        try:
+            store.save(
+                snapshot_id,
+                _numpy(layers),
+                has_memory=has_memory,
+                overwrite=overwrite,
+            )
+        except SnapshotConflict as error:
+            # One conflict type across backends, so the control channel reports an
+            # existing snapshot the same way as an existing file.
+            raise FileExistsError(str(error)) from error
+    return {
+        "snapshot_id": snapshot_id,
+        "file": path.name,
+        "format": SNAPSHOT_FORMAT,
+        "has_memory": has_memory,
+    }
+
+
 def save_snapshot(
     pool,
     slot,
@@ -376,46 +487,144 @@ def save_snapshot(
     rank=0,
     export_file=False,
 ):
-    """Persist published memory with one shared snapshot ID.
-
-    ``backend="file"`` (the default) writes only the shared ``.safetensors``
-    file. ``backend="gmmr"`` makes the per-rank GMMR store at
-    ``<directory>/gmmr/rank-<rank>/`` the primary copy and writes no file unless
-    ``export_file`` is set, in which case the file is an interchange artifact
-    for other systems and versions rather than runtime storage.
-    """
-    if backend not in _SUPPORTED_BACKENDS:
-        raise ValueError(f"Unknown snapshot backend {backend!r}")
-    path = snapshot_path(
-        directory, snapshot_id, suffix_required=(backend == "file" or export_file)
+    """Persist published memory synchronously and return its description."""
+    # A queued eviction write of the same id would otherwise land after this
+    # one and replace the newer state with an older copy.
+    wait_snapshot(snapshot_id)
+    return _write_snapshot(
+        pool,
+        _host_copy(pool, slot) if has_memory else {},
+        snapshot_id,
+        directory=directory,
+        identity=identity,
+        backend=backend,
+        overwrite=overwrite,
+        has_memory=has_memory,
+        rank=rank,
+        export_file=export_file,
     )
-    if backend == "file" or export_file:
-        save_memory(
+
+
+def defer_snapshot(
+    pool,
+    slot,
+    snapshot_id,
+    *,
+    directory,
+    identity,
+    backend="file",
+    overwrite=False,
+    has_memory=True,
+    rank=0,
+    keep=None,
+):
+    """Capture ``slot`` now and persist it on the writer thread.
+
+    Capacity eviction has to free its slot on the create path, but nothing on
+    that path needs the file to exist yet. The device-to-host copy below is the
+    part that cannot be deferred -- after the slot is released it holds another
+    session's memory -- while the write, the reclamation ledger and pruning all
+    run on the writer. A later create of this id waits in ``wait_snapshot``
+    before restoring, so the ordering is invisible to it.
+
+    Returns the completion event of the queued write.
+    """
+    layers = _host_copy(pool, slot) if has_memory else {}
+
+    def write():
+        _write_snapshot(
             pool,
-            slot,
-            path,
+            layers,
+            snapshot_id,
+            directory=directory,
             identity=identity,
+            backend=backend,
             overwrite=overwrite,
             has_memory=has_memory,
+            rank=rank,
         )
-    if backend == "gmmr":
-        store = _get_store(pool, directory, identity, rank)
-        _, _, SnapshotConflict, _ = _import_gmmr()
-        layers = _pool_layers_as_numpy(pool, slot) if has_memory else {}
+        reclaim_snapshots(
+            pool,
+            directory,
+            snapshot_id,
+            identity=identity,
+            backend=backend,
+            rank=rank,
+            keep=keep,
+        )
+
+    return _WRITER.submit(snapshot_id, write)
+
+
+class _SnapshotWriter:
+    """One background thread that serializes deferred snapshot writes."""
+
+    def __init__(self, depth=EVICTION_QUEUE_DEPTH):
+        self._queue = queue.Queue(maxsize=depth)
+        self._thread = None
+        self._lock = threading.RLock()
+        self._pending = {}
+
+    def submit(self, snapshot_id, write):
+        done = threading.Event()
+        with self._lock:
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name="memt-snapshot-writer", daemon=True
+                )
+                self._thread.start()
+            self._pending.setdefault(snapshot_id, []).append(done)
         try:
-            store.save(
-                snapshot_id, layers, has_memory=has_memory, overwrite=overwrite
-            )
-        except SnapshotConflict as error:
-            # One conflict type across backends, so the control channel reports an
-            # existing snapshot the same way as an existing file.
-            raise FileExistsError(str(error)) from error
-    return {
-        "snapshot_id": snapshot_id,
-        "file": path.name,
-        "format": SNAPSHOT_FORMAT,
-        "has_memory": has_memory,
-    }
+            # Blocks only when the queue is full, i.e. when the disk is far
+            # behind eviction; the bound is what keeps host copies finite.
+            self._queue.put((snapshot_id, write, done))
+        except BaseException:
+            with self._lock:
+                self._forget(snapshot_id, done)
+            raise
+        return done
+
+    def wait(self, snapshot_id):
+        with self._lock:
+            pending = list(self._pending.get(snapshot_id, ()))
+        for done in pending:
+            done.wait()
+
+    def _run(self):
+        while True:
+            job = self._queue.get()
+            if job is None:
+                return
+            snapshot_id, write, done = job
+            try:
+                write()
+            except Exception:
+                # A lost snapshot costs a restore, never a request: the session
+                # was already released and its client holds the only other copy.
+                logger.warning(
+                    "Deferred snapshot %r failed", snapshot_id, exc_info=True
+                )
+            finally:
+                with self._lock:
+                    self._forget(snapshot_id, done)
+                done.set()
+
+    def _forget(self, snapshot_id, done):
+        pending = self._pending.get(snapshot_id)
+        if pending is None:
+            return
+        if done in pending:
+            pending.remove(done)
+        if not pending:
+            self._pending.pop(snapshot_id, None)
+
+
+_WRITER = _SnapshotWriter()
+
+
+def wait_snapshot(snapshot_id):
+    """Block until every write queued for ``snapshot_id`` has finished."""
+    _WRITER.wait(snapshot_id)
 
 
 def load_snapshot(

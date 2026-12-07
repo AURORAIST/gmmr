@@ -16,15 +16,17 @@ from memt_sglang.protocol import (
     UnknownSessionError,
     validate_boolean,
 )
-from memt_sglang.runtime.config import control_timeout_seconds, snapshot_retention
+from memt_sglang.runtime.config import control_timeout_seconds, eviction_policy
 from memt_sglang.runtime.kv import close_kv, kv_status, open_kv, reset_kv
 from memt_sglang.runtime.snapshots import (
+    defer_snapshot,
     has_snapshot,
     list_snapshots,
     load_snapshot,
-    prune_snapshots,
-    record_evicted,
+    reclaim_snapshots,
     save_snapshot,
+    snapshot_key,
+    wait_snapshot,
 )
 
 PREFIX = "memt-control-v1:"
@@ -124,8 +126,8 @@ class WorkerControl:
         # but not yet used.
         protected = tuple(envelope.get("protect") or ())
         # Retry loop: Worker handles its own capacity limits by evicting the
-        # LRU idle session to free a slot. ``session`` must never collide with
-        # ``victim``, which ``least_recently_used`` enforces implicitly by only
+        # cheapest idle session to free a slot. ``session`` must never collide
+        # with ``victim``, which ``eviction_victim`` enforces implicitly by only
         # returning sessions that are already present in ``pool.sessions``.
         evicted = []
         for attempt in range(3):
@@ -133,7 +135,9 @@ class WorkerControl:
                 self.sessions.create(session, source, memory_read=memory_read)
                 break
             except CapacityError:
-                victim = self.sessions.least_recently_used(exclude=protected)
+                victim = self.sessions.eviction_victim(
+                    exclude=protected, cost=self._eviction_cost()
+                )
                 if victim is None:
                     raise
                 self._evict_idle(victim)
@@ -163,10 +167,15 @@ class WorkerControl:
     def _restore_snapshot(self, session):
         """Load this rank's snapshot for ``session`` if one exists."""
         options = self._snapshot_options()
+        key = snapshot_key(session, options["backend"])
+        # An eviction that released this id wrote its snapshot from the writer
+        # thread. Without this wait the store could still hold the previous
+        # copy, or none at all, and the session would start with stale memory.
+        wait_snapshot(key)
         if not has_snapshot(
             self.sessions.pool,
             options["directory"],
-            session,
+            key,
             identity=options["identity"],
             backend=options["backend"],
             rank=options["rank"],
@@ -176,7 +185,7 @@ class WorkerControl:
             result = load_snapshot(
                 self.sessions.pool,
                 self.sessions.pool.sessions[session],
-                session,
+                key,
                 **options,
             )
         except (OSError, ValueError):
@@ -192,48 +201,39 @@ class WorkerControl:
         Caller guarantees ``victim`` is idle (no active request, no open
         transaction), so we can safely export its memory without a request
         fence. Only rank 0 writes the snapshot; other ranks just close.
+
+        The write is deferred so its fsync stays off the create path that is
+        waiting for this slot. The host copy inside ``defer_snapshot`` is what
+        makes that safe: the slot is reused immediately afterwards and a later
+        create of this id waits for the queued write before restoring.
         """
         has_memory = self.sessions.has_memory.get(victim, False)
-        options = self._snapshot_options()
         if self.scheduler.ps.attn_tp_rank == 0:
-            slot = self.sessions.pool.sessions[victim]
-            save_snapshot(
+            options = self._snapshot_options()
+            defer_snapshot(
                 self.sessions.pool,
-                slot,
-                victim,
+                self.sessions.pool.sessions[victim],
+                snapshot_key(victim, options["backend"]),
                 overwrite=True,
                 has_memory=has_memory,
                 **options,
             )
-            self._reclaim_snapshots(victim, options)
         if victim in self.runtime.kv_sessions:
             close_kv(self.scheduler, victim)
             self.runtime.kv_sessions.remove(victim)
         self.sessions.reset(victim, close=True)
         self.sessions.last_accessed.pop(victim, None)
 
-    def _reclaim_snapshots(self, victim, options):
-        """Record a freshly evicted snapshot and reclaim the oldest overflow.
+    def _eviction_cost(self):
+        """Victim cost function for the configured eviction policy.
 
-        Reclamation is a cache policy: the snapshot of ``victim`` is protected so
-        an eviction never deletes what it just wrote, and a failure here must not
-        turn a successful eviction into a failed create.
+        ``None`` means pure recency; ``cost`` ranks sessions by what dropping
+        them would cost to restore (see ``WorkerSessions.eviction_cost``), and
+        recency still decides between sessions of equal cost.
         """
-        record_evicted(options["directory"], options["rank"], victim)
-        try:
-            prune_snapshots(
-                self.sessions.pool,
-                options["directory"],
-                identity=options["identity"],
-                backend=options["backend"],
-                rank=options["rank"],
-                keep=snapshot_retention(),
-                protect=(victim,),
-            )
-        except (ValueError, OSError):
-            # A misconfigured retention policy must not break eviction; the
-            # ledger still holds every id, so a later eviction can reclaim them.
-            pass
+        if eviction_policy() == "lru":
+            return None
+        return self.sessions.eviction_cost
 
     def _begin(self, envelope):
         session = envelope["session"]
@@ -420,13 +420,15 @@ class WorkerControl:
         }
 
     def _evict(self, envelope):
-        """Persist the least-recently-used idle session and free its slot.
+        """Persist the cheapest idle session and free its slot.
 
-        The session argument is optional: if omitted we pick LRU, if supplied
-        we evict exactly that session (which must be idle). Eviction writes a
-        snapshot whose key equals the session id, overwriting any prior copy,
-        then closes the session so its slot becomes free. Returns the evicted
-        session id and whether it had memory to save.
+        The session argument is optional: if omitted we pick a victim by
+        policy, if supplied we evict exactly that session (which must be idle).
+        Eviction writes a snapshot keyed by the session id, overwriting any
+        prior copy, then closes the session so its slot becomes free. Unlike a
+        capacity eviction this one is synchronous: the caller asked for a
+        durable copy, and no create is waiting on the slot.
+        Returns the evicted session id and whether it had memory to save.
         """
         victim = envelope.get("session")
         if victim is not None:
@@ -436,7 +438,7 @@ class WorkerControl:
                     f"Cannot evict busy session {victim!r} (active request or open transaction)"
                 )
         else:
-            victim = self.sessions.least_recently_used()
+            victim = self.sessions.eviction_victim(cost=self._eviction_cost())
             if victim is None:
                 raise CapacityError(
                     "No idle session available to evict; all sessions are busy"
@@ -444,17 +446,25 @@ class WorkerControl:
         slot = self.sessions.pool.sessions[victim]
         has_memory = self.sessions.has_memory.get(victim, False)
         options = self._snapshot_options(envelope)
+        key = snapshot_key(victim, options["backend"])
         if self.scheduler.ps.attn_tp_rank == 0:
             save_snapshot(
                 self.sessions.pool,
                 slot,
-                victim,
+                key,
                 overwrite=True,
                 has_memory=has_memory,
                 export_file=os.environ.get("MEMT_STATE_EXPORT_FILE", "0") == "1",
                 **options,
             )
-            self._reclaim_snapshots(victim, options)
+            reclaim_snapshots(
+                self.sessions.pool,
+                options["directory"],
+                key,
+                identity=options["identity"],
+                backend=options["backend"],
+                rank=options["rank"],
+            )
         # Export succeeded; now close the session to return its slot.
         if victim in self.runtime.kv_sessions:
             close_kv(self.scheduler, victim)
