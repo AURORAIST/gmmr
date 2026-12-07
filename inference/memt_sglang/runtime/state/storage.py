@@ -1,6 +1,6 @@
 """Pool selection, allocation and complete logical-state cloning."""
 
-from memt_sglang.protocol import CapacityError
+from memt_sglang.protocol import CapacityError, SessionError
 from memt_sglang.runtime.state.copy import copy_device_to_host, copy_host_to_host
 from memt_sglang.runtime.state.errors import raise_storage_error
 from memt_sglang.runtime.state.types import StateHandle, StateRecord
@@ -30,9 +30,12 @@ class StateStorage:
     def materialize(self, handle):
         registry = self.registry
         record = registry.inspect(handle)
-        if record.gpu_slot is not None or record.host_slot is not None:
+        if record.gpu_slot is not None or record.host_slot is not None or record.external_slot is not None:
             return
         registry.resolve(handle)
+        if record.destination and registry.external_storage:
+            registry.materialize_destination(handle)
+            return
         pool = registry.host_pool if registry.host_pool is not None else registry.pool
         try:
             physical = pool.take_slot()
@@ -42,7 +45,15 @@ class StateStorage:
                 "are in use; raise gpu_state_slots/host_state_capacity or lower "
                 "max_sessions_per_rank"
             ) from error
-        if registry.host_pool is None:
+        if registry.external_storage:
+            record.external_slot = physical
+            try:
+                registry.pool.set_content_version(physical, record.content_version)
+            except BaseException:
+                record.poisoned = True
+                raise
+            record.external_version = record.content_version
+        elif registry.host_pool is None:
             record.gpu_slot, record.gpu_version = physical, record.content_version
             registry.pool.set_content_version(physical, record.content_version)
         else:
@@ -65,14 +76,26 @@ class StateStorage:
     def clone(self, source):
         registry = self.registry
         original = registry.resolve(source)
-        if original.gpu_slot is None and original.host_slot is None:
+        if original.destination and registry.external_storage:
+            raise SessionError("Cannot clone unconfirmed external destination")
+        if original.gpu_slot is None and original.host_slot is None and original.external_slot is None:
             handle = registry.create_empty(materialize=False)
             registry.records[handle].content_version = original.content_version
             return handle
         handle = registry.create_empty()
         try:
             destination = registry.resolve(handle)
-            if registry.host_pool is None:
+            if registry.external_storage:
+                registry.pool.copy_slot(original.external_slot, destination.external_slot)
+                try:
+                    registry.pool.set_content_version(
+                        destination.external_slot, original.content_version
+                    )
+                except BaseException:
+                    destination.poisoned = True
+                    raise
+                destination.external_version = original.content_version
+            elif registry.host_pool is None:
                 registry.pool.copy_slot(original.physical, destination.physical)
                 destination.gpu_version = original.content_version
                 registry.pool.set_content_version(

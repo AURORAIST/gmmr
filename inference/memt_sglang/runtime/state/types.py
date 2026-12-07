@@ -40,6 +40,9 @@ class StateRecord:
     # A transaction candidate owns a write destination, not published content:
     # its GPU bytes are unspecified until the first successful commit write.
     destination: bool = False
+    # Logical allocator token; external storage owns physical placement.
+    external_slot: PhysicalSlotLease | None = None
+    external_version: int | None = None
 
     @property
     def physical(self) -> PhysicalSlotLease:
@@ -59,6 +62,8 @@ class ResidencyStatus(StrEnum):
     DESTINATION = "destination"
     GPU_ONLY = "gpu_only"
     HOST_ONLY = "host_only"
+    EXTERNAL = "external"
+    EXTERNAL_WRITE_PENDING = "external_write_pending"
     GPU_CLEAN = "gpu_clean"
     GPU_DIRTY = "gpu_dirty"
     H2D_PENDING = "h2d_pending"
@@ -71,6 +76,7 @@ class ResidencyStatus(StrEnum):
 class OperationKind(StrEnum):
     WRITE = "write"
     HOST_WRITE = "host_write"
+    EXTERNAL_WRITE = "external_write"
     H2D = "h2d"
     D2H = "d2h"
 
@@ -88,3 +94,5 @@ class StateOperation:
     gpu_version: int | None
     host_version: int | None
     target: PhysicalSlotLease | PhysicalHostSlotLease | None = None
+    external_slot: PhysicalSlotLease | None = None
+    external_version: int | None = None

@@ -320,7 +320,7 @@ class PagedStatePool(StatePool):
             self.page_pools[page.geometry].slots.release_transfer(page.physical, owner)
         super().release_transfer(lease, owner)
         del self._transfer_pages[lease, owner]
-        if self.matrix_delegate is not None:
+        if self.matrix_delegate is not None and not self.external_storage:
             self.matrix_delegate.collect()
 
     def pin_slot(self, lease, owner):
@@ -347,7 +347,7 @@ class PagedStatePool(StatePool):
             self.page_pools[page.geometry].slots.unpin_slot(page.physical, owner)
         super().unpin_slot(lease, owner)
         del self._pinned_pages[lease, owner]
-        if self.matrix_delegate is not None:
+        if self.matrix_delegate is not None and not self.external_storage:
             self.matrix_delegate.collect()
 
     def set_content_version(self, lease, version):

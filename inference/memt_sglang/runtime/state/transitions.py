@@ -28,6 +28,8 @@ def _begin(record, kind, target=None):
         record.gpu_version,
         record.host_version,
         target,
+        external_slot=record.external_slot,
+        external_version=record.external_version,
     )
     record.pending = operation
     return operation
@@ -45,6 +47,8 @@ def validate_operation(record: StateRecord, operation: StateOperation, *, kind=N
         or operation.host_slot != record.host_slot
         or operation.gpu_version != record.gpu_version
         or operation.host_version != record.host_version
+        or operation.external_slot != record.external_slot
+        or operation.external_version != record.external_version
         or (kind is not None and operation.kind != kind)
     ):
         raise SessionError("Stale, mismatched or completed state operation")
@@ -60,7 +64,7 @@ def assign_destination_slot(record: StateRecord, lease) -> None:
     require_idle(record)
     if not record.destination:
         raise SessionError("Only a destination candidate can adopt an empty slot")
-    if record.gpu_slot is not None or record.host_slot is not None:
+    if record.gpu_slot is not None or record.host_slot is not None or record.external_slot is not None:
         raise SessionError("Destination candidate already owns a physical slot")
     validate_lease(lease, PhysicalSlotLease)
     record.gpu_slot, record.gpu_version = lease, record.content_version
@@ -86,6 +90,8 @@ def fail_write(record: StateRecord, operation: StateOperation):
 
 def begin_transfer(record: StateRecord, kind: OperationKind, target) -> StateOperation:
     require_idle(record)
+    if record.external_slot is not None:
+        raise SessionError("External storage owns its own data transfers")
     if type(kind) is not OperationKind:
         raise SessionError("Expected a transfer operation kind")
     if kind == OperationKind.H2D:
@@ -132,6 +138,31 @@ def fail_transfer(record: StateRecord, operation: StateOperation):
 def cancel_operation(record: StateRecord, operation: StateOperation):
     """Only before payload work starts; caller must prove no writes were issued."""
     validate_operation(record, operation)
+    record.pending = None
+
+
+def begin_external_write(record: StateRecord) -> StateOperation:
+    require_idle(record)
+    if record.external_slot is None:
+        raise SessionError("External write requires an allocated external slot")
+    return _begin(record, OperationKind.EXTERNAL_WRITE)
+
+
+def complete_external_write(record, operation, *, has_memory):
+    validate_operation(record, operation, kind=OperationKind.EXTERNAL_WRITE)
+    if type(has_memory) is not bool:
+        raise ValueError("has_memory must be a boolean")
+    record.content_version += 1
+    record.external_version = record.content_version
+    record.has_memory = has_memory
+    record.destination = False
+    record.pending = None
+
+
+def fail_external_write(record, operation):
+    validate_operation(record, operation, kind=OperationKind.EXTERNAL_WRITE)
+    record.external_version = None
+    record.poisoned = True
     record.pending = None
 
 

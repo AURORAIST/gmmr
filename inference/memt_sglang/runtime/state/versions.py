@@ -39,7 +39,13 @@ def validate_record(record: StateRecord) -> None:
         raise SessionError("Invalid logical state metadata")
     if record.destination and (record.has_memory or record.host_version is not None):
         raise SessionError("A destination state cannot own confirmed content")
+    if record.external_slot is not None:
+        if record.gpu_slot is not None or record.host_slot is not None:
+            raise SessionError("External state cannot also own GPU/Host slots")
+        if record.destination and record.external_version is not None:
+            raise SessionError("External destination cannot own confirmed content")
     for lease, version, kind in (
+        (record.external_slot, record.external_version, PhysicalSlotLease),
         (record.gpu_slot, record.gpu_version, PhysicalSlotLease),
         (record.host_slot, record.host_version, PhysicalHostSlotLease),
     ):
@@ -66,10 +72,21 @@ def validate_record(record: StateRecord) -> None:
             or operation.host_slot != record.host_slot
             or operation.gpu_version != record.gpu_version
             or operation.host_version != record.host_version
+            or operation.external_slot != record.external_slot
+            or operation.external_version != record.external_version
             or record.poisoned
         ):
             raise SessionError("Invalid pending state operation")
-        if operation.kind == OperationKind.WRITE:
+        if record.external_slot is not None and operation.kind != OperationKind.EXTERNAL_WRITE:
+            raise SessionError("External state cannot enter native transfer/write paths")
+        if operation.kind == OperationKind.EXTERNAL_WRITE:
+            if (
+                operation.target is not None
+                or record.external_slot is None
+                or (not record.destination and record.external_version != record.content_version)
+            ):
+                raise SessionError("Invalid pending external writer")
+        elif operation.kind == OperationKind.WRITE:
             if (
                 operation.target is not None
                 or record.gpu_version != record.content_version
@@ -91,6 +108,10 @@ def validate_record(record: StateRecord) -> None:
                 raise SessionError("Invalid pending transfer")
     if record.poisoned:
         return
+    if record.external_slot is not None:
+        if not record.destination and record.external_version != record.content_version:
+            raise SessionError("External state has no confirmed latest content")
+        return
     if record.gpu_slot is None and record.host_slot is None:
         if record.has_memory or record.pending is not None:
             raise SessionError(
@@ -111,10 +132,13 @@ def residency_status(record: StateRecord) -> ResidencyStatus:
     if record.pending is not None:
         return {
             OperationKind.WRITE: ResidencyStatus.GPU_WRITE_PENDING,
+            OperationKind.EXTERNAL_WRITE: ResidencyStatus.EXTERNAL_WRITE_PENDING,
             OperationKind.HOST_WRITE: ResidencyStatus.HOST_WRITE_PENDING,
             OperationKind.H2D: ResidencyStatus.H2D_PENDING,
             OperationKind.D2H: ResidencyStatus.D2H_PENDING,
         }[record.pending.kind]
+    if record.external_slot is not None:
+        return ResidencyStatus.DESTINATION if record.destination else ResidencyStatus.EXTERNAL
     if record.gpu_slot is None and record.host_slot is None:
         return ResidencyStatus.EMPTY
     if record.destination:

@@ -16,6 +16,9 @@ from memt_sglang.runtime.state.storage import StateStorage
 from memt_sglang.runtime.state.transitions import (
     assign_destination_slot,
     begin_write,
+    begin_external_write,
+    complete_external_write,
+    fail_external_write,
     cancel_operation,
     complete_write,
     fail_write,
@@ -56,6 +59,9 @@ class StateRegistry:
         self._state_lock = RLock()
         self.pool = pool
         self.host_pool = host_pool
+        self.external_storage = getattr(pool, "external_storage", False)
+        if self.external_storage and host_pool is not None:
+            raise ValueError("External storage cannot be combined with MemT HostStatePool")
         if host_pool is not None and pool.geometry != host_pool.geometry:
             raise ValueError("Host and GPU state geometries must match")
         self.records: dict[StateHandle, StateRecord] = {}
@@ -79,6 +85,14 @@ class StateRegistry:
         if record is None:
             raise SessionError("Unknown or released StateHandle")
         validate_record(record)
+        if record.external_slot is not None:
+            if not self.external_storage:
+                raise SessionError("External state requires an external pool")
+            self.pool.validate_slot(record.external_slot)
+            if not record.destination and record.pending is None and not record.poisoned:
+                self.pool.validate_content_version(record.external_slot, record.external_version)
+        elif self.external_storage and (record.gpu_slot is not None or record.host_slot is not None):
+            raise SessionError("External registry cannot own native state copies")
         if record.gpu_slot is not None:
             self.pool.validate_slot(record.gpu_slot)
             if (
@@ -98,6 +112,8 @@ class StateRegistry:
         if handle in self.reclaimer.retired:
             raise SessionError("State is retired")
         require_idle(record)
+        if record.external_slot is not None:
+            self.pool.validate_read(record.external_slot)
         if record.gpu_slot is not None:
             self.pool.validate_read(record.gpu_slot)
         return record
@@ -118,6 +134,10 @@ class StateRegistry:
             self.storage.materialize(handle)
             return
         require_idle(record)
+        if self.external_storage:
+            if record.external_slot is None:
+                record.external_slot = self.pool.take_slot()
+            return
         if self.host_pool is not None:
             # A Host-backed candidate imports into a Host destination, so an
             # empty snapshot never consumes a scarce device slot.
@@ -133,6 +153,10 @@ class StateRegistry:
         """Return the writable snapshot target, allocating a Host home if needed."""
         record = self.inspect(handle)
         require_idle(record)
+        if self.external_storage:
+            self.materialize_destination(handle)
+            self.pool.validate_access(record.external_slot)
+            return self.pool, record.external_slot
         if self.host_pool is not None:
             if record.host_slot is None:
                 record.host_slot = self.host_pool.take_slot()
@@ -152,6 +176,9 @@ class StateRegistry:
 
     @state_locked
     def begin_import(self, handle: StateHandle):
+        if self.external_storage:
+            self.materialize_destination(handle)
+            return self.begin_write(handle)
         if self.host_pool is None:
             return self.begin_write(handle)
         record = self.resolve(handle)
@@ -167,13 +194,19 @@ class StateRegistry:
     @state_locked
     def begin_write(self, handle: StateHandle, *, owner=None) -> StateOperation:
         record = self.resolve(handle)
+        if self.external_storage:
+            if record.external_slot is None:
+                raise SessionError("External write requires an allocated external slot")
+            self.pool.validate_access(record.external_slot, owner=owner)
+            return begin_external_write(record)
         require_gpu(record)
         self.pool.validate_access(record.gpu_slot, owner=owner)
         return begin_write(record)
 
     @state_locked
     def validate_write(self, handle: StateHandle, operation: StateOperation) -> None:
-        validate_operation(self.inspect(handle), operation, kind=OperationKind.WRITE)
+        kind = OperationKind.EXTERNAL_WRITE if self.external_storage else OperationKind.WRITE
+        validate_operation(self.inspect(handle), operation, kind=kind)
 
     @state_locked
     def cancel_write(self, handle: StateHandle, operation: StateOperation) -> None:
@@ -182,6 +215,9 @@ class StateRegistry:
 
     @state_locked
     def fail_write(self, handle: StateHandle, operation: StateOperation) -> None:
+        if operation.kind == OperationKind.EXTERNAL_WRITE:
+            fail_external_write(self.inspect(handle), operation)
+            return
         transition = (
             fail_host_write
             if operation.kind == OperationKind.HOST_WRITE
@@ -214,6 +250,16 @@ class StateRegistry:
             self.materialize_destination(handle)
             operation = self.begin_import(handle)
         record = self.inspect(handle)
+        if operation.kind == OperationKind.EXTERNAL_WRITE:
+            validate_operation(record, operation, kind=OperationKind.EXTERNAL_WRITE)
+            # Confirm backend metadata before advertising the new version.
+            try:
+                self.pool.set_content_version(record.external_slot, record.content_version + 1)
+            except BaseException:
+                fail_external_write(record, operation)
+                raise
+            complete_external_write(record, operation, has_memory=has_memory)
+            return
         transition = (
             complete_host_write
             if operation.kind == OperationKind.HOST_WRITE
@@ -227,7 +273,11 @@ class StateRegistry:
     def reset(self, handle: StateHandle) -> None:
         record = self.resolve(handle)
         pool = self.pool if self.host_pool is None else self.host_pool
-        lease = record.physical if self.host_pool is None else record.host_slot
+        if self.external_storage:
+            self.materialize_destination(handle)
+            lease = record.external_slot
+        else:
+            lease = record.physical if self.host_pool is None else record.host_slot
         operation = self.begin_import(handle)
         try:
             pool.zero_slot(lease)

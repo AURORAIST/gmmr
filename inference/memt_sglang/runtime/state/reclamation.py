@@ -20,6 +20,7 @@ class StateReclaimer:
             raise SessionError("Cannot release a state with an unfinished operation")
         locations = (
             (registry.pool, "gpu_slot", "gpu_version"),
+            (registry.pool, "external_slot", "external_version"),
             (registry.host_pool, "host_slot", "host_version"),
         )
         # Validate all ownership before starting any destructive work.
@@ -50,6 +51,7 @@ class StateReclaimer:
             lease is not None and pool._slots.in_use(lease)
             for pool, lease in (
                 (self.registry.pool, record.gpu_slot),
+                (self.registry.pool, record.external_slot),
                 (self.registry.host_pool, record.host_slot),
             )
         )

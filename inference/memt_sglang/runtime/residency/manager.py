@@ -28,6 +28,8 @@ class MemoryResidencyManager:
         tracer=None,
     ):
         self.registry, self.pool = registry, registry.pool
+        if getattr(self.pool, "external_storage", False):
+            raise ValueError("External state must use backend admission, not GPU residency migration")
         self.metrics = metrics or RuntimeMetrics()
         self.tracer = tracer or RuntimeTracer()
         self._state_lock = registry._state_lock
