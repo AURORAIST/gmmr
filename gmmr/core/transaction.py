@@ -87,12 +87,32 @@ class Transaction:
         self.descriptor = self.base_descriptor
         self._closed = False
         self._relayout_applied = False
+        self._device_candidate = None
+        self._device_candidate_failed = False
 
-    def _ensure_open(self):
+    def _ensure_open(self, *, for_rollback=False):
         if self._closed:
             raise RuntimeError("Transaction is closed")
         if self.base_snapshot.closed:
             raise SnapshotClosed("Transaction base Snapshot is closed")
+        if not for_rollback:
+            if self._device_candidate is not None:
+                raise RuntimeError("Transaction has an active device candidate")
+            if self._device_candidate_failed:
+                raise RuntimeError("Device candidate failed; transaction must roll back")
+
+    def device_candidate(self, coordinate, *, stream=None):
+        """Experimental R2a: write one entire logical Page on the device.
+
+        The context returns a writable typed output view. Fully initialize it
+        on the selected stream; never retain or use the view after exit.
+        Successful exit stages the page, not a published version.
+        """
+        self._ensure_open()
+        if type(self) is not Transaction:
+            raise NotImplementedError("Device candidates currently require an ordinary Transaction")
+        from ..device.candidate import DeviceCandidate
+        return DeviceCandidate(self, coordinate, stream=stream)
 
     @staticmethod
     def _copy_overlap(source, source_region, target, target_region):
@@ -689,7 +709,9 @@ class Transaction:
         return tuple(errors)
 
     def rollback(self):
-        self._ensure_open()
+        self._ensure_open(for_rollback=True)
+        if self._device_candidate is not None:
+            self._device_candidate.discard()
         self._staged_pages.clear()
         self._close()
 
@@ -715,5 +737,10 @@ class Transaction:
 
     def __exit__(self, exc_type, exc, tb):
         if not self._closed:
-            self.rollback()
+            try:
+                self.rollback()
+            except BaseException as cleanup:
+                if exc is None:
+                    raise
+                exc.add_note(f"Transaction rollback remains incomplete: {cleanup}")
         return False
