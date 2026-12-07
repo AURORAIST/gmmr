@@ -128,6 +128,13 @@ not expected when the entire working set fits or no warm Pages survive.
 
 ## Targeted regression commands
 
+CPU-backed MemT-to-GMMR integration (selection order, Head-index mapping,
+two-slot staging and rollback):
+```bash
+cd inference
+PYTHONPATH=. python -m unittest tests.matrix.test_gmmr_vabp -v
+```
+
 GMMR coordinate-subset selection:
 
 ```bash
@@ -169,7 +176,9 @@ on a real CUDA host:
   bounded by that number.
 - R3.4's two-slot pipeline is reused; this work does not claim a throughput
   improvement until measured.
-- The CPU regression and CUDA checkpoint harness were added but have not been
-  executed in this session. No remote CI workflow was triggered. Do not mark
-  R4.1 GPU acceptance complete until the commands above produce and archive
-  their results.
+- The CPU coordinate-subset and MemT-to-GMMR transaction regressions, plus
+  the CUDA checkpoint harness, are present in the branches. They have not been
+  executed in this session because the working environment cannot resolve
+  GitHub or access the project checkout. No remote CI workflow was triggered.
+  Do not mark R4.1 GPU acceptance complete until the commands above produce
+  and archive their results.
