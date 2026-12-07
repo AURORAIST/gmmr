@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 from types import MappingProxyType
 
 from .._internal import check_metadata_room, check_storage_room, host_window
 from ..core.managed import execute_map, execute_reduce, validate_native_budget
 from ..execution.streaming import StreamingExecutor
+from ..execution.page_output_plan import BoundSource, PageOutputPlan
+from ..core.transaction import CommitResult
+from .live_pages import LivePageReport, execute_live_page_plan
 from .footprint import BatchBindings, VersionAwareCostModel
 from .task import BatchSpec
 from .vabp import PlanReport, VABPPlanner
@@ -23,6 +26,15 @@ class TaskAdmission:
     source_descriptors: tuple
     output_descriptor: object | None
     access_plan: object
+
+
+@dataclass(frozen=True)
+class PageTaskResult:
+    """Receipt for one committed live Page task; no borrowed views escape."""
+
+    commit: CommitResult
+    live: LivePageReport
+    source_manifest_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -241,7 +253,19 @@ class VABPExecutor:
                         for handle, snapshot in zip(task.sources, source_snapshots)
                     )
 
-                    if task.kind == "map":
+                    if task.kind == "page":
+                        destination_snapshot = self._destination_snapshot(task, source_snapshots, stack)
+                        output_descriptor = task.destination.descriptor(destination_snapshot)
+                        # Admission checks geometry and current resource requirements.
+                        # No bound plan or future PageVersion escapes this scope.
+                        access_plan = PageOutputPlan(
+                            self.runtime, tuple(BoundSource(h, snap) for h, snap in
+                                                zip(task.sources, source_snapshots, strict=True)),
+                            output_descriptor, operation.policy,
+                        ).preflight()
+                        storage_required += output_descriptor.logical_nbytes
+                        metadata_required += 2 * output_descriptor.page_count + 4
+                    elif task.kind == "map":
                         destination_snapshot = self._destination_snapshot(
                             task, source_snapshots, stack
                         )
@@ -344,10 +368,16 @@ class VABPExecutor:
             with BatchBindings(self.runtime, batch) as bindings:
                 self._validate_in_place_modes(batch)
                 admissions = self._preflight(batch, bindings)
-                planner = self.planner or VABPPlanner(
+                # The offline AccessPlan cost model cannot describe semantic
+                # PageOutputPlan reads or future PageVersions. For mixed/page
+                # batches use dependency-only task order and live tile costs.
+                has_page = any(task.kind == "page" for task in batch.tasks)
+                planner = self.planner or (VABPPlanner() if has_page else VABPPlanner(
                     cost=VersionAwareCostModel(bindings, admissions=admissions)
-                )
+                ))
                 plan = planner.plan(batch)
+                if has_page and self.planner is None:
+                    plan = replace(plan, policy="dependency-only-page-batch")
                 self._validate_plan(batch, plan)
                 tasks = batch.by_id()
 
@@ -368,7 +398,29 @@ class VABPExecutor:
                                     f"task {task_id!r} descriptors changed after batch preflight"
                                 )
                             operation = admission.operation
-                            if task.kind == "map":
+                            if task.kind == "page":
+                                destination_snapshot = self._destination_snapshot(task, source_snapshots, stack)
+                                if task.destination.descriptor(destination_snapshot) != admission.output_descriptor:
+                                    raise ValueError(f"task {task_id!r} output descriptor changed after preflight")
+                                # Capture the actual, now-published input versions.
+                                # The transaction base check and commit CAS protect
+                                # the destination against external direct writes.
+                                check_storage_room(self.runtime, admission.output_descriptor.logical_nbytes)
+                                check_metadata_room(self.runtime, 2 * admission.output_descriptor.page_count + 4)
+                                with task.destination.begin_transaction() as tx:
+                                    if tx.base_snapshot.manifest_id != destination_snapshot.manifest_id:
+                                        raise ValueError("destination changed before Page task transaction")
+                                    live_plan = PageOutputPlan(
+                                        self.runtime, tuple(BoundSource(h, snap) for h, snap in
+                                                            zip(task.sources, source_snapshots, strict=True)),
+                                        admission.output_descriptor, operation.policy,
+                                    )
+                                    live = execute_live_page_plan(tx, live_plan, operation.kernel,
+                                                                  ready_window=operation.ready_window)
+                                    commit = tx.commit()
+                                    result = PageTaskResult(commit, live, tuple(
+                                        snap.manifest_id for snap in source_snapshots))
+                            elif task.kind == "map":
                                 destination_snapshot = self._destination_snapshot(
                                     task, source_snapshots, stack
                                 )
@@ -401,7 +453,7 @@ class VABPExecutor:
                                 )
                         results[task_id] = result
                         completed.append(task_id)
-                        report = getattr(result, "report", None)
+                        report = result.commit if task.kind == "page" else getattr(result, "report", None)
                         if report is not None and bool(getattr(report, "committed", False)):
                             committed.append(task_id)
                         bindings.release_task(task_id)

@@ -3,6 +3,7 @@
 from .executor import (
     BatchExecutionError,
     BatchExecutionResult,
+    PageTaskResult,
     VABPExecutor,
     execute_batch,
 )
@@ -13,7 +14,7 @@ from .footprint import (
     TaskFootprint,
     VersionAwareCostModel,
 )
-from .task import BatchSpec, TaskSpec
+from .task import BatchSpec, PageTaskOperation, TaskSpec
 from .vabp import PlanReport, VABPPlanner
 
 __all__ = [
@@ -23,6 +24,8 @@ __all__ = [
     "BatchSpec",
     "ObjectReadFootprint",
     "PageVersionFootprint",
+    "PageTaskOperation",
+    "PageTaskResult",
     "PlanReport",
     "TaskFootprint",
     "TaskSpec",

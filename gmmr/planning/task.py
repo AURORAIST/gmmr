@@ -5,7 +5,27 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from ..execution.page_output_plan import PageOutputDecomposition
+
 from ..adapters.contract import OperatorDescriptor
+
+
+@dataclass(frozen=True)
+class PageTaskOperation:
+    """Independent full-output-Page policy and destination-writing kernel."""
+
+    policy: PageOutputDecomposition
+    kernel: object
+    ready_window: int = 8
+
+    def __post_init__(self):
+        if not all(callable(getattr(self.policy, name, None)) for name in
+                   ("validate_output", "read_regions", "workspace_bytes")):
+            raise TypeError("page operation requires PageOutputDecomposition")
+        if not callable(self.kernel):
+            raise TypeError("page operation requires a callable kernel")
+        if type(self.ready_window) is not int or self.ready_window <= 0:
+            raise ValueError("ready_window must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -17,7 +37,7 @@ class TaskSpec:
     """
 
     task_id: str
-    kind: Literal["map", "reduce"]
+    kind: Literal["map", "reduce", "page"]
     sources: tuple[object, ...]
     operation: object
     destination: object | None = None
@@ -79,8 +99,8 @@ class TaskSpec:
     def __post_init__(self):
         if not isinstance(self.task_id, str) or not self.task_id:
             raise ValueError("task_id must be a non-empty string")
-        if self.kind not in ("map", "reduce"):
-            raise ValueError("kind must be 'map' or 'reduce'")
+        if self.kind not in ("map", "reduce", "page"):
+            raise ValueError("kind must be 'map', 'reduce' or 'page'")
         object.__setattr__(self, "sources", tuple(self.sources))
         if isinstance(self.after, str):
             raise TypeError("after must be a sequence of task IDs, not one string")
@@ -91,6 +111,10 @@ class TaskSpec:
             raise ValueError("a task must have at least one source")
         if self.kind == "reduce" and (len(self.sources) != 1 or self.destination is not None):
             raise ValueError("reduce requires one source and no destination")
+
+        if self.kind == "page" and (self.destination is None
+                or not isinstance(self.operation, PageTaskOperation)):
+            raise ValueError("page task requires a destination and PageTaskOperation")
 
         operator = self.operator_descriptor
         if operator is not None:
