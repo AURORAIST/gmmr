@@ -633,12 +633,14 @@ benchmarks/
 
 ```powershell
 python -m unittest tests.planning.test_resource_availability.ResourceAvailabilityTests.test_evictable_version_index_is_built_once_and_read_only -v
+python -m unittest tests.planning.test_resource_availability.ResourceAvailabilityTests.test_observation_copies_caller_supplied_indexes_before_freezing -v
 
 python -m unittest tests.planning.test_live_pages.LivePageTests.test_scans_past_blocked_ready_window_and_retries_deferred_tiles -v
 python -m unittest tests.planning.test_live_pages.LivePageTests.test_fully_blocked_plan_scans_all_tiles_then_fails_without_dispatch -v
 
 python -m unittest tests.planning.test_live_pipeline.LivePipelineTests.test_pipeline_scans_past_blocked_window_and_retries_deferred_coordinates -v
 python -m unittest tests.planning.test_live_pipeline.LivePipelineTests.test_coordinate_subset_scan_never_escapes_to_feasible_outside_page -v
+python -m unittest tests.planning.test_live_pipeline.LivePipelineTests.test_scratch_admission_is_bound_to_exact_coordinate_subset -v
 
 python -m unittest tests.planning.test_live_tasks -v
 ```
