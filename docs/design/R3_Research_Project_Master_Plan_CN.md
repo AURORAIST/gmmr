@@ -29,7 +29,7 @@
 | R4.1 MemT Native VABP Integration | 两仓库代码与测试已提交；已迁入 `research/r4.2-prep-a` | 只能作为集成实现证据，不能替代 CUDA 验收 |
 | R3.5-Prep-A G1 | 每个 Observation 预构建不可变 Evictable Index 与 Available Version Set；回归测试已写 | 测试与 CPU 微基准尚未运行 |
 | R3.5-Prep-A G2 | Serial / Pipeline 共用坐标 Deferred Queue，完整扫描后才报全局阻塞；回归测试已写 | 测试尚未运行 |
-| R3.5-Prep-A G3 | Task 窗口阻塞后分块扫描；部分 Prefix 不再证明整个 Task 不可执行 | 测试尚未运行 |
+| R3.5-Prep-A G3 | Task 窗口阻塞后分块扫描；全阻塞 Prefix 会惰性扫描后缀，证明整个 Task 是否存在可执行 Tile | 测试尚未运行 |
 
 ### 0.2 推进原则
 
@@ -560,7 +560,7 @@ PageOutputPlan、Kernel、Pool、Commit 边界一致：
 | 类别 | 指标 |
 |---|---|
 | 正确性 | 全量输出校验、Commit Generation、失败回滚、Snapshot ID |
-| 调度 | Tile / Task 选择顺序、Ready Window、候选数量、Selection Time |
+| 调度 | Tile / Task 选择顺序、Ready Window、候选数量、Selection Time、Deferred Queue Peak、Task Feasibility Suffix Scan Count |
 | 估计 | Prefix Missing Bytes、Tile Missing Bytes |
 | 实际物化 | PageResidency Replica Upload Count / Bytes、Cache Hit / Miss、Eviction |
 | 物理 DMA | CUPTI H2D Bytes、D2H Bytes、传输时间线 |
