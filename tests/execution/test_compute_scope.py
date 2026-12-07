@@ -272,5 +272,32 @@ class ComputeScopeTests(unittest.TestCase):
             self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
 
 
+    def test_context_exit_preserves_external_error_when_cleanup_fails(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
+            scope = DeviceComputeScope(
+                rt, (ScratchSpec("read", "float32", (4,)),), page_working_bytes=0
+            )
+            scope.open()
+            original_close = scope.close
+            with (
+                patch.object(
+                    scope, "check_external",
+                    side_effect=ResourceBudgetExceeded("injected external check failure"),
+                ),
+                patch.object(scope, "close", side_effect=RuntimeError("injected cleanup failure")),
+            ):
+                with self.assertRaisesRegex(
+                    ResourceBudgetExceeded, "external check failure"
+                ) as caught:
+                    scope.__exit__(None, None, None)
+            self.assertTrue(any(
+                "cleanup remains owned" in note
+                for note in getattr(caught.exception, "__notes__", ())
+            ))
+            original_close()
+            self.assertIsNone(rt._compute_scope)
+            self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
