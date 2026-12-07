@@ -10,7 +10,7 @@
 - MemT: `AURORAIST/memt`, branch `integration/gmmr-r4-vabp`, based on
   `integration/gmmr-native-r2`.
 
-Install GMMR from the R4 branch before importing the MemT integration:
+Install the unified GMMR R4.2 Prep-A branch before importing the MemT integration:
 
 ```bash
 git clone https://github.com/AURORAIST/gmmr.git
@@ -94,7 +94,7 @@ arms with the same weights and inputs:
 
 It runs a query and a commit, compares residual outputs and final per-Layer
 states, and records query/commit latency, commit H2D bytes/count, evictions,
-live scheduler reports, DevicePool capacity and CUDA allocator peaks. On the
+live scheduler reports (including deferred-scan candidate count and deferred-coordinate queue peak), DevicePool capacity and CUDA allocator peaks. On the
 VABP arm it also injects a failure at the second Head launch, aborts the
 candidate, and verifies that the published slot, Manifest, content version
 and every Layer state remain unchanged.
