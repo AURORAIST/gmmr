@@ -2,7 +2,7 @@
 
 ## Branch baseline
 
-- GMMR: `AURORAIST/gmmr`, branch `research/r4-memt-vabp`, dependency commit
+- GMMR: `AURORAIST/gmmr`, branch `research/r4-memt-vabp-r35`, dependency commit
   `5e2c05ffe1d8f30251ae6326959e996b29d2de6e`.
 - MemT: `AURORAIST/memt`, branch `integration/gmmr-r4-vabp`, based on
   `integration/gmmr-native-r2`.
@@ -12,7 +12,7 @@ Install GMMR from the R4 branch before importing the MemT integration:
 ```bash
 git clone https://github.com/AURORAIST/gmmr.git
 cd gmmr
-git checkout research/r4-memt-vabp
+git checkout research/r4-memt-vabp-r35
 pip install -e .
 ```
 
