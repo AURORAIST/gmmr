@@ -184,5 +184,93 @@ class ComputeScopeTests(unittest.TestCase):
             self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
 
 
+    def test_open_cleanup_failure_preserves_primary_error_and_allows_retry(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
+            scope = DeviceComputeScope(
+                rt, (ScratchSpec("read", "float32", (4,)),), page_working_bytes=0
+            )
+            original_close = scope.close
+            with (
+                patch.object(
+                    rt.device_residency,
+                    "allocate_workspace_buffer",
+                    side_effect=RuntimeError("injected allocation failure"),
+                ),
+                patch.object(scope, "close", side_effect=RuntimeError("injected cleanup failure")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "allocation failure") as caught:
+                    scope.open()
+            self.assertTrue(any(
+                "cleanup remains owned" in note for note in getattr(caught.exception, "__notes__", ())
+            ))
+            self.assertTrue(scope._active)
+            original_close()
+            self.assertIsNone(rt._compute_scope)
+            self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
+
+    def test_close_detects_still_owned_allocation_and_can_retry(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
+            scope = DeviceComputeScope(
+                rt, (ScratchSpec("read", "float32", (4,)),), page_working_bytes=0
+            )
+            scope.open()
+            with patch.object(rt.device_pool, "has_allocation", return_value=True):
+                with self.assertRaisesRegex(RuntimeError, "still owned"):
+                    scope.close()
+            self.assertTrue(scope._active)
+            self.assertEqual(len(scope._owners), 1)
+            self.assertTrue(scope._owners[0][0].closed)
+            scope.close()
+            self.assertIsNone(rt._compute_scope)
+            self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
+
+    def test_close_rejects_owner_mismatch_and_can_retry(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
+            scope = DeviceComputeScope(
+                rt, (ScratchSpec("read", "float32", (4,)),), page_working_bytes=0
+            )
+            scope.open()
+            rt._compute_scope = object()
+            with self.assertRaisesRegex(RuntimeError, "ownership mismatch"):
+                scope.close()
+            self.assertTrue(scope._active)
+            self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
+            rt._compute_scope = scope
+            scope.close()
+            self.assertIsNone(rt._compute_scope)
+
+    def test_context_exit_closes_scope_when_external_check_fails(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
+            scope = DeviceComputeScope(
+                rt, (ScratchSpec("read", "float32", (4,)),), page_working_bytes=0
+            )
+            scope.open()
+            with patch.object(
+                scope, "check_external",
+                side_effect=ResourceBudgetExceeded("injected external boundary failure"),
+            ):
+                with self.assertRaisesRegex(ResourceBudgetExceeded, "external boundary"):
+                    scope.__exit__(None, None, None)
+            self.assertIsNone(rt._compute_scope)
+            self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
+
+    def test_context_exit_preserves_body_error_when_cleanup_fails(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
+            scope = DeviceComputeScope(
+                rt, (ScratchSpec("read", "float32", (4,)),), page_working_bytes=0
+            )
+            scope.open()
+            body_error = ValueError("original body failure")
+            with patch.object(scope, "close", side_effect=RuntimeError("injected cleanup failure")):
+                self.assertFalse(scope.__exit__(ValueError, body_error, None))
+            self.assertTrue(any(
+                "cleanup remains owned" in note
+                for note in getattr(body_error, "__notes__", ())
+            ))
+            scope.close()
+            self.assertIsNone(rt._compute_scope)
+            self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
