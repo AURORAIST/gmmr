@@ -13,6 +13,7 @@ from ..execution.streaming import StreamingExecutor
 from ..execution.page_output_plan import BoundSource, PageOutputPlan
 from ..core.transaction import CommitResult
 from .live_pages import LivePageReport, execute_live_page_plan
+from .live_tasks import LiveTaskReport, LiveTaskScheduler, prefix_cost
 from .footprint import BatchBindings, VersionAwareCostModel
 from .task import BatchSpec
 from .vabp import PlanReport, VABPPlanner
@@ -46,6 +47,7 @@ class BatchExecutionResult:
     completed_task_ids: tuple[str, ...]
     committed_task_ids: tuple[str, ...]
     admissions: object
+    live_tasks: LiveTaskReport | None = None
 
 
 class BatchExecutionError(RuntimeError):
@@ -110,9 +112,12 @@ class VABPExecutor:
     transactions remain committed if a later task fails.
     """
 
-    def __init__(self, runtime, *, planner=None):
+    def __init__(self, runtime, *, planner=None, live_task_window=8):
+        if live_task_window is not None and (type(live_task_window) is not int or live_task_window <= 0):
+            raise ValueError("live_task_window must be a positive integer or None")
         self.runtime = runtime
         self.planner = planner
+        self.live_task_window = live_task_window
 
     def _validate_in_place_modes(self, batch: BatchSpec):
         prior_writers = set()
@@ -335,6 +340,23 @@ class VABPExecutor:
         check_metadata_room(self.runtime, metadata_required)
         return admissions
 
+    def _live_task_score(self, task, admission, bindings):
+        with ExitStack() as stack:
+            snapshots = self._source_snapshots(task, bindings, stack)
+            descriptors = tuple(h.descriptor(s) for h, s in zip(task.sources, snapshots))
+            if descriptors != admission.source_descriptors:
+                raise ValueError(f"task {task.task_id!r} descriptors changed after batch preflight")
+            destination = self._destination_snapshot(task, snapshots, stack)
+            if task.destination.descriptor(destination) != admission.output_descriptor:
+                raise ValueError(f"task {task.task_id!r} output descriptor changed after preflight")
+            operation = admission.operation
+            plan = PageOutputPlan(self.runtime, tuple(BoundSource(h, s) for h, s in
+                                                     zip(task.sources, snapshots, strict=True)),
+                                  admission.output_descriptor, operation.policy)
+            return (prefix_cost(plan, self.runtime.device_residency,
+                                tile_window=operation.ready_window),
+                    tuple(s.manifest_id for s in snapshots))
+
     @staticmethod
     def _validate_plan(batch, plan):
         """Reject an invalid schedule before any task can publish a version."""
@@ -360,6 +382,7 @@ class VABPExecutor:
         completed = []
         committed = []
         results = {}
+        live_report = None
 
         # A Runtime still admits one compute task at a time. Holding its
         # reentrant execution lock across the batch prevents another managed
@@ -381,7 +404,30 @@ class VABPExecutor:
                 self._validate_plan(batch, plan)
                 tasks = batch.by_id()
 
-                for task_id in plan.order:
+                live_scheduler = None
+                order = plan.order
+                if (self.planner is None and self.live_task_window is not None
+                        and all(task.kind == "page" for task in batch.tasks)):
+                    # Static plan validated the complete dependency graph (including
+                    # cycles) before publication. Its order is not used for dispatch.
+                    _, dependencies = VABPPlanner._dependencies(batch)
+
+                    def score(task_id):
+                        try:
+                            return self._live_task_score(tasks[task_id], admissions[task_id], bindings)
+                        except Exception as exc:
+                            raise BatchExecutionError(task_id, completed, committed, results, exc) from exc
+
+                    live_scheduler = LiveTaskScheduler(dependencies, score,
+                                                       window=self.live_task_window)
+
+                    def live_order():
+                        while len(completed) < len(tasks):
+                            yield live_scheduler.select(completed)
+
+                    order = live_order()
+
+                for task_id in order:
                     task = tasks[task_id]
                     try:
                         with ExitStack() as stack:
@@ -466,15 +512,25 @@ class VABPExecutor:
                             exc,
                         ) from exc
 
+                if live_scheduler is not None:
+                    live_report = live_scheduler.report()
+                    plan = replace(plan, order=tuple(completed),
+                                   estimated_transfer_bytes=0,
+                                   scheduler_seconds=plan.scheduler_seconds + live_report.selection_seconds,
+                                   candidate_count=live_report.candidate_count,
+                                   policy="hierarchical-live-page-batch",
+                                   fallback_reason="No total traffic estimate; see live_tasks prefix scores")
+
         return BatchExecutionResult(
             plan=plan,
             results=MappingProxyType(dict(results)),
             completed_task_ids=tuple(completed),
             committed_task_ids=tuple(committed),
             admissions=MappingProxyType(dict(admissions)),
+            live_tasks=live_report,
         )
 
 
-def execute_batch(runtime, batch: BatchSpec, *, planner=None) -> BatchExecutionResult:
+def execute_batch(runtime, batch: BatchSpec, *, planner=None, live_task_window=8) -> BatchExecutionResult:
     """Convenience wrapper for one experimental VABP batch."""
-    return VABPExecutor(runtime, planner=planner).execute(batch)
+    return VABPExecutor(runtime, planner=planner, live_task_window=live_task_window).execute(batch)

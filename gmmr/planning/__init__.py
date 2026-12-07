@@ -14,6 +14,7 @@ from .footprint import (
     TaskFootprint,
     VersionAwareCostModel,
 )
+from .live_tasks import LiveTaskChoice, LiveTaskReport
 from .task import BatchSpec, PageTaskOperation, TaskSpec
 from .vabp import PlanReport, VABPPlanner
 
@@ -22,6 +23,8 @@ __all__ = [
     "BatchExecutionError",
     "BatchExecutionResult",
     "BatchSpec",
+    "LiveTaskChoice",
+    "LiveTaskReport",
     "ObjectReadFootprint",
     "PageVersionFootprint",
     "PageTaskOperation",

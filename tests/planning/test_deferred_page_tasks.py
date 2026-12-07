@@ -46,7 +46,7 @@ class DeferredPageTests(unittest.TestCase):
                 ))
                 result = VABPExecutor(rt).execute(batch)
                 first, second, frozen = (result.results[k] for k in ("first", "second", "frozen"))
-                self.assertEqual(result.plan.policy, "dependency-only-page-batch")
+                self.assertEqual(result.plan.policy, "hierarchical-live-page-batch")
                 self.assertEqual(result.committed_task_ids, ("first", "second", "frozen"))
                 self.assertEqual(first.source_manifest_ids, (old.manifest_id,))
                 self.assertEqual(second.source_manifest_ids, (first.commit.manifest_id,))
