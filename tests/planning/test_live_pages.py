@@ -73,6 +73,7 @@ class LivePageTests(unittest.TestCase):
                     self.assertEqual(order, [(2,), (0,), (1,)])
                     self.assertEqual(report.completed_tiles, 3)
                     self.assertEqual(report.deferred_scan_candidates, 1)
+                    self.assertEqual(report.deferred_queue_peak, 2)
                     tx.commit()
             finally:
                 if external["buffer"] is not None:
@@ -99,8 +100,10 @@ class LivePageTests(unittest.TestCase):
                         np.add(inputs.pages[0], 1, out=out)
                     with self.assertRaisesRegex(
                         ResourceBudgetExceeded, "No resource-feasible Tile exists"
-                    ):
+                    ) as blocked:
                         execute_live_page_plan(tx, plan, kernel, ready_window=1)
+                    self.assertEqual(blocked.exception.scanned_candidates, 2)
+                    self.assertEqual(blocked.exception.deferred_queue_peak, 3)
                     with self.assertRaisesRegex(RuntimeError, "must roll back"):
                         tx.commit()
                 self.assertEqual(called, [])
