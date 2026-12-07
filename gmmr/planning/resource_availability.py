@@ -32,16 +32,21 @@ class ResourceObservation:
     )
 
     def __post_init__(self):
-        if self.evictable_by_version is None:
-            index = {
+        index = (
+            {
                 version: (offset, length)
                 for version, offset, length in self.evictable_ranges
             }
-            object.__setattr__(self, "evictable_by_version", MappingProxyType(index))
-        if self._available_versions is None:
-            object.__setattr__(
-                self, "_available_versions", self.valid_versions | self.fixed_inputs
-            )
+            if self.evictable_by_version is None
+            else dict(self.evictable_by_version)
+        )
+        object.__setattr__(self, "evictable_by_version", MappingProxyType(index))
+        available = (
+            self.valid_versions | self.fixed_inputs
+            if self._available_versions is None
+            else frozenset(self._available_versions)
+        )
+        object.__setattr__(self, "_available_versions", available)
 
     @property
     def available_bytes(self):
