@@ -11,6 +11,14 @@ execution.
 - [Roadmap](ROADMAP.md)
 - [API reference](api.md)
 
+## R3 research project
+
+- [R3 complete research project and experiment readiness plan (Chinese)](design/R3_Research_Project_Master_Plan_CN.md)
+- [R3.5 performance measurement protocol](design/R3.5_Performance_Measurement_Protocol.md)
+- [R3.5 experiment decision matrix](design/R3.5_Experiment_Decision_Matrix.md)
+
+Formal R3.5 performance experiments are blocked until the master plan's Go / No-Go checklist is complete.
+
 ## Guarantees
 
 1. Published `PageVersion` objects are immutable.
