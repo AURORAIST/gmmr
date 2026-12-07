@@ -1,7 +1,7 @@
 import unittest
 
 from benchmarks.preanalysis.vabp_trace_model import (
-    effective_input_pages,
+    max_input_pages_at_full_depth,
     run_model,
 )
 
@@ -9,7 +9,7 @@ from benchmarks.preanalysis.vabp_trace_model import (
 class VABPTraceModelTests(unittest.TestCase):
     def test_pipeline_output_slots_reduce_effective_input_capacity(self):
         self.assertEqual(
-            effective_input_pages(
+            max_input_pages_at_full_depth(
                 pool_pages=4, residency_pages=3, pipeline_depth=1
             ),
             3,
