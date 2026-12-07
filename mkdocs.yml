@@ -30,6 +30,25 @@ nav:
       - R3.5 decision matrix: design/R3.5_Experiment_Decision_Matrix.md
       - R4.1 MemT Native VABP integration: design/R4.1_MemT_Native_VABP_Integration.md
       - R3.5 Prep-A G1-G3 review: design/R3.5_Prep_A_G1_G3_Implementation_Review.md
+      - R3 acceptance follow-up: design/R3_Acceptance_Followup.md
+      - R3 deferred page binding: design/R3_Deferred_Page_Binding.md
+      - R3 dynamic resource availability: design/R3_Dynamic_Resource_Availability.md
+      - R3 executor schedule guard: design/R3_Executor_Schedule_Guard.md
+      - R3 hierarchical live scheduling: design/R3_Hierarchical_Live_Scheduling.md
+      - R3 joint tile scratch admission: design/R3_Joint_Tile_Scratch_Admission.md
+      - R3 task resource selection: design/R3_Task_Resource_Selection.md
+      - R3 unified VABP: design/R3_Unified_VABP.md
+      - R3.4 async VABP page pipeline: design/R3.4_Async_VABP_Page_Pipeline.md
+      - R3.4b CUDA acceptance: design/R3.4b_CUDA_Acceptance.md
+      - R3.4c pipeline acceptance hardening: design/R3.4c_Pipeline_Acceptance_Hardening.md
+  - R2 design notes:
+      - Device candidate: design/R2a_Device_Candidate.md
+      - Semantic page planning: design/R2b_Semantic_Page_Planning.md
+      - Page output execution: design/R2c_Page_Output_Execution.md
+      - Page output pipeline: design/R2d_Page_Output_Pipeline.md
+      - Compute resource boundary: design/R2e_Compute_Resource_Boundary.md
+      - Scratch lifetimes: design/R2e_Scratch_Lifetimes.md
+      - VABP GMMR runtime integration v0.1: design/VABP_GMMR_Runtime_Integration_v0.1.md
   - Implementation notes:
       - VABP Step 2: implementation/VABP_Step2_PageVersion_Footprints.md
       - VABP Step 3: implementation/VABP_Step3_Serial_Batch_Executor.md
