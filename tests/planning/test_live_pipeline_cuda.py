@@ -31,6 +31,19 @@ class Identity:
         return 0
 
 
+class ReuseFirstPage:
+    def validate_output(self, descriptor):
+        pass
+
+    def read_regions(self, output):
+        from gmmr.core.region import Region
+        from gmmr.execution.page_output_plan import ReadRegion
+        return (ReadRegion(0, Region((0,), (16 * 1024,))),)
+
+    def workspace_bytes(self, output):
+        return 0
+
+
 def _make_matrix(runtime, values):
     page = 16 * 1024
     descriptor = MatrixDescriptor(
@@ -76,6 +89,43 @@ class LivePipelineCudaTests(unittest.TestCase):
             self.assertEqual(pipeline.live.observed_upload_count, 64)
             np.testing.assert_array_equal(serial_handle.read(), expected)
             np.testing.assert_array_equal(pipeline_handle.read(), expected)
+
+            pool_stats = runtime.device_pool.stats()
+            residency_stats = runtime.device_residency.stats()
+            self.assertEqual(pool_stats.active_leases, 0)
+            self.assertEqual(pool_stats.deferred_release_allocations, 0)
+            self.assertEqual(residency_stats.active_page_leases, 0)
+            self.assertEqual(pool_stats.allocated_bytes, residency_stats.resident_bytes)
+
+    def test_shared_uploading_page_version_is_uploaded_once(self):
+        page_elements = 16 * 1024
+        source_values = np.arange(page_elements, dtype=np.float32)
+        destination_values = np.zeros(4 * page_elements, dtype=np.float32)
+        expected = np.tile(source_values, 4)
+
+        with Runtime.open(
+            device="cuda:0", budget=ResourceBudget(device_bytes=16 << 20)
+        ) as runtime:
+            source = _make_matrix(runtime, source_values)
+            destination = _make_matrix(runtime, destination_values)
+
+            def fanout(inputs, output, workspace, tile, stream):
+                torch.copy(inputs.pages[0], output)
+
+            operation = PageTaskOperation(
+                ReuseFirstPage(), fanout, ready_window=4, pipeline_depth=2
+            )
+            batch = BatchSpec((
+                TaskSpec("fanout", "page", (source,), operation, destination=destination),
+            ))
+            result = VABPExecutor(runtime).execute(batch).results["fanout"]
+
+            self.assertEqual(result.live.completed_tiles, 4)
+            self.assertEqual(result.live.pipeline_depth, 2)
+            self.assertTrue(result.live.cuda_pipeline)
+            self.assertEqual(result.live.observed_upload_count, 1)
+            self.assertEqual(result.live.estimated_missing_input_bytes, source_values.nbytes)
+            np.testing.assert_array_equal(destination.read(), expected)
 
             pool_stats = runtime.device_pool.stats()
             residency_stats = runtime.device_residency.stats()
