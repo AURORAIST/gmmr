@@ -4,6 +4,8 @@ import unittest
 import numpy as np
 
 from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime
+from gmmr.errors import ResourceBudgetExceeded
+from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan
 from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion
 from gmmr.planning.live_pages import execute_live_page_plan
 
@@ -40,6 +42,43 @@ class LivePageTests(unittest.TestCase):
                 tx.commit()
                 np.testing.assert_array_equal(h.read(snapshot=old), np.arange(8))
                 np.testing.assert_array_equal(h.read(), np.arange(8) + 1)
+
+    def test_scans_past_blocked_ready_window_and_retries_deferred_tiles(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=80)) as rt:
+            descriptor = MatrixDescriptor(
+                "float32", (10,), (4,), LayoutDescriptor("r35-deferred", (0,), 0)
+            )
+            data = np.arange(10, dtype=np.float32)
+            handle = rt.create_matrix(descriptor, data)
+            external = {"buffer": rt.device_pool.allocate(56)}
+            try:
+                with handle.lease_device_page((0,)):
+                    pass
+                with handle.begin_transaction() as tx:
+                    plan = PageOutputPlan(
+                        rt, (BoundSource(handle, tx.base_snapshot),),
+                        descriptor, Identity(),
+                    )
+                    order = []
+
+                    def kernel(inputs, out, workspace, tile, stream):
+                        order.append(tile.coordinate)
+                        np.add(inputs.pages[0], 1, out=out)
+                        if tile.coordinate == (2,):
+                            external["buffer"].close()
+                            external["buffer"] = None
+
+                    report = execute_live_page_plan(
+                        tx, plan, kernel, ready_window=2
+                    )
+                    self.assertEqual(order, [(2,), (0,), (1,)])
+                    self.assertEqual(report.completed_tiles, 3)
+                    self.assertEqual(report.deferred_scan_candidates, 1)
+                    tx.commit()
+            finally:
+                if external["buffer"] is not None:
+                    external["buffer"].close()
+            np.testing.assert_array_equal(handle.read(), data + 1)
 
     def test_failed_callback_poisoned_transaction(self):
         with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
