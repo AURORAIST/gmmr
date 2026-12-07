@@ -766,7 +766,7 @@ R4.1 将 GMMR 从独立矩阵管理/调度路径接入 MemT 的真实 Head Page 
 | 仓库 | 分支 | 已核验提交 / HEAD | 说明 |
 |---|---|---|---|
 | GMMR | `research/r4-memt-vabp-r35` | `76a91f86d990af3dbdc1a35cea1f6e2a5ef3d3e9` | 坐标范围执行的最后文档提交；此前 4 个提交包含核心代码和回归测试 |
-| MemT | `integration/gmmr-r4-vabp` | HEAD `907b929b4d0df7e42869beaab93f96599306d892` | 集成代码、测试及验收文档已提交 |
+| MemT | `integration/gmmr-r4-vabp` | HEAD `a1195f4bbc3593b7e9e41f6f86b7e943d3c85723` | 集成代码、测试及验收文档已提交 |
 | MemT | 同上 | `9d13dca47134dd6a999473b250c5e78b7018d11e` | 扩展失败断言，覆盖 Published Slot、Manifest、Content Version 和 Layer State |
 
 GMMR 的 R4 分支从 R3.5 的共同基点 `9667d33f` 分出；与最新 R3.5 分支
