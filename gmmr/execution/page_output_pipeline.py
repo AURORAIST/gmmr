@@ -14,7 +14,7 @@ import numpy as np
 from .._internal import check_storage_room, host_window
 from ..device.pinned_staging import PinnedHostStagingPool
 from ..errors import ResourceBudgetExceeded, StreamingPlanError
-from ..planning.ready_window import DeferredReadyWindow
+from .ready_window import DeferredReadyWindow
 from .compute_scope import ScratchLifetimePlan
 from .page_output_executor import TileInputs, _validate
 
