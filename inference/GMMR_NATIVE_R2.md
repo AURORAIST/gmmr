@@ -161,3 +161,30 @@ lower CUDA reserved memory or account for compiler/library allocations.
 No claim of observed savings, mathematical equivalence or execution
 validation. Without the explicit compute envelope the prior route remains
 unchanged. This is not automatic lifetime analysis of arbitrary kernels.
+
+---
+
+## R4.1 — MemT native CUDA + live VABP integration
+
+The follow-on R4 implementation is tracked in
+[`GMMR_R4_VABP_MEMT_VALIDATION.md`](GMMR_R4_VABP_MEMT_VALIDATION.md).
+
+- MemT branch: `integration/gmmr-r4-vabp`.
+- GMMR dependency: `research/r4-memt-vabp` at
+  `8c768f695d40daa1866c9a8177c57b4a371d4c91`.
+- New opt-in: `gmmr_vabp=True`, requiring `gmmr_native=True` and
+  `gmmr_pipeline=True`.
+- Live selection is restricted to the current Layer's Head coordinates;
+  it cannot traverse the whole slot descriptor.
+- Per-flight TileScratch makes Head reordering independent of the old
+  declaration-order scratch phases.
+- The single candidate Transaction and final publication boundary are
+  unchanged.
+- Added a real Qwen MemT checkpoint comparison harness for resident, GMMR
+  FIFO and GMMR VABP execution.
+
+**Status: code and acceptance harness added; CPU/CUDA tests not run in this
+session.** R4.1 is not GPU-accepted until exact numerical parity, bounded
+DevicePool usage, measured H2D reduction under a warm-page pressure pattern,
+and rollback under injected failure are recorded.
+
