@@ -13,6 +13,8 @@ def import_state(registry, handle, snapshot_id, **options):
 
 
 def _import_state(registry, handle, snapshot_id, **options):
+    if registry.external_storage:
+        raise SessionError("External live-state snapshot import is not supported in R1e")
     pool, lease = registry.prepare_import(handle)
     operation = None
     owner = object()
@@ -55,6 +57,8 @@ def export_state(registry, handle, snapshot_id, **options):
 
 
 def _export_state(registry, handle, snapshot_id, **options):
+    if registry.external_storage:
+        raise SessionError("External live-state snapshot export is not supported in R1e")
     record = registry.resolve(handle)
     if record.destination:
         raise SessionError("A candidate without written content cannot be exported")

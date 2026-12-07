@@ -66,6 +66,7 @@ class MemoryRuntime:
         ):
             raise ValueError("GMMR reference mode requires single rank, eager, non-TILED execution")
         self._external_cleanup_pending = False
+        self._external_cleanup_cancel = False
         self._external_completion = None
         self.plan: StepPlan | None = None
         self._layers: set[int] = set()
@@ -180,7 +181,7 @@ class MemoryRuntime:
                     signature=lambda plan: admission_signature(self, plan, graph),
                 )
         except BaseException:
-            if previous is None and self.plan is not None:
+            if not self.external_storage and previous is None and self.plan is not None:
                 for op in self._write_operations.values():
                     self.worker_sessions.states.cancel_write(op.handle, op)
                 if self._residency_lease is not None:
@@ -322,6 +323,7 @@ class MemoryRuntime:
                 self._write_operations = writes
                 self.plan = plan
                 self._external_cleanup_pending = True
+                self._external_cleanup_cancel = True
                 self._external_completion = None
                 try:
                     self._cleanup_external(cancel=True)
@@ -654,7 +656,7 @@ class MemoryRuntime:
             # A previous cleanup failure is not permission to rerun commit.
             if success:
                 raise SessionError("External cleanup pending; call finish(False) to retry cleanup")
-            return self._cleanup_external(cancel=self._external_completion is None and self._execution_stream is None and not self._layers and not self._resolved_states)
+            return self._cleanup_external(cancel=self._external_cleanup_cancel)
         with self.tracer.span("memt.step.finish", success=success, status="finishing"):
             return self._finish(success)
 
@@ -851,6 +853,7 @@ class MemoryRuntime:
         self._clear_step()
         self._external_completion = None
         self._external_cleanup_pending = False
+        self._external_cleanup_cancel = False
 
     def _clear_step(self, completion=None):
         matrix_step = self._matrix_step

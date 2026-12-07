@@ -1,6 +1,6 @@
 # GMMR × MemT Live Runtime Adapter — R1 Design
 
-**Status:** R1a/R1b/R1c/R1d code committed; execution validation pending  
+**Status:** R1a–R1e code committed; execution validation pending  
 **Target:** MemT `main` at `d59a276c130cbe14557b39401d24d91601880eb9`  
 **GMMR baseline:** `AURORAIST/gmmr` `main` at `6ace0712a3ed933c084815d19605d331f936a387`  
 **Branch:** `integration/gmmr-live-runtime-r1`
@@ -359,3 +359,39 @@ No execution result is claimed. A fresh sandbox probe confirmed torch and
 pytest available but gmmr and memt_sglang absent; git ls-remote fails DNS.
 R1e must wire external admission and the WorkerSessions receipt lifecycle
 before this path can be used by MemoryRuntime.
+
+
+## R1e implementation checkpoint
+
+Opt in directly through `PagedStatePool(..., external_storage=True)` and
+`MemoryRuntime(pool, gmmr_runtime=runtime, gmmr_page_bytes=...)`. Native
+construction remains the default. The GMMR Runtime is caller-owned.
+ExternalStateAdmission uses logical allocator pins, not GPU migration or
+LRU. The existing prepared bindings, per-layer execution and WorkerSessions
+receipt/publication semantics are reused. The forward commit publishes only
+the candidate root, then confirms the MemT receipt. Session Publish remains
+a separate control operation.
+
+R1e supports eager single-rank execution, at most one commit sample per
+forward, and no native Host pool, transfer engine, tenancy, graph capture
+or TILED execution. Checkpoint import/export through native StateSnapshot
+is explicitly rejected. SGLang server factory/CLI wiring is not part of
+this direct constructor integration. The synchronous reference path does
+not enforce an end-to-end HBM bound.
+
+Cleanup fences the forward before closing transaction/snapshot bindings
+and releasing logical pins. If cleanup fails, the step remains blocked;
+finish(False) retries cleanup only, never the commit. A failed candidate
+must be aborted through WorkerSessions. The test fixture uses CPU reference
+Compute, not real model weights or CUDA kernels.
+
+```bash
+cd inference
+python -m pytest tests/matrix/test_gmmr_backend.py tests/matrix/test_gmmr_adapter.py tests/state/test_state_external_registry.py tests/state/test_state_external_storage.py tests/state/test_gmmr_forward.py -q
+```
+
+The sandbox has torch and pytest, but neither gmmr nor memt_sglang installed;
+git ls-remote fails DNS. No local execution or branch CI result is claimed.
+R2 must first establish a managed writable device candidate and a legal
+tile decomposition for real packed kernels, not just increase the reference
+path's layer allocation.
