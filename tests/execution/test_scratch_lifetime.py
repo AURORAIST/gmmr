@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 from gmmr import ResourceBudget, Runtime
+from gmmr.errors import ResourceBudgetExceeded
 from gmmr.execution.compute_scope import (
     DeviceComputeScope, ScratchLifetime, ScratchLifetimePlan, ScratchSpec,
 )
@@ -20,8 +21,19 @@ class ScratchLifetimeTests(unittest.TestCase):
         self.assertEqual(plan.arena_bytes, 32)
         self.assertEqual(plan.unshared_bytes, 48)
         self.assertEqual(plan.peak_live_bytes, 32)
-        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=48)) as rt:
+        # Arena has 32 bytes, but admission charges up to 3 extra bytes for
+        # its placement plus the declared 16-byte page working set.
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=50)) as rt:
+            with self.assertRaises(ResourceBudgetExceeded):
+                with DeviceComputeScope(rt, specs, lifetimes=life, page_working_bytes=16):
+                    self.fail("Arena alignment upper bound must be charged")
+            self.assertIsNone(rt._compute_scope)
+            self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=51)) as rt:
             with DeviceComputeScope(rt, specs, lifetimes=life, page_working_bytes=16) as scope:
+                self.assertEqual(scope.admission.scratch_bytes, 32)
+                self.assertEqual(scope.admission.scratch_aligned_upper_bytes, 35)
+                self.assertEqual(scope.admission.managed_working_upper_bytes, 51)
                 self.assertEqual(rt.device_pool.stats().allocated_bytes, 32)
                 scope.advance(1)
                 scope.view("read").fill(3)
