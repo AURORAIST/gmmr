@@ -166,11 +166,26 @@ def plot_e4(payloads, out):
             label=tag,
             color=COLORS[index % len(COLORS)],
         )
+        if not values[2]:
+            axis.text(
+                2 + index * width,
+                0.02,
+                "n/a",
+                rotation=90,
+                ha="center",
+                va="bottom",
+                fontsize=7,
+            )
     axis.set_xticks(range(len(labels)), labels)
     axis.set_ylim(0, 1.15)
     axis.set_ylabel("exact match")
     axis.set_title("E4 fidelity by restore arm")
-    axis.legend(frameon=False)
+    axis.legend(
+        frameon=False,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.14),
+        ncol=2,
+    )
     save(figure, out, "e4-fidelity")
 
 
@@ -184,6 +199,7 @@ def plot_e6(payloads, out):
         return
     figure, axis = plt.subplots(figsize=(5.4, 3.2))
     for index, (name, rows) in enumerate(sorted(series.items())):
+        label = name.split(":")[0]
         for mode, marker, linestyle in (
             ("kv_prefix", "o", "-"),
             ("memory_native", "s", "--"),
@@ -191,13 +207,16 @@ def plot_e6(payloads, out):
             points = [row for row in rows if row["mode"] == mode]
             if not points:
                 continue
+            suffix = "KV" if mode == "kv_prefix" else "memory"
+            if mode == "kv_prefix" and all(row["kv_bytes"] == 0 for row in points):
+                suffix = "KV (unsupported)"
             axis.plot(
                 [row["committed_tokens"] for row in points],
                 [max(1, row["memory_bytes"] + row["kv_bytes"]) for row in points],
                 marker=marker,
                 linestyle=linestyle,
                 color=COLORS[index % len(COLORS)],
-                label=f"{name} {'KV' if mode == 'kv_prefix' else 'memory'}",
+                label=f"{label} {suffix}",
             )
     axis.set_xscale("log", base=2)
     axis.set_yscale("log")
