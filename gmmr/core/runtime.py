@@ -138,6 +138,7 @@ class Runtime:
             if budget is not None else None
         )
         self._execution_lock = RLock()
+        self._compute_scope = None
         self._unpublished_roots = {}
         self.object_store = ObjectStore()
         self.manifest_store = ManifestStore()
@@ -993,6 +994,8 @@ class Runtime:
                 # leases remain explicit ownership and are never auto-closed.
                 self.device_residency.reap(wait=wait)
             blockers = []
+            if self._compute_scope is not None:
+                blockers.append("active managed compute scope")
             if self.snapshot_manager.active_count:
                 blockers.append(f"{self.snapshot_manager.active_count} active Snapshot(s)")
             if self._unpublished_roots:

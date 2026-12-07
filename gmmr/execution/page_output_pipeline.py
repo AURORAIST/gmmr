@@ -88,6 +88,11 @@ def _admit(plan, coordinates):
     return result
 
 
+def admit_page_output_pipeline(plan, *, coordinates=None):
+    """Read-only advisory admission, before model-side operand allocation."""
+    return _admit(plan, _coordinates(coordinates))
+
+
 @dataclass
 class _Flight:
     tile: object
