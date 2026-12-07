@@ -48,11 +48,13 @@ class ResourceAvailabilityTests(unittest.TestCase):
                 p = plan(rt, h, snap, d)
                 observed = observe_resources(rt.device_residency)
                 index = observed.evictable_by_version
+                available = observed.available_versions
                 self.assertTrue(index)
                 self.assertIn(p.tile((0,)).input_pages[0].page_version_id, index)
                 observed.obstruction(p.tile((0,)), d.dtype)
                 observed.obstruction(p.tile((1,)), d.dtype)
                 self.assertIs(observed.evictable_by_version, index)
+                self.assertIs(observed.available_versions, available)
                 with self.assertRaises(TypeError):
                     index["forbidden"] = (0, 1)
 
