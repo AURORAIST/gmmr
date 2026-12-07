@@ -8,9 +8,11 @@ separate caller-owned phases, outside this primitive's managed pool bound.
 from dataclasses import dataclass
 
 import torch
-import triton
 
-from memt_sglang.models.common.state_scan import _fwd_h_kernel, _fwd_h_wy_kernel
+try:
+    import triton
+except ModuleNotFoundError:  # Windows/CPU: importable for patching, kernels unused
+    triton = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,8 @@ def launch_prepared_head(prepared, source, destination):
         raise TypeError("Expected PreparedHead")
     if prepared.family not in ("qwen", "deepseek"):
         raise ValueError("Unsupported memory family")
+    if triton is None:
+        raise RuntimeError("Native head scan requires the Triton runtime (Linux/CUDA)")
     if not isinstance(source, torch.Tensor) or source.ndim != 2 or source.device.type != "cuda":
         raise ValueError("Native head scan requires a CUDA matrix")
     K, V = source.shape
@@ -102,6 +106,10 @@ def launch_prepared_head(prepared, source, destination):
         USE_H0=True, STORE_HT=True, PAGED=False, STORE_SNAPS=False,
         num_warps=warps, num_stages=stages,
     )
+    # Import the Triton kernels lazily: state_scan itself requires triton at
+    # module level (Linux/CUDA). CPU test patches replace this function, so
+    # the import only runs on the real native path.
+    from memt_sglang.models.common.state_scan import _fwd_h_kernel, _fwd_h_wy_kernel
     grid = (triton.cdiv(V, BV),)
     if fused:
         _fwd_h_wy_kernel[grid](

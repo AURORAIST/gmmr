@@ -100,6 +100,7 @@ class GMMRVABPTests(unittest.TestCase):
                 report = writer.write_native_heads(
                     self.backend.groups[0], prepare, read,
                     live_schedule=True, ready_window=2,
+                    launch_fn=launch,
                 )
                 self.assertEqual(report.completed_tiles, 2)
                 self.assertEqual(report.pipeline_depth, 2)

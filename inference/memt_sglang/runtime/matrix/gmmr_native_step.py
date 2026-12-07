@@ -4,15 +4,22 @@ from memt_sglang.runtime.matrix.coverage import covers
 from memt_sglang.runtime.matrix.gmmr_head_plan import build_head_commit_plan
 
 
-def stage_prepared_head(writer, matrix_id, prepared, *, stream=None, read_callback=None):
+def stage_prepared_head(writer, matrix_id, prepared, *, stream=None, read_callback=None, launch_fn=None):
     """Write one head into its existing candidate, without committing the slot.
 
     The caller supplies already prepared, stream-ordered model operands.
     This primitive manages state input/output only. The rest of the model
     forward remains the caller's responsibility.
+
+    ``launch_fn`` is the native kernel launcher; see ``stage_prepared_heads``.
     """
     from gmmr.execution.page_output_executor import execute_page_tile
-    from memt_sglang.models.common.gmmr_head_scan import launch_prepared_head
+
+    if launch_fn is None:
+        raise TypeError(
+            "launch_fn is required; pass gmmr_head_scan.launch_prepared_head "
+            "from the models layer"
+        )
 
     step = writer.step
     step._ensure_active()
@@ -44,13 +51,15 @@ def stage_prepared_head(writer, matrix_id, prepared, *, stream=None, read_callba
             if len(inputs.pages) != 1 or workspace is not None:
                 raise RuntimeError("Native head plan requires exactly one input Page")
             shape = (head.rows, head.columns)
-            source_view = inputs.pages[0].view(shape)
+            # inputs.pages[0] is already a borrowed read-only array (flat page
+            # shape); reshape to the head's logical 2-D shape.
+            source_view = inputs.pages[0].reshape(shape)
             if read_callback is not None:
                 read_callback(source_view)
             # A deferred operand factory allows same-stream reuse of
             # query scratch after the last read, before the scan.
             operands = prepared() if callable(prepared) else prepared
-            launch_prepared_head(operands, source_view, out.view(shape))
+            launch_fn(operands, source_view, out)
         tile = execute_page_tile(writer.transaction, plan, coordinate, kernel, stream=stream)
         writer.written.append(region)
         return tile
@@ -62,16 +71,25 @@ def stage_prepared_head(writer, matrix_id, prepared, *, stream=None, read_callba
 
 def stage_prepared_heads(
     writer, matrix_ids, prepare_head, read_head, *, stream=None,
-    live_schedule=False, ready_window=8, scratch=None,
+    live_schedule=False, ready_window=8, scratch=None, launch_fn=None,
 ):
     """Stage one Layer's independent Head Pages inside the existing candidate.
 
     VABP may reorder only the supplied Layer coordinates. The callback index
     remains the original Head index, so residual assembly and model semantics
     do not depend on dispatch order. Publication remains the caller's commit.
+
+    ``launch_fn`` is the native kernel launcher (e.g.
+    ``gmmr_head_scan.launch_prepared_head``). The caller in the models layer
+    supplies it so this runtime-layer module stays free of algorithm imports.
     """
     from gmmr.execution.page_output_pipeline import execute_page_output_pipeline
-    from memt_sglang.models.common.gmmr_head_scan import launch_prepared_head
+
+    if launch_fn is None:
+        raise TypeError(
+            "launch_fn is required; pass gmmr_head_scan.launch_prepared_head "
+            "from the models layer"
+        )
 
     if type(live_schedule) is not bool:
         raise TypeError("live_schedule must be boolean")
@@ -117,7 +135,10 @@ def stage_prepared_heads(
                 raise RuntimeError("Expected one immutable input head")
             index, head = head_by_coordinate[tile.coordinate]
             shape = (head.rows, head.columns)
-            src = inputs.pages[0].view(shape)
+            # inputs.pages[0] is already the borrowed read-only array view
+            # (flat page shape from the residency record); reshape to the
+            # head's logical 2-D shape for the kernel.
+            src = inputs.pages[0].reshape(shape)
             if scratch is None:
                 if scratch_scope is not None:
                     raise RuntimeError("Unexpected TileScratch scope")
@@ -132,7 +153,9 @@ def stage_prepared_heads(
                 read_head(index, src, scratch_scope)
                 scratch_scope.advance(2)
                 operands = prepare_head(index, scratch_scope)
-            launch_prepared_head(operands, src, out.view(shape))
+            # out is the borrowed writable output view (flat page shape);
+            # reshape to the head's logical 2-D shape for the kernel.
+            launch_fn(operands, src, out.reshape(shape))
 
         if live_schedule:
             from gmmr.planning.live_pages import execute_live_page_pipeline

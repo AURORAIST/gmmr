@@ -316,14 +316,15 @@ class _Writer:
 
     def write_native_heads(
         self, matrix_ids, prepare_head, read_head, *, stream=None,
-        live_schedule=False, ready_window=8, scratch=None,
+        live_schedule=False, ready_window=8, scratch=None, launch_fn=None,
     ):
         """Stage one Layer's Heads; the caller still owns the slot commit."""
         from memt_sglang.runtime.matrix.gmmr_native_step import stage_prepared_heads
 
         report = stage_prepared_heads(
             self, matrix_ids, prepare_head, read_head, stream=stream,
-            live_schedule=live_schedule, ready_window=ready_window, scratch=scratch,
+            live_schedule=live_schedule, ready_window=ready_window,
+            scratch=scratch, launch_fn=launch_fn,
         )
         self.step.last_page_report = report
         return report

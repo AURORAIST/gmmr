@@ -6,13 +6,17 @@ allocated for device transfers. Payload mutations and release require exclusive
 ownership by the caller.
 """
 
-import fcntl
 import math
 import weakref
 from collections.abc import Mapping
 from pathlib import Path
 
 import torch
+
+try:
+    import fcntl
+except ImportError:  # Windows: no POSIX file locking; tests run single-process
+    fcntl = None
 
 from memt_sglang.protocol import CapacityError
 from memt_sglang.runtime.state.geometry import StateGeometry
@@ -67,7 +71,13 @@ class HostStatePool:
         directory.mkdir(parents=True, exist_ok=True)
         lock = (directory / ".memt-pool.lock").open("a+b")
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                # Windows fallback: rely on the caller owning the directory
+                # (single-process tests). A cross-process lock is not available
+                # without msvcrt byte-range locking; production runs on Linux.
+                pass
         except BlockingIOError as error:
             lock.close()
             raise CapacityError(

@@ -1,11 +1,15 @@
 """Explicit host capacity limits and allocation preflight, independent of CUDA."""
 
 import logging
-import resource
 from dataclasses import dataclass
 
 from memt_sglang.protocol import CapacityError
 from memt_sglang.runtime.state.geometry import StateGeometry
+
+try:
+    import resource
+except ImportError:  # Windows: RLIMIT_MEMLOCK is POSIX-only
+    resource = None
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +62,12 @@ class HostPoolBudget:
 def observe_host_memory() -> HostMemorySnapshot:
     import psutil
 
-    soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    if resource is not None:
+        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    else:
+        # Windows has no mlock rlimit; the pinned allocation itself is the
+        # authoritative bound. Report generous sentinels diagnostically.
+        soft, hard = 2**63 - 1, 2**63 - 1
     return HostMemorySnapshot(psutil.virtual_memory().available, soft, hard)
 
 

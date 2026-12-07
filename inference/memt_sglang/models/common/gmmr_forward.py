@@ -386,11 +386,12 @@ def execute_native_forward(
                 return prepared(index, tile_scope)
 
             if writer is not None and pipeline:
+                from memt_sglang.models.common.gmmr_head_scan import launch_prepared_head
                 writer.write_native_heads(
                     (descriptor.matrix_id for descriptor in descriptors),
                     prepare_scan, consume, stream=stream,
                     live_schedule=live_schedule, ready_window=ready_window,
-                    scratch=tile_scratch,
+                    scratch=tile_scratch, launch_fn=launch_prepared_head,
                 )
             else:
                 for index, descriptor in enumerate(descriptors):
