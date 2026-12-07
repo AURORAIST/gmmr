@@ -29,7 +29,7 @@ from memt_sglang.runtime.matrix.plans import AccessPlan, UpdatePlan
 class GMMRVABPTests(unittest.TestCase):
     def setUp(self):
         self.runtime = gmmr.Runtime.open(
-            device="cpu", budget=gmmr.ResourceBudget(device_bytes=256)
+            device="cpu", budget=gmmr.ResourceBudget(device_bytes=512)
         )
         self.addCleanup(self.runtime.close)
         descriptors = tuple(
@@ -115,7 +115,7 @@ class GMMRVABPTests(unittest.TestCase):
     def test_live_vabp_selects_warm_head_but_preserves_head_indices(self):
         order, report = self._run()
         self.assertEqual(order, [2, 0, 1])
-        self.assertEqual(report.candidate_count, 3)
+        self.assertEqual(report.candidate_count, 6)
         expected = torch.arange(12, dtype=torch.float32).view(1, 3, 2, 2) + 1
         torch.testing.assert_close(self._read_all("candidate"), expected, rtol=0, atol=0)
         torch.testing.assert_close(
