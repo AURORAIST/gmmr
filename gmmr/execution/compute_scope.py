@@ -22,10 +22,22 @@ class ScratchSpec:
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
             raise ValueError("Scratch name must be nonempty")
-        if not self.shape or any(type(n) is not int or n <= 0 for n in self.shape):
+        try:
+            shape = tuple(self.shape)
+        except TypeError as exc:
+            raise ValueError("Scratch shape must have positive integer dimensions") from exc
+        if not shape or any(type(n) is not int or n <= 0 for n in shape):
             raise ValueError("Scratch shape must have positive integer dimensions")
-        if self.dtype != "bfloat16" and np.dtype(self.dtype).kind not in "biufc":
-            raise ValueError("Scratch requires a primitive numeric dtype")
+        object.__setattr__(self, "shape", shape)
+        if not isinstance(self.dtype, str) or not self.dtype:
+            raise ValueError("Scratch dtype must be a nonempty string")
+        if self.dtype != "bfloat16":
+            try:
+                dtype = np.dtype(self.dtype)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Scratch requires a primitive numeric dtype") from exc
+            if dtype.kind not in "biufc":
+                raise ValueError("Scratch requires a primitive numeric dtype")
 
     @property
     def itemsize(self):
@@ -88,6 +100,7 @@ class ScratchLifetimePlan:
         if len(by_name) != len(specs) or len(life) != len(lifetimes) or set(by_name) != set(life):
             raise ValueError("Exactly one lifetime is required per scratch name")
         alignment = max((alignment, *(s.alignment for s in specs)))
+
         def rounded(n):
             return (n + alignment - 1) // alignment * alignment
 
