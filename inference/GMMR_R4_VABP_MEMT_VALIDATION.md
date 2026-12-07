@@ -194,7 +194,7 @@ the generic GMMR scheduler/pipeline performance result as separate claims.
   improvement until measured.
 - The CPU coordinate-subset and MemT-to-GMMR transaction regressions, plus
   the CUDA checkpoint harness, are present in the branches. They have not been
-  executed in this session because the working environment cannot resolve
-  GitHub or access the project checkout. No remote CI workflow was triggered.
-  Do not mark R4.1 GPU acceptance complete until the commands above produce
-  and archive their results.
+  executed in this session: this session had GitHub source access but no local
+  project checkout or CUDA runtime for running them. No remote CI workflow was
+  triggered. Do not mark R4.1 GPU acceptance complete until the commands above
+  produce and archive their results.
