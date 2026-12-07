@@ -443,6 +443,17 @@ class MemTMatrixAdapter:
             bindings.mark_written(self._keys)
         return result
 
+    def execute_gmmr_native(self, bindings, request):
+        """Explicit R2 native opt-in; never silently fall back to dense state."""
+        try:
+            self._verify_parameters()
+            from memt_sglang.models.common.gmmr_forward import execute_native_forward
+
+            return execute_native_forward(self, bindings, request)
+        except BaseException:
+            bindings.fail()
+            raise
+
     def _execute_reference(self, bindings, request):
         """Use the same snapshots and transactions with CPU reference algebra."""
         if isinstance(bindings, NativePageBindings):

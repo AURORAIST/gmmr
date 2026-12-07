@@ -42,11 +42,17 @@ class MemoryRuntime:
         tenancy=None,
         gmmr_runtime=None,
         gmmr_page_bytes=1 << 20,
+        gmmr_native=False,
     ):
         self.pool = pool
         if not isinstance(pool, PagedStatePool):
             raise TypeError("MemoryRuntime requires a paged state backend")
         self.external_storage = getattr(pool, "external_storage", False)
+        if type(gmmr_native) is not bool:
+            raise TypeError("gmmr_native must be boolean")
+        if gmmr_native and not self.external_storage:
+            raise ValueError("Native GMMR execution requires external storage")
+        self.gmmr_native = gmmr_native
         if self.external_storage != (gmmr_runtime is not None):
             raise ValueError("External storage requires an explicit GMMR Runtime")
         if self.external_storage and any(
@@ -91,7 +97,7 @@ class MemoryRuntime:
         self.kv_sessions = set()
         self.metadata_cache = enabled("METADATA_CACHE")
         self.slot_read = enabled("SLOT_READ")
-        self.padded_decode_query = enabled("PADDED_DECODE_QUERY")
+        self.padded_decode_query = enabled("PADDED_DECODE_QUERY") and not self.gmmr_native
         self._prepared_groups = {}
         self._resolved_states: dict[str, ResolvedStateBinding] = {}
         self._write_operations = {}
@@ -145,6 +151,16 @@ class MemoryRuntime:
                 gmmr_runtime, self._matrix_contract, groups,
                 page_bytes=gmmr_page_bytes,
             )
+            if self.gmmr_native:
+                from memt_sglang.runtime.matrix.gmmr_head_plan import HeadPagePolicy
+
+                if (
+                    gmmr_runtime.device_pool is None
+                    or not gmmr_runtime.device_pool.device.startswith("cuda")
+                    or torch.device(gmmr_runtime.device_pool.device) != torch.device(pool.device)
+                ):
+                    raise ValueError("Native GMMR requires a managed CUDA pool on the compute device")
+                HeadPagePolicy(self._matrix_bridge, lambda mid, shape: 0)
             self._matrix_ledger = None
             pool.install_external_backend(self._matrix_bridge)
             return
@@ -201,6 +217,8 @@ class MemoryRuntime:
             for rid in (forward_batch.rids or [])
         ]
         plan = StepPlan.from_batch(batch)
+        if self.gmmr_native and len(plan.samples) > 1:
+            raise ValueError("Native GMMR R2c supports one memory sample per forward")
         if self.external_storage:
             if graph:
                 raise ValueError("GMMR reference mode does not support graph capture")
@@ -611,6 +629,8 @@ class MemoryRuntime:
                 "Host-backed execution requires a TILED-capable model adapter"
             )
         bindings = self._matrix_step.bindings(read_slots, write_slots)
+        if self.gmmr_native:
+            return adapter.execute_gmmr_native(bindings, request)
         return adapter.execute(bindings, request)
 
     def _run_padded_query(self, layer, hidden, output, compute):

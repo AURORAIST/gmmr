@@ -4,7 +4,7 @@ from memt_sglang.runtime.matrix.coverage import covers
 from memt_sglang.runtime.matrix.gmmr_head_plan import build_head_commit_plan
 
 
-def stage_prepared_head(writer, matrix_id, prepared, *, stream=None):
+def stage_prepared_head(writer, matrix_id, prepared, *, stream=None, read_callback=None):
     """Write one head into its existing candidate, without committing the slot.
 
     The caller supplies already prepared, stream-ordered model operands.
@@ -44,7 +44,10 @@ def stage_prepared_head(writer, matrix_id, prepared, *, stream=None):
             if len(inputs.pages) != 1 or workspace is not None:
                 raise RuntimeError("Native head plan requires exactly one input Page")
             shape = (head.rows, head.columns)
-            launch_prepared_head(prepared, inputs.pages[0].view(shape), out.view(shape))
+            source_view = inputs.pages[0].view(shape)
+            if read_callback is not None:
+                read_callback(source_view)
+            launch_prepared_head(prepared, source_view, out.view(shape))
         tile = execute_page_tile(writer.transaction, plan, coordinate, kernel, stream=stream)
         writer.written.append(region)
         return tile

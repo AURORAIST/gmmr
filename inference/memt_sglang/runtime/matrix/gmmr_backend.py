@@ -306,11 +306,12 @@ class _Writer:
             raise
         self.written.append(region)
 
-    def write_native_head(self, matrix_id, prepared, *, stream=None):
+    def write_native_head(self, matrix_id, prepared, *, stream=None, read_callback=None):
         """Experimental native state scan; does not run the rest of the layer."""
         from memt_sglang.runtime.matrix.gmmr_native_step import stage_prepared_head
 
-        return stage_prepared_head(self, matrix_id, prepared, stream=stream)
+        return stage_prepared_head(self, matrix_id, prepared, stream=stream,
+                                   read_callback=read_callback)
 
 
 @dataclass(frozen=True)
@@ -339,6 +340,7 @@ class GMMRMemoryStep:
         access.validate(pool.contract.descriptors, pool.contract.descriptors)
         self.pool, self.access, self.request_id = pool, access, request_id
         self._readers = {}
+        self._native_query_leases = []
         self._writer = None
         self._source = None
         self._closed = False
@@ -448,6 +450,17 @@ class GMMRMemoryStep:
         if completion is not None:
             completion.synchronize()
         errors = []
+        for lease in tuple(self._native_query_leases):
+            try:
+                lease.close(wait=True)
+                self.pool.runtime.device_residency.reap(wait=True)
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._native_query_leases.remove(lease)
+        if self._native_query_leases:
+            self._failed = True
+            raise BaseExceptionGroup("Native query cleanup remains owned", errors)
         if self._writer is not None:
             try:
                 self._writer.transaction.__exit__(None, None, None)

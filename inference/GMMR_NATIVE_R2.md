@@ -51,3 +51,31 @@ HBM budget; internal kernel resources and external tensors are not included.
 No numerical equivalence, CUDA performance or integration execution result
 has been established. The next step must connect actual model preparation
 and residual execution before implementing overlap.
+
+
+## R2c.3 — opt-in native memory-layer forward
+
+MemoryRuntime(..., gmmr_native=True) opts into the new CUDA layer path.
+Use external_storage=True, a managed GMMR CUDA DevicePool on the same
+device, and gmmr_page_bytes = 4*K*V with uniform heads. Existing R1 and
+native MemT defaults are unchanged. The new path requires single sample,
+single rank, eager BF16 CUDA, no graph or legacy TILED. It rejects unsupported
+model families instead of silently materializing a dense state.
+
+The original full-sample projection and writer preparation are reused.
+Qwen uses the existing read kernel and fused/nonfused WY transforms;
+DeepSeek uses its existing prepare_writer and snapshot_read. Per head,
+commit computes the residual from the same leased immutable source used by
+the scan, then stages output directly into the GMMR candidate. Query uses
+a read-only lease, and no candidate allocation. Head reads assemble into
+one layer's read output, followed by the original gated normalization.
+MemoryRuntime/WorkerSessions retain existing candidate/receipt/publish
+barriers. Output projection outside the memory block remains in the model.
+
+No full FP32 layer state or final state tensor is created by this route.
+DeepSeek creates a single-head BF16 state temporary for its existing reader;
+projection, WY transforms, metadata, read assembly and kernel internal
+resources still use external allocations. This is not a hard total HBM
+bound. Serial fences remain; no asynchronous overlap. No model numerical
+equivalence or CUDA execution has been verified. SGLang CLI integration
+remains outside this constructor-level entry point.
