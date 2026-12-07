@@ -13,6 +13,23 @@ import numpy as np
 from ..errors import ResourceBudgetExceeded
 
 
+
+def _add_cleanup_note(error, message):
+    """Attach cleanup context without requiring Python 3.11's BaseException.add_note."""
+    add_note = getattr(error, "add_note", None)
+    if callable(add_note):
+        add_note(message)
+        return
+    notes = getattr(error, "__notes__", None)
+    if notes is None:
+        try:
+            error.__notes__ = [message]
+        except (AttributeError, TypeError):
+            error.args = (*error.args, message)
+    else:
+        notes.append(message)
+
+
 @dataclass(frozen=True)
 class ScratchSpec:
     name: str
@@ -289,7 +306,7 @@ class DeviceComputeScope:
                 try:
                     self.close()
                 except BaseException as cleanup:
-                    error.add_note(f"Compute scope cleanup remains owned: {cleanup}")
+                    _add_cleanup_note(error, f"Compute scope cleanup remains owned: {cleanup}")
                 raise
 
     def _check_stream(self):
@@ -366,12 +383,12 @@ class DeviceComputeScope:
                 try:
                     self.close()
                 except BaseException as cleanup:
-                    error.add_note(f"Compute scope cleanup remains owned: {cleanup}")
+                    _add_cleanup_note(error, f"Compute scope cleanup remains owned: {cleanup}")
                 raise
             self.close()
         else:
             try:
                 self.close()
             except BaseException as cleanup:
-                exc.add_note(f"Compute scope cleanup remains owned: {cleanup}")
+                _add_cleanup_note(exc, f"Compute scope cleanup remains owned: {cleanup}")
         return False
