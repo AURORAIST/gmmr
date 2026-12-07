@@ -60,16 +60,23 @@ def stage_prepared_head(writer, matrix_id, prepared, *, stream=None, read_callba
 
 
 
-def stage_prepared_heads(writer, matrix_ids, prepare_head, read_head, *, stream=None):
-    """Stage one layer's native heads, preserving the existing candidate.
+def stage_prepared_heads(
+    writer, matrix_ids, prepare_head, read_head, *, stream=None,
+    live_schedule=False, ready_window=8, scratch=None,
+):
+    """Stage one Layer's independent Head Pages inside the existing candidate.
 
-    The callbacks prepare and consume a single head on the same compute
-    stream. Do not retain borrowed Page views. No publication takes place
-    until the original MemoryStep.commit.
+    VABP may reorder only the supplied Layer coordinates. The callback index
+    remains the original Head index, so residual assembly and model semantics
+    do not depend on dispatch order. Publication remains the caller's commit.
     """
     from gmmr.execution.page_output_pipeline import execute_page_output_pipeline
     from memt_sglang.models.common.gmmr_head_scan import launch_prepared_head
 
+    if type(live_schedule) is not bool:
+        raise TypeError("live_schedule must be boolean")
+    if type(ready_window) is not int or ready_window <= 0:
+        raise ValueError("ready_window must be a positive integer")
     step = writer.step
     step._ensure_active()
     try:
@@ -105,18 +112,40 @@ def stage_prepared_heads(writer, matrix_ids, prepare_head, read_head, *, stream=
             workspace_for_head=lambda mid, shape: 0,
         )
 
-        def kernel(inputs, out, workspace, tile, active_stream):
+        def kernel(inputs, out, workspace, tile, active_stream, scratch_scope=None):
             if len(inputs.pages) != 1 or workspace is not None:
                 raise RuntimeError("Expected one immutable input head")
             index, head = head_by_coordinate[tile.coordinate]
             shape = (head.rows, head.columns)
             src = inputs.pages[0].view(shape)
-            read_head(index, src)
-            launch_prepared_head(prepare_head(index), src, out.view(shape))
+            if scratch is None:
+                if scratch_scope is not None:
+                    raise RuntimeError("Unexpected TileScratch scope")
+                read_head(index, src)
+                operands = prepare_head(index)
+            else:
+                if scratch_scope is None:
+                    raise RuntimeError("TileScratch scope was not supplied by the pipeline")
+                # Query/cast operands are live during phase 1; scan operands
+                # occupy phase 2. Each in-flight Head owns a distinct arena.
+                scratch_scope.advance(1)
+                read_head(index, src, scratch_scope)
+                scratch_scope.advance(2)
+                operands = prepare_head(index, scratch_scope)
+            launch_prepared_head(operands, src, out.view(shape))
 
-        report = execute_page_output_pipeline(
-            writer.transaction, plan, kernel, coordinates=coordinates, stream=stream,
-        )
+        if live_schedule:
+            from gmmr.planning.live_pages import execute_live_page_pipeline
+
+            report = execute_live_page_pipeline(
+                writer.transaction, plan, kernel, coordinates=coordinates,
+                ready_window=ready_window, scratch=scratch,
+            )
+        else:
+            report = execute_page_output_pipeline(
+                writer.transaction, plan, kernel, coordinates=coordinates,
+                stream=stream, scratch=scratch,
+            )
         # Record coverage only once all staged heads are drained. A failed
         # call poisons the transaction even if some earlier heads were staged.
         writer.written.extend(regions)
