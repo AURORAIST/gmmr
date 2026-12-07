@@ -60,7 +60,7 @@ class ScratchLifetimeTests(unittest.TestCase):
             ScratchLifetimePlan.build(specs, life[:1], alignment=8)
 
     def test_scratch_spec_validates_dtype_shape_and_normalizes_shape(self):
-        for dtype in (None, "", 3, "object", "str"):
+        for dtype in (None, "", 3, "object", "str", "not-a-dtype"):
             with self.subTest(dtype=dtype):
                 with self.assertRaises(ValueError):
                     ScratchSpec("scratch", dtype, (2,))
