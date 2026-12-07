@@ -135,3 +135,29 @@ does not verify intermediate peak, non-PyTorch allocations or a true
 hard total HBM limit. No external allocator interception. Default R1/R2
 paths remain unchanged. Source implementation; CUDA equivalence and
 budget enforcement beyond the managed pool remain unverified.
+
+
+## R2e.2 — explicit scratch lifetimes
+
+Requires GMMR research/r2-device-candidate commit
+173cb7f9cc1384037e74c04f114139c7bd16872b or descendants.
+
+The optional managed compute route now declares a fixed phase sequence:
+prepare, read head i, scan head i (Commit only), normalization. Read
+assembly stays live through normalization; single-head query staging,
+scan key staging and DeepSeek state cast have their actual read/scan
+phase intervals. Each query/key buffer reserves FP32 capacity and forms
+a typed view matching the source (no precision conversion). Same-stream
+copy and kernel order permits address reuse after the previous phase's
+last submission. Both serial and two-slot commit paths prepare the managed
+scan key only after that head's read has been submitted. H2D/D2H streams
+do not touch this scratch arena. The entire arena is fenced on release.
+
+The scope now manages additional contiguous query/key operand slices;
+other slices and the full projection/WY intermediates still use Torch
+allocations. Dropping read/prepared closures after all head submissions
+may shorten external tensor reference lifetimes, but does not guarantee
+lower CUDA reserved memory or account for compiler/library allocations.
+No claim of observed savings, mathematical equivalence or execution
+validation. Without the explicit compute envelope the prior route remains
+unchanged. This is not automatic lifetime analysis of arbitrary kernels.

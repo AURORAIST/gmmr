@@ -47,7 +47,10 @@ def stage_prepared_head(writer, matrix_id, prepared, *, stream=None, read_callba
             source_view = inputs.pages[0].view(shape)
             if read_callback is not None:
                 read_callback(source_view)
-            launch_prepared_head(prepared, source_view, out.view(shape))
+            # A deferred operand factory allows same-stream reuse of
+            # query scratch after the last read, before the scan.
+            operands = prepared() if callable(prepared) else prepared
+            launch_prepared_head(operands, source_view, out.view(shape))
         tile = execute_page_tile(writer.transaction, plan, coordinate, kernel, stream=stream)
         writer.written.append(region)
         return tile

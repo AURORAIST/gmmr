@@ -19,7 +19,7 @@ def _head(tensor, index):
     return tensor[:, :, index:index + 1, :].contiguous()
 
 
-def _prepare_qwen(adapter, hidden, commit, lengths):
+def _prepare_qwen(adapter, hidden, commit, lengths, *, head_copy=None):
     from memt_sglang._vendor.fla.ops.gdn2.chunk_intra import chunk_gdn2_fwd_intra
     from memt_sglang._vendor.fla.ops.utils.constant import RCP_LN2
     from memt_sglang._vendor.fla.ops.utils.cumsum import chunk_local_cumsum
@@ -31,6 +31,7 @@ def _prepare_qwen(adapter, hidden, commit, lengths):
     from memt_sglang.runtime.features import enabled
 
     block = adapter.block
+    copy_head = head_copy or (lambda role, index, tensor: _head(tensor, index))
     (q, k, v, gate), gates, _, _ = adapter.project_context(hidden, commit, lengths)
     prepared = None
     if commit:
@@ -53,9 +54,9 @@ def _prepare_qwen(adapter, hidden, commit, lengths):
         )
         def prepared(index):
             if fused:
-                return PreparedHead("qwen", plan, _head(g, index), _head(k, index),
+                return PreparedHead("qwen", plan, _head(g, index), copy_head("key", index, k),
                                     _head(v, index), _head(write, index), _head(akk, index))
-            return PreparedHead("qwen", plan, _head(g, index), _head(kg, index),
+            return PreparedHead("qwen", plan, _head(g, index), copy_head("key", index, kg),
                                 _head(u, index), _head(w, index))
     else:
         q = l2norm(q.contiguous())
@@ -63,7 +64,7 @@ def _prepare_qwen(adapter, hidden, commit, lengths):
 
     def read(index, state):
         return memt_gdn2_read_fwd(
-            _head(q, index), state.view(1, 1, *state.shape),
+            copy_head("query", index, q), state.view(1, 1, *state.shape),
             plan, block.read_scale, out_dtype=v.dtype,
         )
 
@@ -74,11 +75,12 @@ def _prepare_qwen(adapter, hidden, commit, lengths):
     return read, prepared, output, v.dtype
 
 
-def _prepare_deepseek(adapter, hidden, commit, lengths, *, state_scratch=None):
+def _prepare_deepseek(adapter, hidden, commit, lengths, *, state_scratch=None, head_copy=None):
     from memt_sglang.models.deepseek.ops.packed import packed_plan
     from memt_sglang.models.deepseek.ops.read import packed_snapshot_read, snapshot_read
 
     block = adapter.block
+    copy_head = head_copy or (lambda role, index, tensor: _head(tensor, index))
     (_, _, v, gate), _, (q, _), transforms = adapter.project_context(hidden, commit, lengths)
     prepared = None
     if commit:
@@ -86,17 +88,17 @@ def _prepare_deepseek(adapter, hidden, commit, lengths, *, state_scratch=None):
         plan = writer_plan(packed_plan, lengths, hidden.device, chunk_tokens=block.chunk_tokens)
         def prepared(index):
             return PreparedHead("deepseek", plan, _head(decay, index),
-                                _head(kg, index), _head(u, index), _head(w, index))
+                                copy_head("key", index, kg), _head(u, index), _head(w, index))
 
     def read(index, state):
-        # Existing DeepSeek reader converts FP32 state to BF16 for bmm.
-        # This one-head temporary remains ordinary Torch workspace.
-        query = _head(q, index)
+        # In managed mode the cast lives only during this head's read phase.
+        query = copy_head("query", index, q)
         if state_scratch is not None:
             if query.dtype != torch.bfloat16:
                 raise ValueError("Managed DeepSeek read requires BF16 query")
-            state_scratch.copy_(state)
-            state = state_scratch
+            scratch = state_scratch(index)
+            scratch.copy_(state)
+            state = scratch
         state = state.view(1, 1, *state.shape)
         if commit:
             return snapshot_read(query, state, lengths, block.read_scale,
@@ -136,7 +138,7 @@ def _managed_scope(adapter, step, writer, descriptors, hidden, stream, pipeline,
     """Admit actual state tiles and named scratch before projection."""
     import numpy as np
 
-    from gmmr.execution.compute_scope import DeviceComputeScope, ScratchSpec
+    from gmmr.execution.compute_scope import DeviceComputeScope, ScratchLifetime, ScratchSpec
     from gmmr.execution.page_output_pipeline import admit_page_output_pipeline
     from memt_sglang.runtime.matrix.gmmr_head_plan import build_head_commit_plan
 
@@ -175,11 +177,39 @@ def _managed_scope(adapter, step, writer, descriptors, hidden, stream, pipeline,
                 ))
     specs = [ScratchSpec("reads", "bfloat16",
                          (1, len(hidden), len(descriptors), adapter._head_cols))]
-    if deepseek:
-        specs.append(ScratchSpec("read_state_bf16", "bfloat16",
-                                 (heads[0].rows, heads[0].columns)))
+    lifetimes = [ScratchLifetime("reads", 0, 2 * len(heads) + 1)]
+    # Stage one contiguous head operand without changing its original dtype.
+    # FP32 is the largest supported item size. Query and scan key lifetimes
+    # are disjoint; the planner may reuse their address across heads/phases.
+    for index, head in enumerate(heads):
+        read_phase = 2 * index + 1
+        for role, phase in (("query", read_phase), ("key", read_phase + 1)):
+            if role == "key" and writer is None:
+                continue
+            name = f"{role}_{index}"
+            specs.append(ScratchSpec(name, "uint8", (4 * len(hidden) * head.rows,)))
+            lifetimes.append(ScratchLifetime(name, phase, phase))
+        if deepseek:
+            name = f"cast_{index}"
+            specs.append(ScratchSpec(name, "bfloat16", (head.rows, head.columns)))
+            lifetimes.append(ScratchLifetime(name, read_phase, read_phase))
     return DeviceComputeScope(rt, specs, page_working_bytes=page_working,
-                              stream=stream, external=envelope)
+                              stream=stream, external=envelope, lifetimes=lifetimes)
+
+
+def _copy_managed_head(scope, role, index, tensor):
+    # Same dtype and contiguous layout as _head(...).contiguous().
+    # Raw capacity is conservative; typed view never changes numerical dtype.
+    source = tensor[:, :, index:index + 1, :]
+    if source.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("Unsupported managed head operand dtype")
+    raw = scope.view(f"{role}_{index}")
+    nbytes = source.numel() * source.element_size()
+    if nbytes > raw.numel():
+        raise ValueError("Head operand exceeds declared scratch capacity")
+    output = raw[:nbytes].view(source.dtype).view(source.shape)
+    output.copy_(source)
+    return output
 
 
 @torch.no_grad()
@@ -237,13 +267,14 @@ def execute_native_forward(adapter, bindings, request, *, pipeline=False, comput
         step._compute_scopes.append(scope)
     try:
         with (nullcontext() if scope is None else scope):
-            if scope is not None and deepseek:
-                read, prepared, finish, dtype = prepare(
-                    adapter, hidden, request.commit, lengths,
-                    state_scratch=scope.view("read_state_bf16"),
-                )
-            else:
-                read, prepared, finish, dtype = prepare(adapter, hidden, request.commit, lengths)
+            options = {}
+            if scope is not None:
+                options["head_copy"] = lambda role, index, tensor: _copy_managed_head(
+                    scope, role, index, tensor)
+                if deepseek:
+                    options["state_scratch"] = lambda index: scope.view(f"cast_{index}")
+            read, prepared, finish, dtype = prepare(
+                adapter, hidden, request.commit, lengths, **options)
             if scope is not None:
                 if dtype != torch.bfloat16:
                     raise ValueError("Managed read assembly requires BF16 model output")
@@ -253,22 +284,39 @@ def execute_native_forward(adapter, bindings, request, *, pipeline=False, comput
                                     device=hidden.device, dtype=dtype)
 
             def consume(index, state):
+                if scope is not None:
+                    scope.advance(2 * index + 1)
                 reads[:, :, index:index + 1, :].copy_(read(index, state))
+
+            def prepare_scan(index):
+                if scope is not None:
+                    scope.advance(2 * index + 2)
+                return prepared(index)
 
             if writer is not None and pipeline:
                 writer.write_native_heads(
                     (descriptor.matrix_id for descriptor in descriptors),
-                    prepared, consume, stream=stream,
+                    prepare_scan, consume, stream=stream,
                 )
             else:
                 for index, descriptor in enumerate(descriptors):
                     def consume_one(state):
                         consume(index, state)
                     if writer is not None:
-                        writer.write_native_head(descriptor.matrix_id, prepared(index),
+                        # In lifetime mode, prepare the scan only after
+                        # the read is submitted on the owning stream.
+                        operand = (prepared(index) if scope is None else
+                                   lambda index=index: prepare_scan(index))
+                        writer.write_native_head(descriptor.matrix_id, operand,
                                                  stream=stream, read_callback=consume_one)
                     else:
                         _query_head(reader, descriptor.matrix_id, consume_one, stream)
+            if scope is not None:
+                scope.advance(2 * len(descriptors) + 1)
+                # All head submissions have drained. Release the closures
+                # retaining Q/K/WY operands before normalization (not a
+                # guarantee that PyTorch returns allocator cache to CUDA).
+                del read, prepared, consume, prepare_scan
             residual = finish(reads)
             if (residual.shape != (len(hidden), block.value_dim)
                     or residual.dtype != hidden.dtype or residual.device != hidden.device):
