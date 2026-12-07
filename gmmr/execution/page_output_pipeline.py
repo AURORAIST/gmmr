@@ -334,8 +334,8 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
     ``selector`` optionally chooses one Page coordinate from a bounded tuple
     of ready PageTilePlans before each launch. When ``coordinates`` is given,
     it restricts the legal set and the selector reorders only within that set.
-    The selector runs after prior
-    launches, so its read-only resource observation includes in-flight leases
+    The selector runs after prior launches, so its read-only resource observation
+    includes in-flight leases
     and output/workspace allocations. It must not allocate, pin, or submit work.
     Callbacks remain serial submissions on the compute stream. The call drains
     before returning; a failure poisons the entire transaction.
