@@ -198,17 +198,17 @@ t^* = argmin_{tinmathcal{E}}(C(tmid O),operatorname{readyIndex}(t))
 - FIFO 使用 LRU。
 - VABP 在当前 Ready Window 内优先选择已驻留 / 上传中的 PageVersion；若没有命中则选 Ready 顺序最靠前的候选。
 - 所有 Page 大小相同，忽略 Workspace、Scratch、对齐碎片和外部分配。
-- Pool 与 Residency 共同决定有效输入容量：
+- Pool 与 Residency 共同决定**Pipeline 满深度时的最大输入 Page 数**：
 
-[
-C_{mathrm{input}}=
-min(C_{mathrm{residency}},C_{mathrm{pool}}-
-D_{mathrm{pipeline}}cdot C_{mathrm{outputSlot}})
-]
+\[
+C_{\\mathrm{input,max}}=\\min(C_{\\mathrm{residency}}, C_{\\mathrm{pool}}-D_{\\mathrm{pipeline}}\\cdot C_{\\mathrm{outputSlot}})
+\]
 
 主场景为 Pool=4 Page、Residency=3 Page：
-- Pipeline Depth=1：有效输入容量 3 Page。
-- Pipeline Depth=2：有效输入容量 2 Page。
+- Pipeline Depth=1：满深度最大输入驻留 3 Page。
+- Pipeline Depth=2：满深度最大输入驻留 2 Page。
+
+这不是固定缓存容量。真实 Selector 每次观察当前在途 Flight 数量：双槽 Pipeline 只有一个 Flight 时，可能暂时看到第三个可回收 Page；启动下一个 Flight 前，候选可行性检查必须计算新增输出槽并模拟回收。更新后的 Trace Model 按当前活动输出槽动态计算，而不是把 Depth=2 永远固定成两页缓存。
 
 ### 4.2 Ready Window=8 的结果
 
