@@ -22,7 +22,7 @@ class TaskPrefixScore:
 
 
 class TaskWindowBlocked(ResourceBudgetExceeded):
-    """No candidate in the observed bounded task window can start."""
+    """No dependency-ready Task can start after a complete bounded-chunk scan."""
 
     def __init__(self, blocked_tasks, ready_count, *, scanned_count=None):
         self.blocked_tasks = tuple(blocked_tasks)
@@ -64,7 +64,10 @@ class LiveTaskReport:
 
 
 class LiveTaskScheduler:
-    """Select only dependency-ready tasks; never simulate a future commit."""
+    """Select dependency-ready Tasks; scan beyond a fully blocked window.
+
+    The scheduler remains sequential and never simulates a future Commit.
+    """
 
     def __init__(self, dependencies, score, *, window, observe):
         if type(window) is not int or window <= 0:
