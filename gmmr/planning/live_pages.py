@@ -14,7 +14,7 @@ from ..execution.compute_scope import DeviceComputeScope, ScratchLifetimePlan
 
 from ..execution.page_output_executor import _validate, execute_page_tile
 from .resource_availability import observe_resources
-from .ready_window import DeferredReadyWindow
+from ..execution.ready_window import DeferredReadyWindow
 from .tile_scratch import TileScratchAdmission, _page_upper, preflight_tile_scratch
 from .vabp import choose_ready
 
