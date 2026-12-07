@@ -133,6 +133,7 @@ def _report_summary(report):
         "pipeline_staging_bytes",
         "backpressure_drains",
         "deferred_scan_candidates",
+        "deferred_queue_peak",
         "depth",
         "pool_bytes",
         "staging_bytes",
