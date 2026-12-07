@@ -1,9 +1,15 @@
 import json
+import os
 import tempfile
+import traceback
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
+
+from gmmr.errors import DataUnavailable
 
 from gmmr_store import (
     INDEX_FORMAT,
@@ -300,12 +306,172 @@ class OwnershipAndCorruptionTest(StoreTestCase):
         with self.assertRaises(SnapshotCorrupt):
             TensorSnapshotStore(self.directory, spec=SPEC, metadata=self.tags)
 
+    def test_missing_backing_page_file_is_reported_as_corrupt(self):
+        # A snapshot can be listed in the index while its pages are gone (partial
+        # disk loss, manual cleanup). The read must surface as SnapshotCorrupt so
+        # callers can treat the store as a cache miss; leaking the runtime's
+        # DataUnavailable used to crash the MemT scheduler.
+        store = self.open_store()
+        store.put("lost-pages", payload())
+
+        class BrokenHandle:
+            def read(self, *, snapshot=None):
+                raise DataUnavailable("backing file missing")
+
+        with mock.patch.object(
+            store._runtime, "open_matrix", return_value=BrokenHandle()
+        ):
+            with self.assertRaises(SnapshotCorrupt) as caught:
+                store.get("lost-pages")
+        self.assertIsInstance(caught.exception.__cause__, DataUnavailable)
+
     def test_closed_store_rejects_operations(self):
         store = self.open_store()
         store.close()
         for call in (store.keys, lambda: store.get("x"), lambda: store.put("x", payload())):
             with self.assertRaises(Exception):
                 call()
+
+
+@contextmanager
+def _fsync_calls_by_caller():
+    """Count os.fsync calls grouped by the nearest named gmmr caller.
+
+    Delegates to the real os.fsync so durability is preserved (a reopened store
+    still reads the data back). Used to assert that one snapshot pays one data
+    fsync and one metadata fsync regardless of how many tensors it holds.
+    """
+    real_fsync = os.fsync
+    counts: dict[str, int] = {}
+
+    def counting(fd):
+        try:
+            for frame in reversed(traceback.extract_stack()[:-1]):
+                if frame.name in ("seal_pack", "append"):
+                    counts[frame.name] = counts.get(frame.name, 0) + 1
+                    break
+        finally:
+            return real_fsync(fd)
+
+    os.fsync = counting
+    try:
+        yield counts
+    finally:
+        os.fsync = real_fsync
+
+
+class BatchCommitTest(StoreTestCase):
+    def test_one_pack_and_one_journal_per_snapshot_regardless_of_tensor_count(self):
+        store = self.open_store(spec=None)
+        one = {"a": np.arange(16, dtype=np.float32).reshape(4, 4)}
+        two = {
+            "a": np.arange(16, dtype=np.float32).reshape(4, 4),
+            "b": np.arange(9, dtype=np.float32).reshape(3, 3),
+        }
+        # Warm the store: the first snapshot pays one-off journal/pack creation.
+        store.put("warmup", one)
+
+        with _fsync_calls_by_caller() as counts_one:
+            store.put("one", one)
+        with _fsync_calls_by_caller() as counts_two:
+            store.put("two", two)
+
+        # Batching: the data pack is sealed once and the journal is appended
+        # once per snapshot, even when the snapshot holds several tensors.
+        self.assertEqual(counts_one.get("seal_pack"), 1)
+        self.assertEqual(counts_one.get("append"), 1)
+        self.assertEqual(counts_two.get("seal_pack"), 1)
+        self.assertEqual(counts_two.get("append"), 1)
+
+        # Round-trip both snapshots from the same store.
+        np.testing.assert_array_equal(store.get("one").tensors["a"], one["a"])
+        np.testing.assert_array_equal(store.get("two").tensors["a"], two["a"])
+        np.testing.assert_array_equal(store.get("two").tensors["b"], two["b"])
+
+    def test_batched_snapshot_survives_runtime_restart(self):
+        store = self.open_store(spec=None)
+        tensors = {
+            "a": np.random.RandomState(0).randn(4, 4).astype(np.float32),
+            "b": np.random.RandomState(1).randn(3, 2).astype(np.float32),
+        }
+        store.put("batched", tensors, metadata={"kind": "memory"})
+        store.close()
+
+        reopened = self.open_store(spec=None)
+        snapshot = reopened.get("batched")
+        self.assertEqual(snapshot.metadata, {"kind": "memory"})
+        for name, expected in tensors.items():
+            np.testing.assert_array_equal(snapshot.tensors[name], expected)
+
+
+class BatchDeleteTest(StoreTestCase):
+    def test_overwrite_fsync_count_is_constant_in_tensor_count(self):
+        store = self.open_store(spec=None)
+        one = {"a": np.arange(16, dtype=np.float32).reshape(4, 4)}
+        two = {
+            "a": np.arange(16, dtype=np.float32).reshape(4, 4),
+            "b": np.arange(9, dtype=np.float32).reshape(3, 3),
+        }
+        # Publish both keys first; this warms the journal and pack files so the
+        # measured overwrites pay only the steady-state cost.
+        store.put("k1", one)
+        store.put("k2", two)
+
+        with _fsync_calls_by_caller() as counts_one:
+            store.put("k1", one, overwrite=True)
+        with _fsync_calls_by_caller() as counts_two:
+            store.put("k2", two, overwrite=True)
+
+        # Create path: one seal_pack + one journal append. Delete path: one
+        # journal append for the delete decision (group + all member roots) and
+        # one for the GC drop -- both independent of how many tensors the
+        # superseded snapshot held.
+        self.assertEqual(counts_one.get("seal_pack"), 1)
+        self.assertEqual(counts_two.get("seal_pack"), 1)
+        self.assertEqual(counts_one.get("append"), 3)
+        self.assertEqual(counts_two.get("append"), 3)
+
+        # The superseded groups were reclaimed; only the live objects remain.
+        self.assertEqual(self.object_count(store), 3)
+        np.testing.assert_array_equal(store.get("k1").tensors["a"], one["a"])
+        np.testing.assert_array_equal(store.get("k2").tensors["a"], two["a"])
+        np.testing.assert_array_equal(store.get("k2").tensors["b"], two["b"])
+
+    def test_overwrite_survives_restart_and_reclaims_old_group_on_disk(self):
+        store = self.open_store(spec=None)
+        tensors = {
+            "a": np.random.RandomState(0).randn(4, 4).astype(np.float32),
+            "b": np.random.RandomState(1).randn(3, 2).astype(np.float32),
+        }
+        store.put("k", tensors)
+        store.put(
+            "k",
+            {name: arr + 1 for name, arr in tensors.items()},
+            overwrite=True,
+            metadata={"epoch": "2"},
+        )
+        store.close()
+
+        reopened = self.open_store(spec=None)
+        snapshot = reopened.get("k")
+        self.assertEqual(snapshot.metadata, {"epoch": "2"})
+        for name, expected in tensors.items():
+            np.testing.assert_array_equal(snapshot.tensors[name], expected + 1)
+        # Recovery replayed the batched delete: the old group's objects are
+        # gone from disk, leaving only the two live matrices.
+        self.assertEqual(self.object_count(reopened), 2)
+
+    def test_delete_reclaims_group_in_one_pass(self):
+        store = self.open_store()
+        store.put("doomed", payload(2))
+        with _fsync_calls_by_caller() as counts:
+            store.delete("doomed")
+        # No new data is written; the delete decision and the GC drop are one
+        # journal append each, regardless of tensor count.
+        self.assertEqual(counts.get("seal_pack", 0), 0)
+        self.assertEqual(counts.get("append", 0), 2)
+        self.assertEqual(store.keys(), [])
+        self.assertEqual(self.object_count(store), 0)
 
 
 if __name__ == "__main__":

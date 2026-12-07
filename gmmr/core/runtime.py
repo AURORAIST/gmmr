@@ -9,9 +9,9 @@ import numpy as np
 
 from .descriptor import MatrixDescriptor
 from ..errors import (
-    DataCorruption, GroupBoundObjectError, ObjectNotFound, PageVersionNotFound,
-    RuntimeCloseError, RuntimeClosed, SnapshotClosed, SnapshotObjectMismatch,
-    StorageFailure, TransactionConflict,
+    DataCorruption, GroupBoundObjectError, GroupNotFound, ObjectNotFound,
+    PageVersionNotFound, RuntimeCloseError, RuntimeClosed, SnapshotClosed,
+    SnapshotObjectMismatch, StorageFailure, TransactionConflict,
 )
 from .metadata import Manifest, PageKey, PageMap, PageVersion, SegmentVersion
 from ..storage.metadata_store import (
@@ -508,6 +508,29 @@ class Runtime:
         with self._metadata_lock:
             return self._create_matrix_locked(descriptor, initial_data)
 
+    def create_grouped_matrices(self, items):
+        """Create several matrices and bind them into one group in one commit.
+
+        ``items`` is an iterable of ``(MatrixDescriptor, initial_data)`` pairs.
+        Every Page shares one pack and one journal append, so an N-tensor
+        snapshot pays one data fsync and one metadata fsync instead of one per
+        matrix plus one for the group. Returns ``(handles, group_id)``.
+        """
+        items = list(items)
+        if not items:
+            raise ValueError("create_grouped_matrices requires at least one matrix")
+        if self.budget is None:
+            with self._execution_lock:
+                handles = [
+                    self.create_matrix(descriptor, data) for descriptor, data in items
+                ]
+                group_id = self.begin_group(handles).group_id
+            return handles, group_id
+        from .managed import create_grouped_matrices as _create_grouped_matrices
+
+        with self._execution_lock:
+            return _create_grouped_matrices(self, items)
+
     def map(self, operation, *sources, destination=None, output_descriptor=None,
             execution="auto", tile_shape=None):
         """Apply an operation with bounded resources and one atomic publication."""
@@ -759,6 +782,58 @@ class Runtime:
                 self.object_store.delete(object_id)
             if handle is not None:
                 handle.close()
+            return self.collect_garbage()
+
+    def delete_group_and_objects(self, group_id, object_ids):
+        """Delete one group and its member matrices in a single commit.
+
+        One journal append records the group removal and every object root
+        deletion together, then one GC pass reclaims whatever became
+        unreachable. This replaces ``GroupHandle.delete()`` followed by one
+        ``delete_matrix()`` call per tensor: an N-tensor overwrite pays one
+        delete fsync and one reclamation fsync instead of one per object plus
+        one per GC pass.
+
+        ``group_id`` may be ``None`` to delete only the listed objects. The
+        crash-safety contract matches :meth:`delete_matrix` and
+        :meth:`GroupHandle.delete`: the deletion decision is journaled before
+        any in-memory mutation, so a failed append leaves the live Runtime
+        unchanged. A missing group or object raises ``GroupNotFound`` /
+        ``ObjectNotFound`` without touching state; callers that tolerate
+        partially-absent targets (rollback paths) catch those themselves.
+        """
+        object_ids = tuple(dict.fromkeys(object_ids))
+        with self._metadata_lock:
+            self._ensure_open()
+            # Resolve the group and validate every object before anything is
+            # journaled, so a missing target is a no-op failure: nothing durable
+            # is written and the live state is untouched.
+            group_record = None
+            if group_id is not None:
+                group_record = self.group_store.get(group_id)
+            for object_id in object_ids:
+                self.object_store.get(object_id)
+
+            if self._durability is not None:
+                self._durability.record(
+                    self.disk_store,
+                    roots=tuple((object_id, None) for object_id in object_ids),
+                    deleted_group_ids=(group_id,) if group_id is not None else (),
+                    fsync_data=False,
+                )
+            # The decision is durable: mutate memory. Delete the group first so
+            # its members are unbound before their object records are removed,
+            # mirroring GroupHandle.delete() -> delete_matrix() ordering.
+            if group_id is not None:
+                self.group_store.delete(group_id)
+                for member_id in group_record.members:
+                    try:
+                        self.object_store.bind_group(member_id, None)
+                    except ObjectNotFound:
+                        # Already-deleted members need no unbinding.
+                        continue
+            for object_id in object_ids:
+                self.object_store.delete(object_id)
             return self.collect_garbage()
 
     def open_matrix(self, object_id: str):

@@ -89,6 +89,275 @@ def create_matrix(runtime, descriptor, initial_data, chunks):
         raise
 
 
+def create_grouped_matrices(runtime, items):
+    """Create several matrices and bind them into one group in a single commit.
+
+    ``items`` is an iterable of ``(MatrixDescriptor, initial_data)`` pairs. The
+    whole set is published atomically: every candidate Page is appended to one
+    shared pack, the pack is sealed and fsynced once, and a single journal
+    append names every Page, Segment, Manifest, the member roots and the group.
+    A snapshot with N tensors therefore pays one data fsync and one metadata
+    fsync instead of one per matrix plus one for ``begin_group``.
+
+    The durability protocol mirrors :func:`create_matrix` and
+    :meth:`Runtime.begin_group`: payloads are durable before the journal names
+    them, and the visibility roots switch only after the journal append is
+    durable. Returns ``(handles, group_id)``.
+    """
+    from uuid import uuid4
+
+    from ..storage.metadata_store import GroupRecord, ObjectRecord
+    from .metadata import Manifest, PageMap, PageVersion, SegmentVersion
+
+    normalized = []
+    for entry in items:
+        descriptor, initial_data = entry
+        if not isinstance(descriptor, MatrixDescriptor):
+            raise TypeError("each item requires an explicit MatrixDescriptor")
+        array = None if initial_data is None else np.asarray(initial_data)
+        if np.dtype(descriptor.dtype).kind not in "biufc":
+            raise TypeError("the managed runtime requires a primitive numeric dtype")
+        if array is not None and array.shape != descriptor.shape:
+            raise ValueError("initial data shape does not match MatrixDescriptor")
+        if 3 * _page_bytes(descriptor) > host_window(runtime):
+            raise ResourceBudgetExceeded(
+                "one logical Page does not fit the Host assembly window"
+            )
+        normalized.append((descriptor, array))
+    if not normalized:
+        raise ValueError("create_grouped_matrices requires at least one matrix")
+
+    total_logical = sum(descriptor.logical_nbytes for descriptor, _ in normalized)
+    check_storage_room(runtime, total_logical)
+    check_metadata_room(
+        runtime, 2 * sum(descriptor.page_count for descriptor, _ in normalized) + 4
+    )
+
+    with runtime._execution_lock, runtime._metadata_lock:
+        runtime._ensure_open()
+        # 1. Empty unpublished shells; a failure here unwinds cleanly.
+        handles = []
+        shells = []  # (handle, object_id, segment_id, descriptor, array)
+        try:
+            for descriptor, array in normalized:
+                handle = runtime.create_empty_matrix(descriptor)
+                object_id = handle.object_id
+                manifest_id = runtime._unpublished_roots[object_id]
+                manifest = runtime.manifest_store.get_manifest(manifest_id)
+                segment = runtime.manifest_store.get_segment(
+                    manifest.segment_version_id
+                )
+                shells.append(
+                    (handle, object_id, segment.segment_id, descriptor, array)
+                )
+                handles.append(handle)
+        except BaseException:
+            for handle in handles:
+                _discard_shell(runtime, handle)
+            raise
+
+        # 2. Stream every candidate Page into one shared pack, then seal it.
+        pack = runtime.disk_store.new_pack()
+        page_versions = []  # (PageVersion, PackExtent) in append order
+        page_entries = {}  # object_id -> list[(PageKey, page_version_id)]
+        pending_page_ids = []
+        try:
+            for handle, object_id, segment_id, descriptor, array in shells:
+                entries = []
+                for info in PageResolver.enumerate_pages(
+                    object_id, segment_id, descriptor
+                ):
+                    region = info.valid_region
+                    slices = tuple(
+                        slice(start, stop)
+                        for start, stop in zip(region.starts, region.stops)
+                    )
+                    payload = (
+                        np.zeros(region.shape, dtype=np.dtype(descriptor.dtype))
+                        if array is None
+                        else np.array(array[slices], copy=True, order="C")
+                    )
+                    extent = runtime.disk_store.append_to_pack(pack, payload)
+                    page_version = PageVersion(
+                        page_version_id=f"page-version-{uuid4().hex}",
+                        page_key=info.page_key,
+                        content_generation=0,
+                        valid_region=region,
+                        dtype=descriptor.dtype,
+                        content_checksum=extent.checksum,
+                    )
+                    runtime.lifecycle.register_page_version(
+                        page_version.page_version_id, pending=True
+                    )
+                    pending_page_ids.append(page_version.page_version_id)
+                    runtime.page_version_store.put(page_version)
+                    page_versions.append((page_version, extent))
+                    entries.append((info.page_key, page_version.page_version_id))
+                page_entries[object_id] = entries
+            runtime.disk_store.seal_pack(pack)
+            for page_version, extent in page_versions:
+                runtime.disk_store.adopt_extent(page_version, extent)
+        except BaseException:
+            _rollback_candidates(
+                runtime,
+                pending_page_ids,
+                shells,
+                pack=pack,
+            )
+            raise
+
+        # 3. Build the Segment + Manifest for every object and the group record.
+        created_segments = []
+        created_manifests = []
+        roots = []
+        members = {}
+        group_id = None
+        try:
+            for handle, object_id, segment_id, descriptor, array in shells:
+                segment_version = SegmentVersion(
+                    segment_version_id=f"segment-version-{uuid4().hex}",
+                    shape=descriptor.shape,
+                    layout_epoch=descriptor.layout.layout_epoch,
+                    page_map=PageMap(tuple(page_entries[object_id])),
+                    segment_id=segment_id,
+                    descriptor=descriptor,
+                )
+                runtime.manifest_store.put_segment(segment_version)
+                created_segments.append(segment_version.segment_version_id)
+                manifest = Manifest(
+                    manifest_id=f"manifest-{uuid4().hex}",
+                    object_id=object_id,
+                    generation=1,
+                    parent_manifest_id=runtime._unpublished_roots[object_id],
+                    segment_version_id=segment_version.segment_version_id,
+                )
+                runtime.manifest_store.put_manifest(manifest)
+                created_manifests.append(manifest.manifest_id)
+                roots.append((object_id, manifest.manifest_id))
+                members[object_id] = manifest.manifest_id
+            group_id = f"group-{uuid4().hex}"
+            group_record = GroupRecord(
+                group_id=group_id,
+                generation=0,
+                parent_group_id=None,
+                members=members,
+            )
+            runtime.group_store.put(group_record)
+        except BaseException:
+            _rollback_metadata(
+                runtime, created_segments, created_manifests, group_id
+            )
+            _rollback_candidates(
+                runtime, pending_page_ids, shells, pack=pack
+            )
+            raise
+
+        # 4. One durable journal append covers every Page, root and the group.
+        published = False
+        try:
+            if runtime._durability is not None:
+                runtime._durability.record(
+                    runtime.disk_store,
+                    pages=[pv for pv, _ in page_versions],
+                    segments=[
+                        runtime.manifest_store.get_segment(sid)
+                        for sid in created_segments
+                    ],
+                    manifests=[
+                        runtime.manifest_store.get_manifest(mid)
+                        for mid in created_manifests
+                    ],
+                    roots=tuple(roots),
+                    groups=(group_record,),
+                )
+            # 5. Switch the in-memory visibility roots, then bind the group.
+            for object_id, manifest_id in roots:
+                runtime.object_store.create(ObjectRecord(object_id, manifest_id))
+                runtime._unpublished_roots.pop(object_id, None)
+            for object_id, _ in roots:
+                runtime.object_store.bind_group(object_id, group_id)
+            published = True
+        except BaseException:
+            if runtime._durability is not None and runtime._durability.crashed:
+                # The journal tail is unknown: keep the candidate data so a
+                # reopen can recover what is actually durable.
+                for page_version_id in pending_page_ids:
+                    try:
+                        runtime.lifecycle.release_pending(page_version_id)
+                    except RuntimeError:
+                        pass
+                raise
+            if published:
+                # Roots already switched: leave the committed state in place.
+                raise
+            _rollback_metadata(
+                runtime, created_segments, created_manifests, group_id
+            )
+            _rollback_candidates(
+                runtime,
+                pending_page_ids,
+                shells,
+                pack=pack,
+            )
+            raise
+
+        for page_version_id in pending_page_ids:
+            runtime.lifecycle.release_pending(page_version_id)
+        return handles, group_id
+
+
+def _discard_shell(runtime, handle) -> None:
+    """Remove an unpublished empty matrix shell created by create_empty_matrix."""
+    object_id = handle.object_id
+    manifest_id = runtime._unpublished_roots.pop(object_id, None)
+    if manifest_id is not None:
+        try:
+            manifest = runtime.manifest_store.get_manifest(manifest_id)
+        except Exception:
+            manifest = None
+        if manifest is not None:
+            runtime.manifest_store.delete_manifest(manifest.manifest_id)
+            runtime.manifest_store.delete_segment(manifest.segment_version_id)
+    handle.close()
+
+
+def _rollback_candidates(runtime, pending_page_ids, shells, *, pack):
+    """Delete candidate Pages, extents and shells that never reached the journal."""
+    for page_version_id in reversed(pending_page_ids):
+        try:
+            runtime.page_store.discard_page_version(page_version_id)
+        except Exception:
+            pass
+        try:
+            runtime.page_version_store.delete(page_version_id)
+        except Exception:
+            pass
+        try:
+            runtime.lifecycle.forget_unpublished(page_version_id)
+        except Exception:
+            pass
+    if pack is not None:
+        try:
+            runtime.disk_store.release_pack(pack)
+        except Exception:
+            pass
+    for handle in shells:
+        _discard_shell(runtime, handle)
+
+
+def _rollback_metadata(runtime, segment_ids, manifest_ids, group_id):
+    """Drop Segment/Manifest/Group records built before the journal append."""
+    for manifest_id in manifest_ids:
+        runtime.manifest_store.delete_manifest(manifest_id)
+    for segment_id in segment_ids:
+        runtime.manifest_store.delete_segment(segment_id)
+    if group_id is not None:
+        try:
+            runtime.group_store.delete(group_id)
+        except Exception:
+            pass
+
+
 def _descriptors(runtime, sources, destination, output):
     if not sources:
         raise ValueError("at least one source matrix is required")

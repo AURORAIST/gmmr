@@ -382,22 +382,28 @@ class TensorSnapshotStore:
             objects: dict[str, str] = {}
             group_id = None
             try:
-                for name in sorted(prepared):
-                    data = prepared[name]
-                    descriptor = MatrixDescriptor(
-                        dtype=data.dtype.name,
-                        shape=data.shape,
-                        page_shape=self._page_for(name, data.shape),
-                        layout=LayoutDescriptor(
-                            layout_id="snapshot-c-order",
-                            axis_order=tuple(range(data.ndim)),
-                        ),
-                    )
-                    handle = self._runtime.create_matrix(descriptor, data)
-                    handles.append(handle)
-                    objects[name] = handle.object_id
-                if handles:
-                    group_id = self._runtime.begin_group(handles).group_id
+                if prepared:
+                    # Create every tensor and the group in one commit: all
+                    # pages share one pack and one journal append, so a
+                    # snapshot pays one data fsync and one metadata fsync
+                    # instead of one per tensor plus one for the group.
+                    names = sorted(prepared)
+                    items = []
+                    for name in names:
+                        data = prepared[name]
+                        descriptor = MatrixDescriptor(
+                            dtype=data.dtype.name,
+                            shape=data.shape,
+                            page_shape=self._page_for(name, data.shape),
+                            layout=LayoutDescriptor(
+                                layout_id="snapshot-c-order",
+                                axis_order=tuple(range(data.ndim)),
+                            ),
+                        )
+                        items.append((descriptor, data))
+                    handles, group_id = self._runtime.create_grouped_matrices(items)
+                    for name, handle in zip(names, handles):
+                        objects[name] = handle.object_id
             except BaseException:
                 self._release(group_id, objects, strict=False)
                 raise
@@ -465,7 +471,12 @@ class TensorSnapshotStore:
             raise SnapshotCorrupt(
                 f"snapshot {key!r} tensor {name!r} references missing object {object_id}"
             ) from exc
-        array = handle.read(snapshot=member)
+        try:
+            array = handle.read(snapshot=member)
+        except Exception as exc:
+            raise SnapshotCorrupt(
+                f"snapshot {key!r} tensor {name!r} backing data is unavailable"
+            ) from exc
         if np.issubdtype(array.dtype, np.floating) and not np.isfinite(array).all():
             raise SnapshotCorrupt(f"snapshot {key!r} tensor {name!r} contains non-finite values")
         if self._spec is not None and name in self._spec:
@@ -524,12 +535,18 @@ class TensorSnapshotStore:
     # -- internals --------------------------------------------------------- #
 
     def _release(self, group_id, objects, *, strict: bool) -> None:
-        """Delete a group and its member matrices; rollbacks never mask errors."""
+        """Delete a group and its member matrices in one commit.
+
+        All deletions share one journal append and one GC pass, so an overwrite
+        pays a constant reclamation cost regardless of tensor count. Rollbacks
+        (``strict=False``) swallow a missing group/object because a
+        partially-failed create may have left nothing to release.
+        """
+        object_ids = list((objects or {}).values())
+        if group_id is None and not object_ids:
+            return
         try:
-            if group_id is not None:
-                self._runtime.open_group(group_id).delete()
-            for object_id in (objects or {}).values():
-                self._runtime.delete_matrix(object_id)
+            self._runtime.delete_group_and_objects(group_id, object_ids)
         except Exception:
             if strict:
                 raise
