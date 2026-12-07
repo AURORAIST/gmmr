@@ -331,7 +331,9 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
     """Stage a full plan or selected Pages with at most two in flight.
 
     ``selector`` optionally chooses one Page coordinate from a bounded tuple
-    of ready PageTilePlans before each launch. The selector runs after prior
+    of ready PageTilePlans before each launch. When ``coordinates`` is given,
+    it restricts the legal set and the selector reorders only within that set.
+    The selector runs after prior
     launches, so its read-only resource observation includes in-flight leases
     and output/workspace allocations. It must not allocate, pin, or submit work.
     Callbacks remain serial submissions on the compute stream. The call drains
@@ -344,8 +346,8 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
     _validate(tx, plan)
     if not callable(kernel):
         raise TypeError("kernel must be callable")
-    if selector is not None and coordinates is not None:
-        raise ValueError("coordinates and selector are mutually exclusive")
+    # Coordinates define the legal output set; the selector may reorder
+    # only within that declared subset.
     if selector is not None and not callable(selector):
         raise TypeError("selector must be callable")
     if type(ready_window) is not int or ready_window <= 0:
@@ -370,7 +372,7 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
                     if len(pipeline.pending) >= admission.depth:
                         pipeline.finalize_oldest()
             else:
-                source = iter(plan.iter_tiles())
+                source = iter(_tiles(plan, coords))
                 ready = list(islice(source, ready_window))
                 backpressure_drains = 0
                 while ready:
