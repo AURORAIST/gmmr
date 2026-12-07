@@ -3,8 +3,8 @@
 ## Branch baseline
 
 - GMMR: `AURORAIST/gmmr`, unified branch `research/r4.2-prep-a`, dependency code commit
-  `b87044bbab75280c723b52596cbf0ea1013b94e5`.
-- Unified GMMR Prep-A code baseline: `b87044bbab75280c723b52596cbf0ea1013b94e5` (later commits on the branch update documentation only).
+  `8e45b584ed37a63af179348424bc648b4e3b3b5b`.
+- Unified GMMR Prep-A code baseline: `8e45b584ed37a63af179348424bc648b4e3b3b5b` (later commits on the branch update documentation only).
 - Original R4.1 provenance: branch `research/r4-memt-vabp-r35`, commit
   `76a91f86d990af3dbdc1a35cea1f6e2a5ef3d3e9`; this branch diverged from the
   latest R3.5 line and is not the current dependency pin.
@@ -17,7 +17,7 @@ Install the unified GMMR R4.2 Prep-A branch before importing the MemT integratio
 git clone https://github.com/AURORAIST/gmmr.git
 cd gmmr
 git fetch origin research/r4.2-prep-a
-git checkout b87044bbab75280c723b52596cbf0ea1013b94e5
+git checkout 8e45b584ed37a63af179348424bc648b4e3b3b5b
 pip install -e .
 ```
 
