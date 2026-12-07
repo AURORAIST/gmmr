@@ -72,12 +72,14 @@ def kv_path(directory, session, rank):
 def _supported(cache, kvcache):
     """Whether this deployment's KV rows can round-trip through host memory."""
     # A paged allocator addresses whole pages; the session contract here is one
-    # index per token.
+    # index per token. Hybrid GDN pools (Qwen3.5 dense/MoE) keep full-attention
+    # and mamba storage separately and have no flat ``layer_num``, so this
+    # tile-level copy cannot address them; those sessions restore memory only.
     return (
         cache.page_size == 1
         and kvcache is not None
         and kvcache.dtype in _SAVEABLE
-        and kvcache.layer_num > 0
+        and getattr(kvcache, "layer_num", 0) > 0
     )
 
 
