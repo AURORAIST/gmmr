@@ -1,0 +1,92 @@
+"""R3.1 live PageVersion-aware selection over independent semantic output Pages.
+
+This is a bounded ready-window scheduler for an existing bound transaction,
+not a new executor or allocator. Only policies whose output Pages are
+independent and whose callback is order-independent may opt in.
+"""
+
+from dataclasses import dataclass
+from itertools import islice
+from time import perf_counter
+
+from ..execution.page_output_executor import _validate, execute_page_tile
+from .vabp import choose_ready
+
+
+@dataclass(frozen=True)
+class LivePageReport:
+    completed_tiles: int
+    candidate_count: int
+    max_ready_tiles: int
+    estimated_missing_input_bytes: int
+    observed_upload_bytes: int
+    observed_upload_count: int
+    observed_evictions: int
+    selection_seconds: float
+
+
+def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None):
+    """Stage independent output Pages with a bounded, live ready window.
+
+    No output publication. Caller owns snapshots and transaction; callback
+    order must be unobservable except for its independent destination Page.
+    No layer/head reordering of adapters with fixed scratch phases.
+    """
+    _validate(tx, plan)
+    if type(ready_window) is not int or ready_window <= 0:
+        raise ValueError("ready_window must be a positive integer")
+    if not callable(kernel):
+        raise TypeError("kernel must be callable")
+    rt = tx.runtime
+    manager = rt.device_residency
+    with rt._execution_lock:
+        _validate(tx, plan)
+        try:
+            # Full feasibility check before staging any output. The real
+            # DevicePool still enforces its capacity on every allocation.
+            plan.preflight()
+            before = manager.stats()
+            pending = iter(enumerate(plan.iter_tiles()))
+            ready = list(islice(pending, ready_window))
+            completed = candidates = maximum = predicted = 0
+            seconds = 0.0
+            while ready:
+                started = perf_counter()
+                # Query real VALID replicas, not simulated LRU state.
+                # Cache queries only for this ready window to bound metadata.
+                resident = {}
+
+                def cost(item):
+                    _, tile = item
+                    missing = 0
+                    for page in tile.input_pages:
+                        version = page.page_version_id
+                        if version not in resident:
+                            resident[version] = manager.get_replica(version) is not None
+                        if not resident[version]:
+                            missing += page.byte_length
+                    return missing
+
+                selected, missing = choose_ready(
+                    ready, cost=cost, tie_break=lambda item: item[0])
+                seconds += perf_counter() - started
+                candidates += len(ready)
+                maximum = max(maximum, len(ready))
+                predicted += missing
+                # Reuse serial R2 execution; leases, fencing, allocation,
+                # staging, and failure ownership remain in that executor.
+                execute_page_tile(tx, plan, selected[1].coordinate, kernel, stream=stream)
+                completed += 1
+                ready.remove(selected)
+                ready.extend(islice(pending, 1))
+            after = manager.stats()
+            return LivePageReport(
+                completed, candidates, maximum, predicted,
+                after.upload_bytes - before.upload_bytes,
+                after.upload_count - before.upload_count,
+                after.eviction_count - before.eviction_count,
+                seconds,
+            )
+        except BaseException:
+            tx._device_candidate_failed = True
+            raise

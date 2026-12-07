@@ -8,6 +8,20 @@ from time import perf_counter
 from .task import BatchSpec
 
 
+def choose_ready(ready, *, cost, tie_break):
+    """Deterministic greedy selection shared by offline and live planners."""
+    scored = []
+    for item in ready:
+        value = cost(item)
+        if type(value) is not int or value < 0:
+            raise ValueError("planner cost callback must return a non-negative integer")
+        scored.append((value, tie_break(item), item))
+    if not scored:
+        raise ValueError("No ready candidates")
+    value, _, chosen = min(scored, key=lambda entry: entry[:2])
+    return chosen, value
+
+
 @dataclass(frozen=True)
 class PlanReport:
     order: tuple[str, ...]
@@ -79,13 +93,11 @@ class VABPPlanner:
                 blocked = sorted(set(tasks) - completed)
                 raise ValueError(f"dependency cycle detected among tasks: {blocked}")
             candidates += len(ready)
-            scored = []
-            for task_id in ready:
-                cost = self._cost(tasks[task_id], frozenset(completed))
-                if not isinstance(cost, int) or isinstance(cost, bool) or cost < 0:
-                    raise ValueError("planner cost callback must return a non-negative integer")
-                scored.append((cost, task_id))
-            cost, chosen = min(scored)
+            chosen, cost = choose_ready(
+                ready,
+                cost=lambda task_id: self._cost(tasks[task_id], frozenset(completed)),
+                tie_break=lambda task_id: task_id,
+            )
             estimated += cost
             order.append(chosen)
             completed.add(chosen)
