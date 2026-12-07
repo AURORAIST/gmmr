@@ -6,6 +6,7 @@ the native scheduler. Published state is never a writer's destination: a commit
 writes its final state back into its transaction's private candidate slot.
 """
 
+import time
 from dataclasses import dataclass, field
 
 from memt_sglang.protocol import (
@@ -43,6 +44,7 @@ class WorkerSessions:
         self.latest = {}
         self.memory_read = {}
         self.has_memory = {}
+        self.last_accessed = {}
 
     def create(self, session, source=None, *, memory_read=True):
         if session in self.pool.sessions:
@@ -52,6 +54,7 @@ class WorkerSessions:
         self.has_memory[session] = (
             self.has_memory[source] if source is not None else False
         )
+        self.last_accessed[session] = time.monotonic()
 
     def require(self, session):
         if session not in self.pool.sessions:
@@ -63,6 +66,35 @@ class WorkerSessions:
         return any(
             record.request.session == session for record in self.requests.values()
         )
+
+    def _is_evictable(self, session):
+        """True iff a session is idle (no active request, no open transaction)."""
+        return (
+            session not in self.transactions
+            and not self.has_active_request(session)
+        )
+
+    def least_recently_used(self, *, exclude=None):
+        """Return the evictable session whose last access is oldest.
+
+        ``exclude`` is an optional iterable of session IDs that must not be
+        picked even if they are idle. Returns ``None`` when every session is
+        busy or already excluded.
+        """
+        blocked = set(exclude or ())
+        candidates = [
+            (self.last_accessed.get(session, 0.0), session)
+            for session in self.pool.sessions
+            if session not in blocked and self._is_evictable(session)
+        ]
+        if not candidates:
+            return None
+        candidates.sort()
+        return candidates[0][1]
+
+    def access(self, session):
+        """Mark ``session`` as touched right now; used by control handlers."""
+        self.last_accessed[session] = time.monotonic()
 
     def set_memory_read(self, session, enabled):
         self.require(session)

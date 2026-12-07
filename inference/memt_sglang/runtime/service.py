@@ -43,6 +43,7 @@ class Session:
     active_internal: str | None = None
     last_query: str | None = None
     cancelled_query: str | None = None
+    last_accessed: float = 0.0
 
 
 class SessionService:
@@ -173,6 +174,23 @@ class SessionService:
                 | "recover"
             ):
                 state = self._state(session)
+                state.last_accessed = self.clock()
+            case "evict":
+                # Evict may target an unknown session (race with a concurrent
+                # close); let the worker decide whether the session is idle
+                # and still in its pool. Route to the last known rank (or 0
+                # if the session is unknown to the service too).
+                state = self._owned(session, None, recovery=False) if session in self.sessions else Session(rank=0)
+                state.last_accessed = self.clock()
+                return await self._call(state, "evict", session=session)
+            case "list_snapshots":
+                # Probes the rank for on-disk snapshots without requiring the
+                # caller session to be registered yet; use rank 0 (single-rank
+                # deployments) or rank 1 if the create flow routed there.
+                target_rank = payload.get("rank", 0)
+                state = Session(rank=target_rank)
+                state.last_accessed = self.clock()
+                return await self.channel().call(target_rank, "list_snapshots", session=session)
             case _:
                 raise ValueError("Unknown control action")
         ttl = payload.get("ttl", DEFAULT_LEASE_SECONDS)
@@ -228,30 +246,27 @@ class SessionService:
         source_state = (
             self._owned(source, payload.get("source_lease")) if source else None
         )
-        counts = [
-            sum(session_state.rank == rank for session_state in self.sessions.values())
-            for rank in range(self.dp_size)
-        ]
-        candidates = [
-            rank for rank, count in enumerate(counts) if count < self.max_sessions
-        ]
-        if source_state:
-            candidates = (
-                [source_state.rank]
-                if counts[source_state.rank] < self.max_sessions
-                else []
-            )
-        if not candidates:
-            raise CapacityError("Session capacity exhausted")
         retain_kv = payload.get("retain_kv", False)
         validate_boolean(retain_kv, "retain_kv")
         memory_read = payload.get("memory_read", True)
         validate_boolean(memory_read, "memory_read")
+
+        # Worker-side create auto-evicts idle sessions when the rank is full,
+        # so the service does not need to pre-count ranks here. We always
+        # prefer the source's rank if there is one; otherwise we round-robin
+        # to distribute load across ranks. Capacity failures bubble up as
+        # CapacityError when every session on the target rank is busy.
+        if source_state is not None:
+            rank = source_state.rank
+        else:
+            rank = len(self.sessions) % self.dp_size
+
         state = Session(
-            min(candidates, key=lambda rank: (counts[rank], rank)),
+            rank,
             busy=True,
             retain_kv=retain_kv,
             memory_read=memory_read,
+            last_accessed=self.clock(),
         )
         self.sessions[session] = state
         if source_state:
@@ -265,6 +280,17 @@ class SessionService:
                 retain_kv=retain_kv,
                 memory_read=memory_read,
             )
+            # Auto-restore from a prior on-disk snapshot if present.
+            listing = await self.channel().call(rank, "list_snapshots", session=session)
+            if session in listing.get("snapshot_ids", ()):
+                await self.channel().call(
+                    rank,
+                    "import",
+                    session=session,
+                    file=session,
+                    encoding=self.memory_encoding,
+                )
+                result = {**result, "restored": True}
             return {"session": session, "epoch": self.epoch, **result}
         except (SessionError, ValueError):
             del self.sessions[session]

@@ -3,6 +3,7 @@
 import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 
 import torch
@@ -10,25 +11,139 @@ import torch
 from memt_sglang.protocol import SNAPSHOT_FORMAT
 from memt_sglang.runtime.config import MAX_SNAPSHOT_NAME_LENGTH
 
+# Optional GMMR backend: when enabled the per-rank GMMR store is the primary
+# copy and the shared .safetensors file becomes an interchange artifact, written
+# only when explicitly requested. Imported lazily so a file-only deployment does
+# not need gmmr_store installed.
+_GMMR_DIRECTORY = "gmmr"
+_SUPPORTED_BACKENDS = ("file", "gmmr")
+_STORES = {}
+_STORES_LOCK = threading.RLock()
 
-def snapshot_path(directory, name):
-    if (
-        not directory
-        or not isinstance(name, str)
-        or not re.fullmatch(
-            rf"[A-Za-z0-9_.-]{{1,{MAX_SNAPSHOT_NAME_LENGTH}}}\.safetensors", name
-        )
-        or name.startswith(".")
-    ):
+
+def _import_gmmr():
+    from gmmr_store import SnapshotConflict, SnapshotNotFound, StoreError
+    from gmmr_store.adapters.memt import MemtSnapshotStore
+
+    return MemtSnapshotStore, SnapshotNotFound, SnapshotConflict, StoreError
+
+
+def _layer_shapes(pool):
+    return {layer: tuple(data.shape[1:]) for layer, data in pool.storage.items()}
+
+
+def _pool_layers_as_numpy(pool, slot):
+    return {
+        layer: data[slot].detach().cpu().numpy()
+        for layer, data in pool.storage.items()
+    }
+
+
+def _apply_layers(pool, slot, layers):
+    for layer, storage in pool.storage.items():
+        if layers:
+            storage[slot].copy_(torch.from_numpy(layers[layer]))
+        else:
+            storage[slot].zero_()
+
+
+def _gmmr_root(directory, rank):
+    return Path(directory).resolve() / _GMMR_DIRECTORY / f"rank-{rank}"
+
+
+def _get_store(pool, directory, identity, rank):
+    key = (str(Path(directory).resolve()), rank)
+    store = _STORES.get(key)
+    if store is not None:
+        return store
+    with _STORES_LOCK:
+        store = _STORES.get(key)
+        if store is None:
+            MemtSnapshotStore, _, _, StoreError = _import_gmmr()
+            try:
+                store = MemtSnapshotStore(
+                    _gmmr_root(directory, rank),
+                    identity,
+                    _layer_shapes(pool),
+                    device="cpu",
+                )
+            except StoreError:
+                # A directory pinned to another identity/model/encoding must fail
+                # closed, matching the file backend's identity check.
+                raise ValueError(
+                    "Snapshot model/encoding/format identity mismatch"
+                )
+            _STORES[key] = store
+    return store
+
+
+def close_stores():
+    """Close every cached GMMR store and drop the cache."""
+    with _STORES_LOCK:
+        for store in _STORES.values():
+            store.close()
+        _STORES.clear()
+
+
+def list_snapshots(pool, directory, *, identity=None, backend="file", rank=0):
+    """Return every snapshot_id currently present on disk for this rank.
+
+    With ``backend="gmmr"`` the authoritative list comes from the GMMR store;
+    with ``backend="file"`` we scan the shared directory for ``.safetensors``
+    files. Identity is required for the GMMR path (needed to construct the
+    store); the file path only needs the directory.
+    """
+    if backend == "gmmr":
+        if identity is None:
+            raise ValueError("GMMR listing requires the snapshot identity")
+        store = _get_store(pool, directory, identity, rank)
+        return list(store.names())
+    # file backend: every .safetensors file in the configured directory is a
+    # snapshot key. The snapshot helper enforces the safe filename pattern, so
+    # there is no need to re-validate here.
+    root = Path(directory).resolve()
+    if not root.is_dir():
+        return []
+    return sorted(
+        name[: -len(".safetensors")]
+        for name in os.listdir(root)
+        if name.endswith(".safetensors")
+    )
+
+
+def _backfill(store, snapshot_id, pool, slot, has_memory):
+    _, _, _, StoreError = _import_gmmr()
+    layers = _pool_layers_as_numpy(pool, slot) if has_memory else {}
+    try:
+        store.save(snapshot_id, layers, has_memory=has_memory)
+    except StoreError:
+        # Importing an external snapshot must still succeed if the local store
+        # cannot take a copy; the read itself already happened.
+        pass
+
+
+def snapshot_path(directory, name, *, suffix_required=True):
+    """Resolve a snapshot name to an absolute ``Path`` inside ``directory``.
+
+    ``suffix_required=True`` (default, file backend) enforces the safe
+    ``.safetensors`` suffix to match MemT's convention. When
+    ``suffix_required=False`` (GMMR backend), any safe filename is accepted;
+    the call site will handle its own persistence.
+    """
+    if not directory or not isinstance(name, str):
+        raise ValueError("Snapshot requires a configured directory and a name")
+    pattern = (
+        rf"[A-Za-z0-9_.-]{{1,{MAX_SNAPSHOT_NAME_LENGTH}}}\.safetensors"
+        if suffix_required
+        else rf"[A-Za-z0-9_.-]{{1,{MAX_SNAPSHOT_NAME_LENGTH}}}"
+    )
+    if not re.fullmatch(pattern, name) or name.startswith("."):
         raise ValueError(
-            "Snapshot requires a configured directory and a simple .safetensors name"
+            "Snapshot requires a configured directory and a simple filename"
         )
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    target = root / name
-    if target.is_symlink():
-        raise ValueError("Snapshot target must not be a symlink")
-    return target
+    return root / name
 
 
 def save_memory(pool, slot, path, *, identity, overwrite=False, has_memory=True):
@@ -104,25 +219,91 @@ def load_memory(pool, slot, path, *, identity):
 
 
 def save_snapshot(
-    pool, slot, snapshot_id, *, directory, identity, overwrite=False, has_memory=True
+    pool,
+    slot,
+    snapshot_id,
+    *,
+    directory,
+    identity,
+    backend="file",
+    overwrite=False,
+    has_memory=True,
+    rank=0,
+    export_file=False,
 ):
-    """Persist published memory with one shared snapshot ID."""
-    path = snapshot_path(directory, snapshot_id)
-    result = save_memory(
-        pool,
-        slot,
-        path,
-        identity=identity,
-        overwrite=overwrite,
-        has_memory=has_memory,
+    """Persist published memory with one shared snapshot ID.
+
+    ``backend="file"`` (the default) writes only the shared ``.safetensors``
+    file. ``backend="gmmr"`` makes the per-rank GMMR store at
+    ``<directory>/gmmr/rank-<rank>/`` the primary copy and writes no file unless
+    ``export_file`` is set, in which case the file is an interchange artifact
+    for other systems and versions rather than runtime storage.
+    """
+    if backend not in _SUPPORTED_BACKENDS:
+        raise ValueError(f"Unknown snapshot backend {backend!r}")
+    path = snapshot_path(
+        directory, snapshot_id, suffix_required=(backend == "file" or export_file)
     )
-    return {"snapshot_id": snapshot_id, **result}
+    if backend == "file" or export_file:
+        save_memory(
+            pool,
+            slot,
+            path,
+            identity=identity,
+            overwrite=overwrite,
+            has_memory=has_memory,
+        )
+    if backend == "gmmr":
+        store = _get_store(pool, directory, identity, rank)
+        _, _, SnapshotConflict, _ = _import_gmmr()
+        layers = _pool_layers_as_numpy(pool, slot) if has_memory else {}
+        try:
+            store.save(
+                snapshot_id, layers, has_memory=has_memory, overwrite=overwrite
+            )
+        except SnapshotConflict as error:
+            # One conflict type across backends, so the control channel reports an
+            # existing snapshot the same way as an existing file.
+            raise FileExistsError(str(error)) from error
+    return {
+        "snapshot_id": snapshot_id,
+        "file": path.name,
+        "format": SNAPSHOT_FORMAT,
+        "has_memory": has_memory,
+    }
 
 
-def load_snapshot(pool, slot, snapshot_id, *, directory, identity):
-    """Resolve a storage key and validate before changing the candidate state."""
-    path = snapshot_path(directory, snapshot_id)
-    has_memory = load_memory(pool, slot, path, identity=identity)
+def load_snapshot(
+    pool, slot, snapshot_id, *, directory, identity, backend="file", rank=0
+):
+    """Resolve a storage key and validate before changing the candidate state.
+
+    With ``backend="gmmr"`` the local rank's GMMR store is the primary copy. If
+    it has no entry for the key, the shared ``.safetensors`` file is read as an
+    import path (snapshots produced by another system or before this backend)
+    and the result is copied into this rank's store.
+    """
+    if backend not in _SUPPORTED_BACKENDS:
+        raise ValueError(f"Unknown snapshot backend {backend!r}")
+    if backend == "gmmr":
+        store = _get_store(pool, directory, identity, rank)
+        _, _, _, StoreError = _import_gmmr()
+        try:
+            layers = store.load(snapshot_id)
+        except StoreError:
+            # A missing or corrupt per-rank copy is a cache miss: fall back to
+            # the shared file instead of failing the read.
+            layers = None
+        if layers is not None:
+            _apply_layers(pool, slot, layers)
+            has_memory = bool(layers)
+        else:
+            path = snapshot_path(directory, snapshot_id)
+            has_memory = load_memory(pool, slot, path, identity=identity)
+            _backfill(store, snapshot_id, pool, slot, has_memory)
+    else:
+        path = snapshot_path(directory, snapshot_id)
+        has_memory = load_memory(pool, slot, path, identity=identity)
     return {
         "snapshot_id": snapshot_id,
         "file": snapshot_id,

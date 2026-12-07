@@ -18,7 +18,7 @@ from memt_sglang.protocol import (
 )
 from memt_sglang.runtime.config import control_timeout_seconds
 from memt_sglang.runtime.kv import close_kv, kv_status, open_kv, reset_kv
-from memt_sglang.runtime.snapshots import load_snapshot, save_snapshot
+from memt_sglang.runtime.snapshots import load_snapshot, save_snapshot, list_snapshots
 
 PREFIX = "memt-control-v1:"
 
@@ -73,6 +73,10 @@ class WorkerControl:
         self.sessions = self.runtime.worker_sessions
 
     def dispatch(self, envelope):
+        # Every control action counts as one touch; refresh LRU before dispatch.
+        session = envelope.get("session")
+        if session is not None:
+            self.sessions.access(session)
         handlers = {
             "create": "_create",
             "begin": "_begin",
@@ -87,6 +91,8 @@ class WorkerControl:
             "close": "_close",
             "export": "_export",
             "import": "_import",
+            "evict": "_evict",
+            "list_snapshots": "_list_snapshots",
         }
         action = envelope["action"]
         if action not in handlers:
@@ -96,7 +102,7 @@ class WorkerControl:
             return result
         if action == "close":
             return {"status": "closed"}
-        session = envelope["session"]
+        session = envelope.get("session")
         return {
             **self.sessions.status(session),
             "memory_read": self.sessions.memory_read[session],
@@ -104,11 +110,21 @@ class WorkerControl:
 
     def _create(self, envelope):
         session = envelope["session"]
-        self.sessions.create(
-            session,
-            envelope.get("source"),
-            memory_read=envelope.get("memory_read", True),
-        )
+        source = envelope.get("source")
+        memory_read = envelope.get("memory_read", True)
+        # Retry loop: Worker handles its own capacity limits by evicting the
+        # LRU idle session to free a slot. ``session`` must never collide with
+        # ``victim``, which ``least_recently_used`` enforces implicitly by only
+        # returning sessions that are already present in ``pool.sessions``.
+        for attempt in range(3):
+            try:
+                self.sessions.create(session, source, memory_read=memory_read)
+                break
+            except CapacityError:
+                victim = self.sessions.least_recently_used()
+                if victim is None:
+                    raise
+                self._evict_idle(victim)
         if envelope.get("retain_kv"):
             try:
                 open_kv(self.scheduler, session)
@@ -116,6 +132,31 @@ class WorkerControl:
                 self.sessions.reset(session, close=True)
                 raise
             self.runtime.kv_sessions.add(session)
+
+    def _evict_idle(self, victim):
+        """Persist one idle session and release its slot.
+
+        Caller guarantees ``victim`` is idle (no active request, no open
+        transaction), so we can safely export its memory without a request
+        fence. Only rank 0 writes the snapshot; other ranks just close.
+        """
+        has_memory = self.sessions.has_memory.get(victim, False)
+        options = self._snapshot_options()
+        if self.scheduler.ps.attn_tp_rank == 0:
+            slot = self.sessions.pool.sessions[victim]
+            save_snapshot(
+                self.sessions.pool,
+                slot,
+                victim,
+                overwrite=True,
+                has_memory=has_memory,
+                **options,
+            )
+        if victim in self.runtime.kv_sessions:
+            close_kv(self.scheduler, victim)
+            self.runtime.kv_sessions.remove(victim)
+        self.sessions.reset(victim, close=True)
+        self.sessions.last_accessed.pop(victim, None)
 
     def _begin(self, envelope):
         session = envelope["session"]
@@ -221,26 +262,42 @@ class WorkerControl:
             raise SessionError("Snapshot requires no active request")
         return slot
 
-    @staticmethod
-    def _snapshot_options(envelope):
-        if envelope["encoding"] != os.environ["MEMT_MEMORY_ENCODING"]:
-            raise ValueError("Snapshot codec does not match the server's HF identity")
-        return {
+    def _snapshot_options(self, envelope=None):
+        """Shared snapshot options; envelope may be omitted for handlers that
+        don't need the client-supplied fields (e.g. ``list_snapshots``)."""
+        options = {
             "directory": os.environ.get("MEMT_STATE_DIRECTORY"),
-            "identity": os.environ["MEMT_HF_SNAPSHOT_IDENTITY"],
+            "identity": os.environ.get("MEMT_HF_SNAPSHOT_IDENTITY"),
+            "backend": os.environ.get("MEMT_STATE_BACKEND", "file"),
+            "rank": int(self.scheduler.ps.attn_tp_rank),
         }
+        if envelope is not None:
+            encoding = envelope.get("encoding")
+            server_encoding = os.environ.get("MEMT_MEMORY_ENCODING")
+            if encoding is not None and server_encoding is not None:
+                if encoding != server_encoding:
+                    raise ValueError(
+                        "Snapshot codec does not match the server's HF identity"
+                    )
+        return options
 
     def _import(self, envelope):
-        slot = self._snapshot_slot(envelope, require_transaction=True)
+        # require_transaction=False: auto-restore after create passes through
+        # without an explicit user transaction; _export uses the same pattern.
+        slot = self._snapshot_slot(envelope, require_transaction=False)
         result = load_snapshot(
             self.sessions.pool,
             slot,
             envelope["file"],
             **self._snapshot_options(envelope),
         )
-        self.sessions.transaction(
-            envelope["session"], envelope["transaction"]
-        ).has_memory = result["has_memory"]
+        transaction = envelope.get("transaction")
+        if transaction is not None:
+            self.sessions.transaction(
+                envelope["session"], transaction
+            ).has_memory = result["has_memory"]
+        else:
+            self.sessions.has_memory[envelope["session"]] = result["has_memory"]
         return result
 
     def _export(self, envelope):
@@ -260,6 +317,9 @@ class WorkerControl:
                     envelope.get("overwrite", False), "overwrite"
                 ),
                 has_memory=has_memory,
+                # With the GMMR backend the file is an interchange artifact, so it
+                # is produced only on request.
+                export_file=os.environ.get("MEMT_STATE_EXPORT_FILE", "0") == "1",
                 **self._snapshot_options(envelope),
             )
         return {
@@ -267,6 +327,67 @@ class WorkerControl:
             "file": envelope["file"],
             "format": SNAPSHOT_FORMAT,
             "has_memory": has_memory,
+        }
+
+    def _list_snapshots(self, envelope):
+        """Return every snapshot_id present on disk for this rank."""
+        options = self._snapshot_options()
+        return {
+            "snapshot_ids": list_snapshots(
+                self.sessions.pool,
+                options["directory"],
+                identity=options["identity"],
+                backend=options["backend"],
+                rank=options["rank"],
+            )
+        }
+
+    def _evict(self, envelope):
+        """Persist the least-recently-used idle session and free its slot.
+
+        The session argument is optional: if omitted we pick LRU, if supplied
+        we evict exactly that session (which must be idle). Eviction writes a
+        snapshot whose key equals the session id, overwriting any prior copy,
+        then closes the session so its slot becomes free. Returns the evicted
+        session id and whether it had memory to save.
+        """
+        victim = envelope.get("session")
+        if victim is not None:
+            self.sessions.require(victim)
+            if not self.sessions._is_evictable(victim):
+                raise SessionError(
+                    f"Cannot evict busy session {victim!r} (active request or open transaction)"
+                )
+        else:
+            victim = self.sessions.least_recently_used()
+            if victim is None:
+                raise CapacityError(
+                    "No idle session available to evict; all sessions are busy"
+                )
+        slot = self.sessions.pool.sessions[victim]
+        has_memory = self.sessions.has_memory.get(victim, False)
+        options = self._snapshot_options(envelope)
+        if self.scheduler.ps.attn_tp_rank == 0:
+            save_snapshot(
+                self.sessions.pool,
+                slot,
+                victim,
+                overwrite=True,
+                has_memory=has_memory,
+                export_file=os.environ.get("MEMT_STATE_EXPORT_FILE", "0") == "1",
+                **options,
+            )
+        # Export succeeded; now close the session to return its slot.
+        if victim in self.runtime.kv_sessions:
+            close_kv(self.scheduler, victim)
+            self.runtime.kv_sessions.remove(victim)
+        self.sessions.reset(victim, close=True)
+        # Drop the LRU record too so a future re-create starts fresh.
+        self.sessions.last_accessed.pop(victim, None)
+        return {
+            "evicted": victim,
+            "has_memory": has_memory,
+            "remaining": len(self.sessions.pool.sessions),
         }
 
 
