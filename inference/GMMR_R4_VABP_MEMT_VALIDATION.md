@@ -92,7 +92,8 @@ It runs a query and a commit, compares residual outputs and final per-Layer
 states, and records query/commit latency, commit H2D bytes/count, evictions,
 live scheduler reports, DevicePool capacity and CUDA allocator peaks. On the
 VABP arm it also injects a failure at the second Head launch, aborts the
-candidate, and verifies that every published Layer state remains unchanged.
+candidate, and verifies that the published slot, Manifest, content version
+and every Layer state remain unchanged.
 
 The harness creates a controlled warm-tail residency pattern before commit.
 This isolates the question R4 needs to answer: does PageVersion-aware
