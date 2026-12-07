@@ -50,7 +50,7 @@ jobs:
       - name: Coverage gate (fail_under = 85, see pyproject.toml)
         run: |
           python -m coverage run -m unittest discover -s tests -t .
-          python -m coverage report
+          python -m coverage report -m
 
   docs:
     runs-on: ubuntu-latest
