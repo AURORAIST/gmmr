@@ -186,6 +186,8 @@ class DeviceComputeScope:
             self.reserved_after_bytes = int(self._torch.cuda.memory_reserved(self._device))
             if self.reserved_after_bytes > self.external.reserved_limit_bytes:
                 raise ResourceBudgetExceeded("Observed CUDA allocator reservation exceeds declared limit")
+            if self.reserved_after_bytes - self.admission.reserved_before_bytes > self.external.incremental_bytes:
+                raise ResourceBudgetExceeded("Observed CUDA reservation growth exceeds declared increment")
 
     def close(self):
         if not self._active:
@@ -219,8 +221,13 @@ class DeviceComputeScope:
         if exc is None:
             try:
                 self.check_external()
-            finally:
-                self.close()
+            except BaseException as error:
+                try:
+                    self.close()
+                except BaseException as cleanup:
+                    error.add_note(f"Compute scope cleanup remains owned: {cleanup}")
+                raise
+            self.close()
         else:
             try:
                 self.close()
