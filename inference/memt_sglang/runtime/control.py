@@ -16,9 +16,15 @@ from memt_sglang.protocol import (
     UnknownSessionError,
     validate_boolean,
 )
-from memt_sglang.runtime.config import control_timeout_seconds
+from memt_sglang.runtime.config import control_timeout_seconds, snapshot_retention
 from memt_sglang.runtime.kv import close_kv, kv_status, open_kv, reset_kv
-from memt_sglang.runtime.snapshots import load_snapshot, save_snapshot, list_snapshots
+from memt_sglang.runtime.snapshots import (
+    list_snapshots,
+    load_snapshot,
+    prune_snapshots,
+    record_evicted,
+    save_snapshot,
+)
 
 PREFIX = "memt-control-v1:"
 
@@ -116,6 +122,7 @@ class WorkerControl:
         # LRU idle session to free a slot. ``session`` must never collide with
         # ``victim``, which ``least_recently_used`` enforces implicitly by only
         # returning sessions that are already present in ``pool.sessions``.
+        evicted = []
         for attempt in range(3):
             try:
                 self.sessions.create(session, source, memory_read=memory_read)
@@ -125,6 +132,7 @@ class WorkerControl:
                 if victim is None:
                     raise
                 self._evict_idle(victim)
+                evicted.append(victim)
         if envelope.get("retain_kv"):
             try:
                 open_kv(self.scheduler, session)
@@ -132,6 +140,14 @@ class WorkerControl:
                 self.sessions.reset(session, close=True)
                 raise
             self.runtime.kv_sessions.add(session)
+        # The service mirrors the worker's session table, so it needs the names
+        # that no longer exist here; otherwise re-creating an evicted id would
+        # collide with a stale entry on the service side.
+        return {
+            **self.sessions.status(session),
+            "memory_read": self.sessions.memory_read[session],
+            "evicted": evicted,
+        }
 
     def _evict_idle(self, victim):
         """Persist one idle session and release its slot.
@@ -152,11 +168,35 @@ class WorkerControl:
                 has_memory=has_memory,
                 **options,
             )
+            self._reclaim_snapshots(victim, options)
         if victim in self.runtime.kv_sessions:
             close_kv(self.scheduler, victim)
             self.runtime.kv_sessions.remove(victim)
         self.sessions.reset(victim, close=True)
         self.sessions.last_accessed.pop(victim, None)
+
+    def _reclaim_snapshots(self, victim, options):
+        """Record a freshly evicted snapshot and reclaim the oldest overflow.
+
+        Reclamation is a cache policy: the snapshot of ``victim`` is protected so
+        an eviction never deletes what it just wrote, and a failure here must not
+        turn a successful eviction into a failed create.
+        """
+        record_evicted(options["directory"], options["rank"], victim)
+        try:
+            prune_snapshots(
+                self.sessions.pool,
+                options["directory"],
+                identity=options["identity"],
+                backend=options["backend"],
+                rank=options["rank"],
+                keep=snapshot_retention(),
+                protect=(victim,),
+            )
+        except (ValueError, OSError):
+            # A misconfigured retention policy must not break eviction; the
+            # ledger still holds every id, so a later eviction can reclaim them.
+            pass
 
     def _begin(self, envelope):
         session = envelope["session"]
@@ -377,6 +417,7 @@ class WorkerControl:
                 export_file=os.environ.get("MEMT_STATE_EXPORT_FILE", "0") == "1",
                 **options,
             )
+            self._reclaim_snapshots(victim, options)
         # Export succeeded; now close the session to return its slot.
         if victim in self.runtime.kv_sessions:
             close_kv(self.scheduler, victim)

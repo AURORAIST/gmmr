@@ -1,5 +1,6 @@
 """Memory-only safetensors v1; atomic file replacement in a configured directory."""
 
+import json
 import os
 import re
 import tempfile
@@ -19,6 +20,7 @@ _GMMR_DIRECTORY = "gmmr"
 _SUPPORTED_BACKENDS = ("file", "gmmr")
 _STORES = {}
 _STORES_LOCK = threading.RLock()
+_LEDGER_LOCK = threading.RLock()
 
 
 def _import_gmmr():
@@ -83,6 +85,140 @@ def close_stores():
         for store in _STORES.values():
             store.close()
         _STORES.clear()
+
+
+def _ledger_path(directory, rank):
+    """Per-rank file listing auto-evicted snapshot ids oldest first.
+
+    Only snapshots written by a capacity eviction are recorded here, so
+    reclamation can never remove a snapshot a client created explicitly.
+    """
+    return Path(directory).resolve() / f".memt-evicted-rank-{rank}.json"
+
+
+def _read_ledger(path):
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    order = payload.get("order") if isinstance(payload, dict) else None
+    if not isinstance(order, list) or any(
+        not isinstance(item, str) for item in order
+    ):
+        return []
+    return order
+
+
+def _write_ledger(path, order):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps({"order": order}, indent=2), encoding="utf-8")
+    with open(temporary, "rb") as stream:
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def record_evicted(directory, rank, snapshot_id):
+    """Append ``snapshot_id`` to the per-rank reclamation ledger."""
+    path = _ledger_path(directory, rank)
+    with _LEDGER_LOCK:
+        order = [item for item in _read_ledger(path) if item != snapshot_id]
+        order.append(snapshot_id)
+        _write_ledger(path, order)
+
+
+def delete_snapshot(
+    pool, directory, snapshot_id, *, identity=None, backend="file", rank=0
+):
+    """Remove one snapshot; a missing entry is not an error."""
+    if backend == "gmmr":
+        if identity is None:
+            raise ValueError("GMMR deletion requires the snapshot identity")
+        store = _get_store(pool, directory, identity, rank)
+        _, SnapshotNotFound, _, _ = _import_gmmr()
+        try:
+            store.delete(snapshot_id)
+        except SnapshotNotFound:
+            pass
+        return
+    path = snapshot_path(directory, snapshot_id)
+    path.unlink(missing_ok=True)
+
+
+def _existing_keys(pool, directory, *, identity, backend, rank):
+    """Every stored key in the backend's own key namespace.
+
+    A file-backend key is the file name including the suffix, because that is
+    what ``save_snapshot`` receives; a GMMR key is the bare snapshot id.
+    """
+    if backend == "gmmr":
+        if identity is None:
+            raise ValueError("GMMR listing requires the snapshot identity")
+        return set(_get_store(pool, directory, identity, rank).names())
+    root = Path(directory).resolve()
+    if not root.is_dir():
+        return set()
+    return {name for name in os.listdir(root) if name.endswith(".safetensors")}
+
+
+def prune_snapshots(
+    pool,
+    directory,
+    *,
+    identity=None,
+    backend="file",
+    rank=0,
+    keep,
+    protect=(),
+):
+    """Reclaim the oldest auto-evicted snapshots until ``keep`` remain per rank.
+
+    Only ids present in the reclamation ledger are candidates, so an explicit
+    export stays untouched no matter how many evictions follow. ``keep == 0``
+    disables reclamation. ``protect`` names ids that must survive this pass;
+    the ledger keeps them, so a later eviction can still reclaim them.
+
+    Returns the ids removed, oldest first.
+    """
+    if keep <= 0:
+        return []
+    path = _ledger_path(directory, rank)
+    with _LEDGER_LOCK:
+        order = _read_ledger(path)
+        if not order:
+            return []
+        alive = _existing_keys(
+            pool, directory, identity=identity, backend=backend, rank=rank
+        )
+        present = [item for item in order if item in alive]
+        blocked = set(protect)
+        candidates = [item for item in present if item not in blocked]
+        excess = len(present) - keep
+        victims = candidates[: max(0, excess)]
+        if not victims and len(present) == len(order):
+            return []
+        removed = []
+        for snapshot_id in victims:
+            try:
+                delete_snapshot(
+                    pool,
+                    directory,
+                    snapshot_id,
+                    identity=identity,
+                    backend=backend,
+                    rank=rank,
+                )
+            except Exception:
+                # A failed reclaim must not fail the eviction that triggered it.
+                # The id stays in the ledger so the next eviction retries it.
+                continue
+            removed.append(snapshot_id)
+        dropped = set(removed)
+        surviving = [item for item in present if item not in dropped]
+        # Forgetting ids already gone from disk keeps the ledger from growing
+        # without bound after an out-of-band delete.
+        _write_ledger(path, surviving)
+    return removed
 
 
 def list_snapshots(pool, directory, *, identity=None, backend="file", rank=0):

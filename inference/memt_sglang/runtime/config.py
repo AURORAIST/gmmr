@@ -19,6 +19,9 @@ MAX_CONTROL_ARGUMENT_LENGTH = 512
 MAX_TRANSACTION_RECEIPTS = 1024
 # Snapshot file names: [A-Za-z0-9_.-]{1,MAX_SNAPSHOT_NAME_LENGTH}.safetensors.
 MAX_SNAPSHOT_NAME_LENGTH = 120
+# Auto-evicted snapshots kept per rank; older ones are reclaimed on the next
+# eviction. 0 keeps every snapshot and disables reclamation.
+SNAPSHOT_RETENTION = 1024
 # Largest single SSE event accepted from the native stream.
 MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024
 
@@ -31,6 +34,19 @@ def control_timeout_seconds():
     if not math.isfinite(value) or value <= 0:
         raise ValueError("MEMT_CONTROL_TIMEOUT_SECONDS must be finite and positive")
     return value
+
+
+def snapshot_retention():
+    """How many auto-evicted snapshots this rank keeps; 0 means unlimited."""
+    raw = os.environ.get("MEMT_SNAPSHOT_RETENTION", SNAPSHOT_RETENTION)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("MEMT_SNAPSHOT_RETENTION must be an integer") from None
+    if value < 0:
+        raise ValueError("MEMT_SNAPSHOT_RETENTION must not be negative")
+    return value
+
 
 
 @dataclass(frozen=True)

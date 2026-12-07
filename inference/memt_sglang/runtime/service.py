@@ -280,17 +280,33 @@ class SessionService:
                 retain_kv=retain_kv,
                 memory_read=memory_read,
             )
+            # Eviction happens inside the worker; mirror it here so a later
+            # create of the same id is not rejected as a duplicate.
+            for victim in result.pop("evicted", ()):
+                self.sessions.pop(victim, None)
             # Auto-restore from a prior on-disk snapshot if present.
             listing = await self.channel().call(rank, "list_snapshots", session=session)
             if session in listing.get("snapshot_ids", ()):
-                await self.channel().call(
-                    rank,
-                    "import",
-                    session=session,
-                    file=session,
-                    encoding=self.memory_encoding,
-                )
-                result = {**result, "restored": True}
+                try:
+                    await self.channel().call(
+                        rank,
+                        "import",
+                        session=session,
+                        file=session,
+                        encoding=self.memory_encoding,
+                    )
+                    result = {**result, "restored": True}
+                except (SessionError, ValueError):
+                    # Reclamation may retire the snapshot between the listing and
+                    # the import. Only that race falls back to a fresh session;
+                    # a snapshot still on disk means the import itself failed and
+                    # the error must surface.
+                    remaining = await self.channel().call(
+                        rank, "list_snapshots", session=session
+                    )
+                    if session in remaining.get("snapshot_ids", ()):
+                        raise
+                    result = {**result, "restored": False}
             return {"session": session, "epoch": self.epoch, **result}
         except (SessionError, ValueError):
             del self.sessions[session]
