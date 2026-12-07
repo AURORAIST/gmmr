@@ -136,6 +136,7 @@ def execute_live_page_pipeline(tx, plan, kernel, *, ready_window=8, scratch=None
     metrics, selection and execution. The underlying pipeline re-enters the
     same RLock while retaining ownership of streams, leases and Events.
     """
+    _validate(tx, plan)
     with tx.runtime._execution_lock:
         return _execute_live_page_pipeline_locked(
             tx, plan, kernel, ready_window=ready_window, scratch=scratch,
