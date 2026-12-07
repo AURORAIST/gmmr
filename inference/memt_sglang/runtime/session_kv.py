@@ -1,0 +1,301 @@
+"""Swap a streaming session's native KV rows out to host storage and back.
+
+A memory snapshot carries MemT's latent state only, so before this module an
+eviction dropped the session's KV cache and the next turn re-prefilled the
+whole conversation. Now the committed prefix travels with the memory snapshot.
+
+Capture runs *before* ``close_kv``: freeing a session returns its KV indices to
+the allocator, and the next allocation can write into them immediately, so the
+device-to-host copy is the last moment the rows still belong to this session.
+
+Storage is one file per rank (``kv/rank-<r>/<session>.kv``) for the committed
+prefix. Ranks own different KV shards, so they cannot share a file, and the
+name deliberately does not end in ``.safetensors`` so ``list_snapshots`` never
+reports KV as a memory snapshot. KV always uses the file path: the GMMR store's
+schema is fixed layer geometry, which a context-length-shaped KV tensor does
+not satisfy.
+"""
+
+import os
+import tempfile
+from pathlib import Path
+
+import torch
+
+from memt_sglang.runtime.config import MAX_SNAPSHOT_NAME_LENGTH, snapshot_retention
+from memt_sglang.runtime.kv import session_cache
+from memt_sglang.runtime.snapshots import defer_write, stage, staged
+
+KV_FORMAT = "memt-session-kv-v1"
+# Read and write both go through the pool's buffer accessors, which only hand
+# back the live tensor for these dtypes. FP8 KV is stored as uint8 and read
+# back dequantized into a temporary, so a writeback would be silently lost.
+_SAVEABLE = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _cache(scheduler):
+    """The streaming session cache, or ``None`` when KV is not retained.
+
+    Memory-only deployments (no ``--enable-streaming-session``) still evict, so
+    a missing cache is a normal state rather than an error here.
+    """
+    from memt_sglang.protocol import SessionError
+
+    try:
+        return session_cache(scheduler)
+    except SessionError:
+        return None
+
+
+def _kv_root(directory, rank):
+    return Path(directory).resolve() / "kv" / f"rank-{rank}"
+
+
+def kv_path(directory, session, rank):
+    """Absolute path of ``session``'s KV copy, or ``None`` when unusable."""
+    if not directory or not isinstance(session, str):
+        return None
+    if not session or len(session) > MAX_SNAPSHOT_NAME_LENGTH:
+        return None
+    if any(
+        character not in "._-" and not character.isalnum() for character in session
+    ):
+        return None
+    return _kv_root(directory, rank) / f"{session}.kv"
+
+
+def _supported(cache, kvcache):
+    """Whether this deployment's KV rows can round-trip through host memory."""
+    # A paged allocator addresses whole pages; the session contract here is one
+    # index per token.
+    return (
+        cache.page_size == 1
+        and kvcache is not None
+        and kvcache.dtype in _SAVEABLE
+        and kvcache.layer_num > 0
+    )
+
+
+def _layers(kvcache):
+    """Global ids of the layers this pool holds.
+
+    ``k_buffer`` is indexed by ``layer_id - start_layer`` and has exactly
+    ``layer_num`` entries, which end_layer does not always mirror: a pool can
+    hold only the effective layers of its span.
+    """
+    return range(kvcache.start_layer, kvcache.start_layer + kvcache.layer_num)
+
+
+def capture(cache, session):
+    """Copy this session's committed KV rows to host memory, or ``None``.
+
+    ``None`` means "nothing worth restoring": no slot, no KV, a SWA window whose
+    historical rows are already gone, or a pool this module cannot round-trip.
+    """
+    if cache is None:
+        return None
+    slot = cache.slots.get(session)
+    if slot is None or not slot.is_holding_kv:
+        return None
+    kvcache = cache.token_to_kv_pool_allocator.get_kvcache()
+    if not _supported(cache, kvcache):
+        return None
+    if getattr(slot.kv, "swa_evicted_seqlen", 0) > 0:
+        return None
+    # Only the committed prefix is guaranteed to hold this session's KV; the
+    # allocated tail belongs to decode or speculation that never finished.
+    length = min(slot.kv_committed_len, slot.kv.kv_allocated_len)
+    if length <= 0:
+        return None
+    indices = cache.req_to_token_pool.req_to_token[slot.req_pool_idx, :length].to(
+        torch.int64
+    )
+    layers = {}
+    for layer in _layers(kvcache):
+        key, value = kvcache.get_kv_buffer(layer)
+        layers[f"k.{layer}"] = key[indices].detach().to(device="cpu", copy=True)
+        layers[f"v.{layer}"] = value[indices].detach().to(device="cpu", copy=True)
+    return length, layers
+
+
+def _write(path, length, layers, *, identity):
+    from safetensors.torch import save_file
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    metadata = {"format": KV_FORMAT, "identity": identity, "tokens": str(length)}
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".memt-kv-")
+    os.close(descriptor)
+    try:
+        save_file(
+            {name: tensor.contiguous() for name, tensor in layers.items()},
+            temporary,
+            metadata=metadata,
+        )
+        with open(temporary, "rb") as stream:
+            os.fsync(stream.fileno())
+        # An eviction always owns the id it writes, so this copy replaces the
+        # previous generation of the same session instead of colliding with it.
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _read(path, *, identity):
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(path, framework="pt", device="cpu") as handle:
+            metadata = handle.metadata() or {}
+            names = set(handle.keys())
+            if (
+                metadata.get("format") != KV_FORMAT
+                or metadata.get("identity") != identity
+            ):
+                raise ValueError("Session KV identity mismatch")
+            layers = {name: handle.get_tensor(name) for name in names}
+        length = int(metadata.get("tokens", "0"))
+    except SafetensorError as error:
+        raise ValueError("Invalid session KV") from error
+    return length, layers
+
+
+def _prune(directory, rank, keep=None):
+    """Bound stored KV copies, oldest first; 0 keeps every copy."""
+    if keep is None:
+        keep = snapshot_retention()
+    if keep <= 0:
+        return
+    try:
+        stored = sorted(
+            _kv_root(directory, rank).glob("*.kv"),
+            key=lambda path: path.stat().st_mtime,
+        )
+    except OSError:
+        return
+    for path in stored[: max(0, len(stored) - keep)]:
+        path.unlink(missing_ok=True)
+
+
+def swap_out(scheduler, session, *, key, directory, identity, rank, wait=False):
+    """Store this session's KV for a later restore, or drop a stale copy.
+
+    ``key`` is the memory snapshot key, so the KV write shares one writer queue
+    slot with it and ``wait_snapshot(key)`` gates both before a restore.
+
+    ``wait=False`` keeps the fsync off the create path that evicts this
+    session; the host copy below is what makes that safe (see ``capture``).
+    """
+    path = kv_path(directory, session, rank)
+    if path is None:
+        return
+    cache = _cache(scheduler)
+    captured = capture(cache, session) if cache is not None else None
+    if captured is None:
+        # Evicting without a copy must also drop the previous one: the memory
+        # snapshot is about to be replaced, so a surviving KV copy would pair
+        # with the wrong memory on a restore.
+
+        def write():
+            path.unlink(missing_ok=True)
+
+    else:
+        length, layers = captured
+        # Host staging is the only prefetch that cannot fight capacity: a
+        # StatePool slot is a hard bound, so a resident restored session would
+        # be the next eviction victim.
+        stage(key, "kv", (length, layers))
+
+        def write():
+            _write(path, length, layers, identity=identity)
+            _prune(directory, rank)
+
+    if wait:
+        write()
+        return
+    defer_write(key, write)
+
+
+def _install_slot(cache, session, req_pool_idx, length):
+    from sglang.srt.managers.schedule_batch import ReqKvInfo
+    from sglang.srt.session.streaming_session import SessionSlot, _VirtualNode
+
+    cache.slots[session] = SessionSlot(
+        req_pool_idx=req_pool_idx,
+        kv_committed_len=length,
+        kv=ReqKvInfo(kv_allocated_len=length, swa_evicted_seqlen=0),
+        # ``_VirtualNode`` makes inc/dec_lock_ref no-ops, so a slot that never
+        # entered the radix tree leaves no lock behind and ``release_session``
+        # frees exactly the rows allocated here.
+        last_node=_VirtualNode(),
+        cache_protected_len=0,
+    )
+
+
+def _rows(kvcache, length, layers):
+    """Validate one stored copy against this deployment's KV geometry."""
+    for layer in _layers(kvcache):
+        key, value = kvcache.get_kv_buffer(layer)
+        for name, buffer in (("k", key), ("v", value)):
+            tensor = layers.get(f"{name}.{layer}")
+            if tensor is None or tensor.dtype != buffer.dtype:
+                return False
+            if tuple(tensor.shape) != (length, *buffer.shape[1:]):
+                return False
+    return True
+
+
+def restore(scheduler, session, *, key, directory, identity, rank):
+    """Rebuild ``session``'s KV slot from storage; ``True`` when it ran.
+
+    A refused restore is not an error: the session simply starts with an empty
+    KV, exactly like a session that was never evicted and never ran.
+    """
+    path = kv_path(directory, session, rank)
+    if path is None:
+        return False
+    cache = _cache(scheduler)
+    if cache is None:
+        return False
+    # A live slot is always newer than the stored copy; never overwrite it.
+    if session in cache.slots:
+        return False
+    kvcache = cache.token_to_kv_pool_allocator.get_kvcache()
+    if not _supported(cache, kvcache):
+        return False
+    entry = staged(key) or {}
+    payload = entry.get("kv")
+    if payload is None:
+        if not path.is_file():
+            return False
+        try:
+            payload = _read(path, identity=identity)
+        except (OSError, ValueError):
+            return False
+    length, layers = payload
+    if length <= 0 or length > cache.req_to_token_pool.max_context_len:
+        return False
+    if not _rows(kvcache, length, layers):
+        return False
+
+    allocator = cache.token_to_kv_pool_allocator
+    indices = allocator.alloc(length)
+    if indices is None:
+        return False
+    pool = cache.req_to_token_pool
+    if not pool.free_slots:
+        allocator.free(indices)
+        return False
+    req_pool_idx = pool.free_slots.pop(0)
+    try:
+        pool.req_generation[req_pool_idx] += 1
+        pool.req_to_token[req_pool_idx, :length] = indices
+        for layer in _layers(kvcache):
+            key_buffer, value_buffer = kvcache.get_kv_buffer(layer)
+            key_buffer[indices] = layers[f"k.{layer}"].to(key_buffer.device)
+            value_buffer[indices] = layers[f"v.{layer}"].to(value_buffer.device)
+        _install_slot(cache, session, req_pool_idx, length)
+    except BaseException:
+        allocator.free(indices)
+        pool.free_slots.append(req_pool_idx)
+        raise
+    return True

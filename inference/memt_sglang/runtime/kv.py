@@ -7,7 +7,8 @@ module does not enable radix sharing between different memory states.
 from memt_sglang.protocol import SessionError
 
 
-def _cache(scheduler):
+def session_cache(scheduler):
+    """The streaming session cache this deployment run on, or a hard error."""
     from sglang.srt.session.streaming_session import StreamingSession
 
     cache = scheduler.tree_cache
@@ -22,7 +23,7 @@ def _cache(scheduler):
 def open_kv(scheduler, session):
     from sglang.srt.managers.io_struct import OpenSessionReqInput
 
-    _cache(scheduler)
+    session_cache(scheduler)
     result = scheduler.session_controller.open(
         OpenSessionReqInput(
             session_id=session, capacity_of_str_len=0, streaming=True, timeout=None
@@ -36,7 +37,7 @@ def kv_status(scheduler, session):
     native = scheduler.session_controller.get(session)
     if native is None:
         raise SessionError("Native KV session expired")
-    slot = _cache(scheduler).slots.get(session)
+    slot = session_cache(scheduler).slots.get(session)
     return {
         "mode": "native_streaming_session",
         "inflight": native._inflight,

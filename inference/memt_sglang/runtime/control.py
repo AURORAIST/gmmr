@@ -18,6 +18,8 @@ from memt_sglang.protocol import (
 )
 from memt_sglang.runtime.config import control_timeout_seconds, eviction_policy
 from memt_sglang.runtime.kv import close_kv, kv_status, open_kv, reset_kv
+from memt_sglang.runtime.session_kv import restore as restore_session_kv
+from memt_sglang.runtime.session_kv import swap_out as swap_out_session_kv
 from memt_sglang.runtime.snapshots import (
     defer_snapshot,
     has_snapshot,
@@ -154,6 +156,13 @@ class WorkerControl:
         # snapshot was loaded. A source copy already carries memory, so it is
         # never overwritten by whatever this id left on disk.
         restored = source is None and self._restore_snapshot(session)
+        # KV restore runs after ``_restore_snapshot`` so its ``wait_snapshot``
+        # has already flushed the eviction write this copy is read from.
+        restored_kv = (
+            source is None
+            and session in self.runtime.kv_sessions
+            and self._restore_kv(session)
+        )
         # The service mirrors the worker's session table, so it needs the names
         # that no longer exist here; otherwise re-creating an evicted id would
         # collide with a stale entry on the service side.
@@ -162,7 +171,25 @@ class WorkerControl:
             "memory_read": self.sessions.memory_read[session],
             "evicted": evicted,
             "restored": restored,
+            "restored_kv": restored_kv,
         }
+
+    def _restore_kv(self, session):
+        """Rebuild this rank's KV for ``session`` from an evicted copy."""
+        options = self._snapshot_options()
+        try:
+            return restore_session_kv(
+                self.scheduler,
+                session,
+                key=snapshot_key(session, options["backend"]),
+                directory=options["directory"],
+                identity=options["identity"],
+                rank=options["rank"],
+            )
+        except (OSError, ValueError):
+            # A corrupt or vanished copy is a cache miss: the session was
+            # created successfully and simply starts without KV.
+            return False
 
     def _restore_snapshot(self, session):
         """Load this rank's snapshot for ``session`` if one exists."""
@@ -208,16 +235,28 @@ class WorkerControl:
         create of this id waits for the queued write before restoring.
         """
         has_memory = self.sessions.has_memory.get(victim, False)
+        options = self._snapshot_options()
+        key = snapshot_key(victim, options["backend"])
         if self.scheduler.ps.attn_tp_rank == 0:
-            options = self._snapshot_options()
             defer_snapshot(
                 self.sessions.pool,
                 self.sessions.pool.sessions[victim],
-                snapshot_key(victim, options["backend"]),
+                key,
                 overwrite=True,
                 has_memory=has_memory,
                 **options,
             )
+        # Every rank owns a KV shard, so every rank swaps its own copy out, and
+        # the capture has to happen before ``close_kv`` returns the indices to
+        # the allocator.
+        swap_out_session_kv(
+            self.scheduler,
+            victim,
+            key=key,
+            directory=options["directory"],
+            identity=options["identity"],
+            rank=options["rank"],
+        )
         if victim in self.runtime.kv_sessions:
             close_kv(self.scheduler, victim)
             self.runtime.kv_sessions.remove(victim)
@@ -465,7 +504,18 @@ class WorkerControl:
                 backend=options["backend"],
                 rank=options["rank"],
             )
-        # Export succeeded; now close the session to return its slot.
+        # Export succeeded; now close the session to return its slot. The KV
+        # copy is written inline because this call promises a durable copy and
+        # no create is waiting on the slot it frees.
+        swap_out_session_kv(
+            self.scheduler,
+            victim,
+            key=key,
+            directory=options["directory"],
+            identity=options["identity"],
+            rank=options["rank"],
+            wait=True,
+        )
         if victim in self.runtime.kv_sessions:
             close_kv(self.scheduler, victim)
             self.runtime.kv_sessions.remove(victim)

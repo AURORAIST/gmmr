@@ -28,6 +28,10 @@ EVICTION_POLICY = "cost"
 # Deferred snapshot writes queued behind the single writer thread. The bound is
 # backpressure: it keeps host copies from piling up if the disk falls behind.
 EVICTION_QUEUE_DEPTH = 64
+# Evicted sessions whose memory and KV stay in host memory so a restore skips
+# the disk round trip. 0 disables prefetch. The window is a count rather than a
+# byte budget because one session's state is fixed by the model geometry.
+PREFETCH_SESSIONS = 2
 # Largest single SSE event accepted from the native stream.
 MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024
 
@@ -51,6 +55,18 @@ def snapshot_retention():
         raise ValueError("MEMT_SNAPSHOT_RETENTION must be an integer") from None
     if value < 0:
         raise ValueError("MEMT_SNAPSHOT_RETENTION must not be negative")
+    return value
+
+
+def prefetch_sessions():
+    """How many evicted sessions this process keeps in host memory; 0 disables."""
+    raw = os.environ.get("MEMT_PREFETCH_SESSIONS", PREFETCH_SESSIONS)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("MEMT_PREFETCH_SESSIONS must be an integer") from None
+    if value < 0:
+        raise ValueError("MEMT_PREFETCH_SESSIONS must not be negative")
     return value
 
 

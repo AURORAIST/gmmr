@@ -7,6 +7,7 @@ import queue
 import re
 import tempfile
 import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import torch
@@ -15,6 +16,7 @@ from memt_sglang.protocol import SNAPSHOT_FORMAT
 from memt_sglang.runtime.config import (
     EVICTION_QUEUE_DEPTH,
     MAX_SNAPSHOT_NAME_LENGTH,
+    prefetch_sessions,
     snapshot_retention,
 )
 
@@ -69,9 +71,19 @@ def snapshot_key(session, backend="file"):
 
 
 def _apply_layers(pool, slot, layers):
+    """Apply a stored copy expressed as numpy, which is what GMMR hands back."""
     for layer, storage in pool.storage.items():
         if layers:
             storage[slot].copy_(torch.from_numpy(layers[layer]))
+        else:
+            storage[slot].zero_()
+
+
+def _apply_host_layers(pool, slot, layers):
+    """Apply a copy captured by ``defer_snapshot``, which is already a tensor."""
+    for layer, storage in pool.storage.items():
+        if layers:
+            storage[slot].copy_(layers[layer])
         else:
             storage[slot].zero_()
 
@@ -173,7 +185,12 @@ def delete_snapshot(
 
 
 def has_snapshot(pool, directory, snapshot_id, *, identity=None, backend="file", rank=0):
-    """True when this rank holds a snapshot for ``snapshot_id``."""
+    """True when this rank can restore ``snapshot_id``."""
+    entry = staged(snapshot_id)
+    if entry is not None and "memory" in entry:
+        # A staged copy is the authoritative one: it is newer than the file the
+        # writer is still producing, and it survives a failed write.
+        return True
     if backend == "gmmr":
         if identity is None:
             raise ValueError("GMMR lookup requires the snapshot identity")
@@ -491,6 +508,9 @@ def save_snapshot(
     # A queued eviction write of the same id would otherwise land after this
     # one and replace the newer state with an older copy.
     wait_snapshot(snapshot_id)
+    # This call establishes the authoritative copy, so a staged eviction copy
+    # must not shadow it on the next restore.
+    unstage(snapshot_id, "memory")
     return _write_snapshot(
         pool,
         _host_copy(pool, slot) if has_memory else {},
@@ -530,6 +550,9 @@ def defer_snapshot(
     Returns the completion event of the queued write.
     """
     layers = _host_copy(pool, slot) if has_memory else {}
+    # Stage before queueing: a create of this id may land while the write is
+    # still pending, and the host copy is complete either way.
+    stage(snapshot_id, "memory", layers)
 
     def write():
         _write_snapshot(
@@ -621,6 +644,60 @@ class _SnapshotWriter:
 
 _WRITER = _SnapshotWriter()
 
+# Evicted state kept in host memory, bounded by ``prefetch_sessions``.
+_STAGE = OrderedDict()
+_STAGE_LOCK = threading.RLock()
+
+
+def stage(snapshot_id, kind, payload):
+    """Keep an evicted payload in host memory for the next restore.
+
+    This is the prefetch: a session this process just evicted restores from
+    host memory instead of the state directory, so neither the fsync nor the
+    read is charged to the client. ``kind`` is ``"memory"`` or ``"kv"``.
+
+    A prefetcher that keeps whole sessions resident is impossible here -- a
+    StatePool slot is a hard capacity bound, so the restored session would be
+    the next eviction victim -- but the bytes have no such bound.
+    """
+    limit = prefetch_sessions()
+    if limit <= 0:
+        return
+    with _STAGE_LOCK:
+        entry = _STAGE.setdefault(snapshot_id, {})
+        entry[kind] = payload
+        _STAGE.move_to_end(snapshot_id)
+        while len(_STAGE) > limit:
+            _STAGE.popitem(last=False)
+
+
+def staged(snapshot_id):
+    """The staged payloads for ``snapshot_id``, or ``None``; touches the LRU."""
+    with _STAGE_LOCK:
+        entry = _STAGE.get(snapshot_id)
+        if entry is None:
+            return None
+        _STAGE.move_to_end(snapshot_id)
+        return dict(entry)
+
+
+def unstage(snapshot_id, kind=None):
+    """Forget staged state, because an authoritative copy is replacing it."""
+    with _STAGE_LOCK:
+        entry = _STAGE.get(snapshot_id)
+        if entry is None:
+            return
+        if kind is not None:
+            entry.pop(kind, None)
+            if entry:
+                return
+        _STAGE.pop(snapshot_id, None)
+
+
+def defer_write(snapshot_id, write):
+    """Queue ``write`` behind every other write for ``snapshot_id``."""
+    return _WRITER.submit(snapshot_id, write)
+
 
 def wait_snapshot(snapshot_id):
     """Block until every write queued for ``snapshot_id`` has finished."""
@@ -637,6 +714,18 @@ def load_snapshot(
     import path (snapshots produced by another system or before this backend)
     and the result is copied into this rank's store.
     """
+    entry = staged(snapshot_id)
+    if entry is not None and "memory" in entry:
+        # Prefetch hit: skip the storage backend entirely. The staged copy is
+        # the one the eviction captured, so it is never older than the file.
+        layers = entry["memory"]
+        _apply_host_layers(pool, slot, layers)
+        return {
+            "snapshot_id": snapshot_id,
+            "file": snapshot_id,
+            "format": SNAPSHOT_FORMAT,
+            "has_memory": bool(layers),
+        }
     if backend not in _SUPPORTED_BACKENDS:
         raise ValueError(f"Unknown snapshot backend {backend!r}")
     if backend == "gmmr":
