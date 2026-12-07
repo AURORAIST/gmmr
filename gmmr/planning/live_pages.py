@@ -128,8 +128,8 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
 
 
 
-def execute_live_page_pipeline(tx, plan, kernel, *, ready_window=8, scratch=None,
-                                scratch_admission=None):
+def execute_live_page_pipeline(tx, plan, kernel, *, coordinates=None, ready_window=8,
+                                scratch=None, scratch_admission=None):
     """Run live VABP selection inside the bounded two-slot Page pipeline.
 
     The wrapper owns the Runtime execution lock across admission, before/after
@@ -139,24 +139,27 @@ def execute_live_page_pipeline(tx, plan, kernel, *, ready_window=8, scratch=None
     _validate(tx, plan)
     with tx.runtime._execution_lock:
         return _execute_live_page_pipeline_locked(
-            tx, plan, kernel, ready_window=ready_window, scratch=scratch,
-            scratch_admission=scratch_admission,
+            tx, plan, kernel, coordinates=coordinates, ready_window=ready_window,
+            scratch=scratch, scratch_admission=scratch_admission,
         )
 
 
-def _execute_live_page_pipeline_locked(tx, plan, kernel, *, ready_window=8, scratch=None,
+def _execute_live_page_pipeline_locked(tx, plan, kernel, *, coordinates=None,
+                                       ready_window=8, scratch=None,
                                        scratch_admission=None):
-    """Run VABP's live Tile selection inside R2's bounded two-slot Page pipeline.
+    """Run live VABP selection inside R2's bounded two-slot Page pipeline.
 
-    The existing Page pipeline owns H2D/compute/D2H streams, pinned staging,
-    DeviceLease Events, output staging and failure cleanup. This wrapper only
-    chooses the next independent Tile from a bounded ready window. Its
-    observation is captured after previous launches, so in-flight allocations
-    and UPLOADING PageVersions participate in the next decision.
+    Optional coordinates restrict the legal output set (for example, one
+    MemT Layer's Head Pages). VABP chooses only within that subset and its
+    bounded ready window. The existing Page pipeline owns H2D/compute/D2H
+    streams, pinned staging, DeviceLease Events, output staging and failure
+    cleanup. Each observation is captured after previous launches, so
+    in-flight allocations and UPLOADING PageVersions participate.
     """
-    from ..execution.page_output_pipeline import execute_page_output_pipeline
+    from ..execution.page_output_pipeline import execute_page_output_pipeline, _coordinates
 
     _validate(tx, plan)
+    coords = _coordinates(coordinates)
     if type(ready_window) is not int or ready_window <= 0:
         raise ValueError("ready_window must be a positive integer")
     if not callable(kernel):
@@ -166,7 +169,7 @@ def _execute_live_page_pipeline_locked(tx, plan, kernel, *, ready_window=8, scra
     scratch_layout = None if scratch is None else ScratchLifetimePlan.build(
         scratch.specs, scratch.lifetimes, alignment=rt.device_pool.alignment)
     if scratch is not None and scratch_admission is None:
-        scratch_admission = preflight_tile_scratch(plan, scratch)
+        scratch_admission = preflight_tile_scratch(plan, scratch, coordinates=coords)
 
     before = manager.stats()
     state = {"completed": 0, "candidates": 0, "maximum": 0,
@@ -213,7 +216,8 @@ def _execute_live_page_pipeline_locked(tx, plan, kernel, *, ready_window=8, scra
 
     try:
         admission = execute_page_output_pipeline(
-            tx, plan, kernel, selector=select, ready_window=ready_window, scratch=scratch)
+            tx, plan, kernel, coordinates=coords, selector=select,
+            ready_window=ready_window, scratch=scratch)
         after = manager.stats()
         return LivePageReport(
             state["completed"], state["candidates"], state["maximum"], state["predicted"],
