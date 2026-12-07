@@ -121,10 +121,64 @@ class LiveTasksTests(unittest.TestCase):
                 handle.descriptor(snapshot), Identity(),
             )
             score = score_prefix(plan, FirstTwoBlocked(), tile_window=2)
-        self.assertEqual(score.tile_count, 2)
+        self.assertEqual(score.tile_count, 3)
         self.assertFalse(score.complete)
         self.assertEqual(len(score.obstructions), 2)
+        self.assertEqual(score.feasibility_scanned_tiles, 1)
         self.assertFalse(score.blocked)
+
+    def test_incomplete_prefix_scans_suffix_to_prove_whole_task_blocked(self):
+        class AllBlocked:
+            available_versions = frozenset()
+
+            def obstruction(self, tile, output_dtype, scratch_layout=None):
+                return "pool capacity"
+
+        handle = self.matrix()
+        with handle.snapshot() as snapshot:
+            plan = PageOutputPlan(
+                self.rt, (BoundSource(handle, snapshot),),
+                handle.descriptor(snapshot), Identity(),
+            )
+            score = score_prefix(plan, AllBlocked(), tile_window=2)
+
+        self.assertEqual(score.tile_count, 4)
+        self.assertTrue(score.complete)
+        self.assertEqual(score.blocked_tile_count, 4)
+        self.assertEqual(score.feasibility_scanned_tiles, 2)
+        self.assertTrue(score.blocked)
+
+    def test_scheduler_skips_task_proven_blocked_after_prefix_scan(self):
+        class AllBlocked:
+            available_versions = frozenset()
+
+            def obstruction(self, tile, output_dtype, scratch_layout=None):
+                return "pool capacity"
+
+        handle = self.matrix()
+        with handle.snapshot() as snapshot:
+            plan = PageOutputPlan(
+                self.rt, (BoundSource(handle, snapshot),),
+                handle.descriptor(snapshot), Identity(),
+            )
+            blocked_score = score_prefix(plan, AllBlocked(), tile_window=2)
+
+        feasible_score = TaskPrefixScore(8, 1, (), True)
+        scores = {
+            "a-large-blocked": blocked_score,
+            "b-feasible": feasible_score,
+        }
+        scheduler = LiveTaskScheduler(
+            {"a-large-blocked": frozenset(), "b-feasible": frozenset()},
+            lambda task_id, observation: (scores[task_id], (task_id,)),
+            window=1,
+            observe=lambda: "one-observation",
+        )
+        self.assertEqual(scheduler.select(set()), "b-feasible")
+        choice = scheduler.report().choices[0]
+        self.assertEqual(choice.scored_count, 2)
+        self.assertEqual(choice.deferred_scan_count, 1)
+        self.assertEqual(choice.feasibility_scanned_tiles, 2)
 
     def test_warm_task_then_new_ready_task_uses_actual_residency(self):
         cold, warm, x, y, z = (self.matrix() for _ in range(5))
