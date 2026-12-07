@@ -5,7 +5,7 @@ from unittest.mock import patch
 from gmmr import ResourceBudget, Runtime
 from gmmr.errors import ResourceBudgetExceeded, RuntimeCloseError
 from gmmr.execution.compute_scope import (
-    DeviceComputeScope, ExternalCudaEnvelope, ScratchLifetime, ScratchSpec,
+    DeviceComputeScope, ExternalCudaEnvelope, ScratchLifetime, ScratchSpec, _add_cleanup_note,
 )
 
 
@@ -297,6 +297,15 @@ class ComputeScopeTests(unittest.TestCase):
             original_close()
             self.assertIsNone(rt._compute_scope)
             self.assertEqual(rt.device_pool.stats().allocated_bytes, 0)
+
+
+    def test_cleanup_note_fallback_without_base_exception_add_note(self):
+        class LegacyError(Exception):
+            add_note = None
+
+        error = LegacyError("legacy runtime")
+        _add_cleanup_note(error, "cleanup context")
+        self.assertEqual(error.__notes__, ["cleanup context"])
 
 
 if __name__ == "__main__":
