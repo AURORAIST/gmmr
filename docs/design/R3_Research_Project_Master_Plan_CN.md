@@ -294,13 +294,16 @@ C_{\mathrm{input,max}}=\min(C_{\mathrm{residency}}, C_{\mathrm{pool}}-D_{\mathrm
 3. Pipeline 优先排空能够释放资源的最旧 Flight，再重新观察原窗口；仍全部阻塞且
    没有在途 Flight 时，按 Ready Window 大小分块扫描 Deferred 与未来坐标。
 4. Deferred Queue 只保存 Page 坐标；重新检查时通过 `plan.tile(coordinate)`
-   重建轻量 Tile 描述，不长期保存完整 Tile Plan。
+   重建轻量 Tile 描述，不长期保存完整 Tile Plan。活动 Tile 描述仍为 O(W)，
+   但 Deferred 坐标队列最坏为 O(N)；这不是常数内存队列，必须通过
+   `deferred_queue_peak` 记录峰值并报告其元数据成本。
 5. 成功执行一个 Tile 后，后续调度优先重新检查 Deferred 坐标；如果完整扫描仍找不到
    可执行候选，才抛出 ResourceBudgetExceeded，不会无限循环。
 6. Pipeline 的扫描源使用 `_tiles(plan, coordinates)`，因此 R4.1 的 Layer 坐标集合
    仍是硬边界，不能扫描到其他 Layer 的 Page。
 7. 新增 Serial 与 Pipeline CPU 回归测试：前两个大 Page 被阻塞，第三个小 Page
-   先执行；资源释放后再重新调度 Deferred Page。
+   先执行；资源释放后再重新调度 Deferred Page。另覆盖全体阻塞时有限终止、
+   R4 坐标子集不得越界，以及 Deferred Queue 高水位统计。
 
 **关闭条件：** 两条执行路径的新增测试实际通过；无可行候选时完整扫描后有限终止；
 坐标子集不越界；事务失败时所有已暂存输出回滚。
@@ -632,8 +635,10 @@ benchmarks/
 python -m unittest tests.planning.test_resource_availability.ResourceAvailabilityTests.test_evictable_version_index_is_built_once_and_read_only -v
 
 python -m unittest tests.planning.test_live_pages.LivePageTests.test_scans_past_blocked_ready_window_and_retries_deferred_tiles -v
+python -m unittest tests.planning.test_live_pages.LivePageTests.test_fully_blocked_plan_scans_all_tiles_then_fails_without_dispatch -v
 
 python -m unittest tests.planning.test_live_pipeline.LivePipelineTests.test_pipeline_scans_past_blocked_window_and_retries_deferred_coordinates -v
+python -m unittest tests.planning.test_live_pipeline.LivePipelineTests.test_coordinate_subset_scan_never_escapes_to_feasible_outside_page -v
 
 python -m unittest tests.planning.test_live_tasks -v
 ```
