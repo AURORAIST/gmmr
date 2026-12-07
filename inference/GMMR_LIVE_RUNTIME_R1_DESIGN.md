@@ -1,6 +1,6 @@
 # GMMR × MemT Live Runtime Adapter — R1 Design
 
-**Status:** R1a code committed; local/CI execution validation pending  
+**Status:** R1a/R1b code committed; execution validation pending  
 **Target:** MemT `main` at `d59a276c130cbe14557b39401d24d91601880eb9`  
 **GMMR baseline:** `AURORAIST/gmmr` `main` at `6ace0712a3ed933c084815d19605d331f936a387`  
 **Branch:** `integration/gmmr-live-runtime-r1`
@@ -288,3 +288,20 @@ R1 does not:
 - enable VABP reordering inside a live recurrent transaction.
 
 VABP should be connected only after the live adapter has stable version and dependency semantics. Its first task descriptors should be generated from real MemT Query/Commit operations, not guessed from layer names.
+
+
+## R1b implementation checkpoint
+
+- StateRecord now has external_slot and external_version, separate from the GPU/Host copy fields. The external slot reuses the generation token type of the existing allocator, but carries no device-residency guarantee.
+- External writes have a distinct EXTERNAL_WRITE token, validated against the captured external lease and version. A failed acknowledgement poisons the candidate rather than advertising a new confirmed version.
+- StateStorage and StateRegistry support lazy materialization, external destinations, clone, reset, confirmation and release. StateReclaimer retains ownership on failure and respects slot pins.
+- Native GPU residency admission explicitly rejects external pools. MemoryRuntime remains disabled for external storage until R1e; backend-specific admission and live snapshot bindings are not implemented yet.
+- External backend administrative calls must complete synchronously. Collection is separate from releasing a logical pin or transfer owner. A backend must retain ownership on failed drop.
+- R1a fake-backend test defects (extra tensor dimension and incorrect mock retry) were corrected; five focused registry tests were added. No executed test result is claimed.
+
+Validation command (from inference, with dependencies installed):
+```bash
+python -m pytest tests/state/test_state_external_storage.py tests/state/test_state_external_registry.py -q
+```
+
+Remaining: actual GMMR slot store, atomic backend reset/step transactions, backend version verification, snapshot import/export compatibility, external admission, and model reference bindings. The existing external version tag is a MemT-side acknowledgement, not proof of GMMR manifest publication.

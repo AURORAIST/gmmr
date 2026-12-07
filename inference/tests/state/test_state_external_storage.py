@@ -29,7 +29,7 @@ class FakeExternalBackend:
 
     def _create(self, object_id):
         self.objects[object_id] = {
-            layer: torch.zeros((1, *shape), dtype=torch.float32)
+            layer: torch.zeros(shape, dtype=torch.float32)
             for layer, shape in SHAPES.items()
         }
 
@@ -143,7 +143,7 @@ class ExternalPagedStatePoolTests(unittest.TestCase):
         self.pool.release_transfer(lease, transfer_owner)
         self.pool.validate_read(lease)
         self.pool.return_slot(lease)
-        self.backend.collect.assert_called()
+        self.backend.collect.assert_not_called()
 
     def test_stale_generation_is_rejected_before_backend_mutation(self):
         old = self.pool.take_slot()
@@ -173,10 +173,7 @@ class ExternalPagedStatePoolTests(unittest.TestCase):
 
     def test_failed_backend_drop_keeps_the_slot_owned_for_retry(self):
         lease = self.pool.take_slot()
-        self.backend.drop.side_effect = [
-            RuntimeError("injected drop failure"),
-            self.backend._drop,
-        ]
+        self.backend.drop.side_effect = RuntimeError("injected drop failure")
         with self.assertRaisesRegex(RuntimeError, "injected drop failure"):
             self.pool.return_slot(lease)
 
@@ -184,6 +181,7 @@ class ExternalPagedStatePoolTests(unittest.TestCase):
         self.pool.validate_slot(lease)
         self.assertIn(lease.slot_id, self.backend.objects)
 
+        self.backend.drop.side_effect = self.backend._drop
         self.pool.return_slot(lease)
         self.assertEqual(self.pool.free_slots, self.pool.capacity)
         self.assertNotIn(lease.slot_id, self.backend.objects)
