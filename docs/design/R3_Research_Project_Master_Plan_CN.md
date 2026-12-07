@@ -8,7 +8,7 @@
 
 ### 0.1 项目当前状态
 
-当前审查分支：`research/r3-unified-vabp`。
+当前统一开发分支：`research/r4.2-prep-a`（从最新 `research/r3-unified-vabp` 创建，并承接 R4.1 坐标范围改动）。
 
 本次审查基线：R3.4c 之后的代码与文档；预分析模型脚本位于
 `benchmarks/preanalysis/vabp_trace_model.py`）。
@@ -25,7 +25,7 @@
 | R3.5 四模式 Benchmark Runner | 尚未实现 | 否 |
 | R3.5 CUPTI 非对称传输校验 | 现有 tracer 不支持 | 否 |
 | R3.5 真实 CUDA 性能与物理重叠 | 尚无当前 R3.4/VABP 结果 | 否 |
-| Task Ready Window 独立收益 | 尚未单独测量 | 否 |
+| Task Ready Window 独立收益 | 尚未单独测量 | 否 |\n| R4.1 MemT Native VABP Integration | 两仓库代码与测试已提交；已迁入 `research/r4.2-prep-a` | 只能作为集成实现证据，不能替代 CUDA 验收 |\n| R3.5-Prep-A G1 | 每个 Observation 预构建不可变 Evictable Index 与 Available Version Set；回归测试已写 | 测试与 CPU 微基准尚未运行 |\n| R3.5-Prep-A G2 | Serial / Pipeline 共用坐标 Deferred Queue，完整扫描后才报全局阻塞；回归测试已写 | 测试尚未运行 |\n| R3.5-Prep-A G3 | Task 窗口阻塞后分块扫描；部分 Prefix 不再证明整个 Task 不可执行 | 测试尚未运行 |
 
 ### 0.2 推进原则
 
@@ -258,48 +258,72 @@ C_{\mathrm{input,max}}=\min(C_{\mathrm{residency}}, C_{\mathrm{pool}}-D_{\mathrm
 
 ### G1 — ResourceObservation 候选检查的重复索引构造
 
-**发现：** `ResourceObservation.obstruction()` 每次检查候选 Tile 都从
-`evictable_ranges` 重新构造 PageVersion → Allocation Range 字典。
-每个调度点又会检查多个候选，因此有重复的 (O(Wcdot R)) 索引构造。
+**发现：** 原实现的 `ResourceObservation.obstruction()` 每检查一个候选 Tile，
+都会从 `evictable_ranges` 重建 PageVersion → Allocation Range 字典；
+调度窗口中有 W 个候选、R 个驻留 Page 时，会重复执行 O(W·R) 的索引构造。
+此外，`available_versions` 原来每次访问都会重新做集合并集。
 
-**风险：** 大驻留池、较大 Ready Window 下，CPU 调度开销可能抵消 H2D 节省。
+**已实施（R3.5-Prep-A）：**
+1. `ResourceObservation.__post_init__` 每个 Observation 只构造一次
+   `evictable_by_version`，并用只读 MappingProxyType 暴露。
+2. `available_versions` 的 VALID ∪ fixed/UPLOADING 集合也按 Observation 缓存。
+3. `obstruction()` 直接查询缓存索引，不再逐候选重建映射。
+4. 新增测试验证索引和版本集合在多次候选检查中保持同一对象且不可修改。
 
-**处理：**
-1. 先对 Evictable Range 索引做一次性构造 / 缓存，避免每个候选重复建表。
-2. 分别记录 `reap`、`observe_resources`、`obstruction`、`choose_ready` 的耗时。
-3. 用 64、512、2048、4096 个驻留 Page 的纯 CPU 微基准检查开销随 R、W 的增长。
-4. 不先引入预测模型或复杂策略；只优化重复扫描和重复数据结构构造。
+**仍保留的成本：** 每个候选仍需复制当前可回收区间，并按 DevicePool 的 best-fit
+对齐规则模拟输入、输出、Workspace 和 Scratch 的联合分配。这是候选间隔离的只读
+模拟，避免候选 A 的试分配污染候选 B；其成本仍可能随碎片数增长，不能声称 G1
+已经消除了所有 O(R) 工作。
 
-**关闭条件：** 资源判断结果与旧实现一致；单测通过；索引构造次数从每候选一次降为每个 Observation 一次；报告实际 Selection Time。
-
+**关闭条件：** 新增单测实际通过；与原实现的阻塞结果一致；CPU 微基准报告
+64/512/2048/4096 个驻留 Page、不同 Ready Window 下的 Observation 与 Selection
+耗时。若剩余区间模拟开销显著，再基于数据优化，不预先引入复杂数据结构。
 ### G2 — 当前 Ready Window 全阻塞时可能遗漏后续可执行 Tile
 
-**发现：** Tile Selector 只看当前 Ready Window。当整个窗口被阻塞且没有在途 Tile 可 Drain 时，会抛出资源异常；窗口之后可能仍有资源需求更小的 Tile。
+**发现：** Serial Tile Scheduler 原先只检查当前 Ready Window；Pipeline 在窗口全阻塞
+时会先排空在途 Flight，但排空后仍只重试原窗口。窗口外可能存在资源需求更小、
+当前即可执行的 Tile。
 
-**风险：** 异构输入依赖数、Workspace 或 Scratch 大小下，可能出现“窗口内无候选可启动，但整个任务并非不可执行”的提前失败。
+**已实施（R3.5-Prep-A）：**
+1. 新增 `DeferredReadyWindow`，Serial 和双槽 Pipeline 共用。
+2. 正常调度仍限制在 Ready Window；只有当前窗口全部被资源阻塞时才触发扫描。
+3. Pipeline 优先排空能够释放资源的最旧 Flight，再重新观察原窗口；仍全部阻塞且
+   没有在途 Flight 时，按 Ready Window 大小分块扫描 Deferred 与未来坐标。
+4. Deferred Queue 只保存 Page 坐标；重新检查时通过 `plan.tile(coordinate)`
+   重建轻量 Tile 描述，不长期保存完整 Tile Plan。
+5. 成功执行一个 Tile 后，后续调度优先重新检查 Deferred 坐标；如果完整扫描仍找不到
+   可执行候选，才抛出 ResourceBudgetExceeded，不会无限循环。
+6. Pipeline 的扫描源使用 `_tiles(plan, coordinates)`，因此 R4.1 的 Layer 坐标集合
+   仍是硬边界，不能扫描到其他 Layer 的 Page。
+7. 新增 Serial 与 Pipeline CPU 回归测试：前两个大 Page 被阻塞，第三个小 Page
+   先执行；资源释放后再重新调度 Deferred Page。
 
-**处理方案：**
-1. 增加确定性 CPU 回归测试：前 W 个 Tile 因资源不足被阻塞，W+1 个较小 Tile 可以执行。
-2. 设计有界滚动扫描：当前窗口全阻塞时，按原始顺序向后扫描，寻找第一个可执行候选；被跳过的 Tile 以坐标形式进入 Deferred Queue。
-3. 每完成一个 Tile 后重新观察资源，并按原顺序重新检查 Deferred Queue。
-4. 若扫描完整个剩余任务仍无可执行候选，才报告全局资源不足，并保留每个候选的阻塞原因。
-5. Deferred Queue 只保存坐标或轻量描述，不长期保存所有 Tile 的完整 Page / Fragment 计划。
+**关闭条件：** 两条执行路径的新增测试实际通过；无可行候选时完整扫描后有限终止；
+坐标子集不越界；事务失败时所有已暂存输出回滚。
+### G3 — Task Ready Window 只取排序后前 N 个任务及 Prefix 误判
 
-**关闭条件：** 新测试证明后续可执行 Tile 不会被漏掉；不可执行任务不会无限循环；Deferred Queue 的内存上界和重试次数有明确说明。
+**发现 A：** `LiveTaskScheduler` 原先只对排序后前 N 个 Ready Task 打分。
+如果这些任务全部被阻塞，而后续 Ready Task 可执行，会错误报告 Task Window Blocked。
 
-### G3 — Task Ready Window 只取排序后前 N 个任务
+**发现 B：** `score_prefix()` 只检查 Task 的有限 Tile Prefix，但原来的
+`TaskPrefixScore.blocked` 在 Prefix 全阻塞时就把整个 Task 判为 blocked。
+对于一个有 100 个 Tile 的 Task，前 8 个被阻塞并不能证明第 9 个也不能执行。
 
-**发现：** `LiveTaskScheduler` 对排序后的 Ready Tasks 取 `ready[:window]`。
-如果这 N 个任务全部阻塞，而后面存在可执行任务，会报告当前窗口阻塞。
+**已实施（R3.5-Prep-A）：**
+1. 初始 Task Window 仍按原顺序评分；只有整个初始窗口都被证明阻塞时，
+   才继续按 Window 大小分块扫描后续 dependency-ready Task。
+2. 所有扫描仍只从依赖已满足的 Ready 集合中选择，不越过 DAG 依赖。
+3. `TaskWindowBlocked` 只在全部 dependency-ready Task 扫描后仍无可行任务时抛出，
+   并保留 scanned_count 和全部阻塞任务 ID。
+4. `TaskPrefixScore` 新增 `complete` 标志。只有 Prefix 已覆盖整个 Task，
+   且其中每个 Tile 都阻塞，才能证明 Task 不可执行。
+5. Prefix 未覆盖整个 Task 时，即使 Prefix 中所有 Tile 都阻塞，也必须让 Task
+   进入候选；Task 内部由 G2 的 Tile Deferred Queue 寻找后续可行坐标。
+6. 新增测试覆盖窗口外可执行 Task、全体 Task 阻塞的有限终止，以及部分 Prefix
+   全阻塞但整个 Task 不能被判死。
 
-**处理：**
-- 复用 G2 的滚动扫描原则，但 Task 层只保留轻量 Task ID / Score。
-- 先保证依赖约束；不能为了资源可行性越过依赖边。
-- 报告窗口外扫描数量、阻塞任务和最终选择。
-- 任务执行仍保持顺序提交，不引入并行 Task 执行。
-
-**关闭条件：** DAG 中窗口外可执行任务测试通过；循环依赖仍在发布前被拒绝；Task 顺序可复现。
-
+**关闭条件：** 新增 CPU 测试实际通过；DAG 依赖和顺序 Commit 不变；
+Task 顺序可复现；`scored_count` 与 `deferred_scan_count` 正确反映扫描开销。
 ### G4 — Pipeline Depth 改变有效输入驻留容量
 
 **发现：** 双槽 Pipeline 同时占用两个输出槽，不能沿用单槽模型的输入缓存容量。
@@ -688,17 +712,106 @@ Out-of-Core Execution、Page Residency 管理工作的对比，证明差异不�
 | R3.5-E4 | Task 层 DAG | Task Order / Transfer / Latency Report | Task 层收益独立可归因 |
 | R3.6 | 研究贡献收敛与论文对比 | Contribution Matrix、Related Work、完整实验报告 | 每条主张都有对应证据 |
 
-## 13. 现在的唯一下一步
+## 13. 当前下一步
 
-当前不是开始 E0 或 E1，而是完成 **R3.5-Prep-A：设计审查和风险关闭**。
+R3.5-Prep-A 的 G1–G3 代码处理已经提交到 `research/r4.2-prep-a`，
+但新增测试尚未运行，因此这三项仍是 **implementation-landed / validation-pending**，
+不能标记为完全关闭。
 
-先处理：
-1. G1：资源观测重复索引构造。
-2. G2/G3：窗口阻塞与窗口外可执行候选。
-3. G6/G7：CUPTI 非对称字节和 ABI 自检。
-4. 四模式 Runner 的接口和 JSON Schema。
-5. 用 CPU Backend 完成 Runner 与模型的控制测试。
-
-上述准备完成后，再跑完整软件验收和目标 GPU 正确性验收。所有 Go / No-Go 条件通过后，才正式开始性能实验。
+下一步顺序：
+1. 在可访问仓库的开发机拉取 `research/r4.2-prep-a`，运行新增 G1/G2/G3
+   CPU 回归测试；先修复测试或实现问题。
+2. 运行完整 CPU Test Suite、Pyflakes、Compileall、Coverage、MkDocs Strict、
+   Package Build / Twine Check。
+3. 完成 G6/G7：CUPTI 非对称 H2D/D2H 字节、自检、ABI 版本记录和 Nsight 交叉核对。
+4. 实现并 CPU 验证四模式 Runner、Workload Generator 和 JSON Schema。
+5. 更新 MemT 验收文档，使其依赖统一的 R4.2-prep-a GMMR 基线。
+6. 最后才执行 R4.2 真实 CUDA 正确性验收；正式性能实验仍需通过全部 Go / No-Go 门槛。
 
 **当前正式性能实验状态：未启动。**
+
+## 14. R4.1：MemT Native Head Page 接入 VABP
+
+R4.1 将 GMMR 从独立矩阵管理/调度路径接入 MemT 的真实 Head Page 更新流程。
+它是 R3 调度框架的下游 Adapter 验证，不替代 R3.5 通用四模式实验。
+
+### 14.1 两仓库提交核验
+
+| 仓库 | 分支 | 已核验提交 / HEAD | 说明 |
+|---|---|---|---|
+| GMMR | `research/r4-memt-vabp-r35` | `76a91f86d990af3dbdc1a35cea1f6e2a5ef3d3e9` | 坐标范围执行的最后文档提交；此前 4 个提交包含核心代码和回归测试 |
+| MemT | `integration/gmmr-r4-vabp` | HEAD `907b929b4d0df7e42869beaab93f96599306d892` | 集成代码、测试及验收文档已提交 |
+| MemT | 同上 | `9d13dca47134dd6a999473b250c5e78b7018d11e` | 扩展失败断言，覆盖 Published Slot、Manifest、Content Version 和 Layer State |
+
+GMMR 的 R4 分支从 R3.5 的共同基点 `9667d33f` 分出；与最新 R3.5 分支
+存在分叉，不能直接把旧 R4 分支当作最新主线。为避免丢失 R3.5 后续设计，
+本分支 `research/r4.2-prep-a` 从最新 R3.5 HEAD 创建，并迁入 R4.1 的四个文件：
+`page_output_pipeline.py`、`live_pages.py`、`tile_scratch.py`、
+`test_live_pipeline.py`。
+
+### 14.2 集成调用链
+
+```text
+GMMR Resource / PageVersion / Transaction
+        ^
+        | coordinate-scoped live Page pipeline
+        |
+MemT MemoryRuntime
+  -> MemTMatrixAdapter
+  -> execute_native_forward
+  -> GMMRMemoryStep.write_native_heads
+  -> stage_prepared_heads
+  -> execute_live_page_pipeline(coordinates=current_layer_heads)
+  -> two-slot Page pipeline
+  -> one candidate Transaction
+  -> one publication after all required Layers succeed
+```
+
+### 14.3 必须保持的正确性边界
+
+1. GMMR MemoryObject 是整个 slot；MemT 一次处理一个 Layer。
+   传给 GMMR 的 coordinates 必须只包含当前 Layer 的 Head Pages。
+2. VABP 只能重排该坐标子集，不得跨 Layer 选择 Page。
+3. Head 输出仍写回原始 Head 索引，调度顺序不能改变逻辑位置。
+4. GDN-2 recurrence、projection、WY preparation 和 per-Head kernel 不因调度而重排。
+5. 两个在途 Head 使用独立 TileScratch Arena；各自的 DeviceLease Event 保护释放。
+6. 所有 Layer 的输出留在同一个候选 Transaction；所有 Layer 成功后才 Commit。
+7. 第二个 Head 故障时，Published Slot、Manifest、Content Version 和各 Layer State
+   必须保持不变。
+
+### 14.4 三组 MemT 对照与证据边界
+
+| 实验臂 | 执行方式 | 用途 |
+|---|---|---|
+| Resident | MemT 原有分页运行时 | 系统级参照 |
+| GMMR-FIFO | GMMR 原生双槽 Pipeline，FIFO Head 顺序 | 隔离 Pipeline / GMMR 执行路径 |
+| GMMR-VABP | 同一 GMMR 双槽 Pipeline，Live VABP Head 顺序 | 与 GMMR-FIFO 对照，隔离 VABP 调度收益 |
+
+三组使用相同模型权重、输入和初始状态。主要检查 Residual、最终 Memory State、
+Replica Upload/H2D 字节、上传次数、Eviction、DevicePool 峰值、延迟和失败回滚。
+
+Resident vs GMMR-FIFO 是系统级比较，不能将差异全部归因于 VABP。
+GMMR-FIFO vs GMMR-VABP 才是 VABP 的直接对照。
+
+MemT Checkpoint Harness 是单次正确性和 Counter Probe；它不能替代 R3.5
+的统计 Runner，也不能证明 CUPTI 物理重叠。R3.5 的四模式通用实验和 R4 的
+MemT 三臂实验必须分别报告。
+
+### 14.5 当前验收状态
+
+- [x] 两仓库分支与指定提交存在。
+- [x] GMMR 坐标约束代码与 CPU 回归测试已提交。
+- [x] MemT 原生 Adapter、Head Plan、Native Step 和 Checkpoint Harness 已提交。
+- [x] MemT 故障测试已增加 Manifest / Content Version 断言。
+- [ ] GMMR 坐标回归测试实际运行通过。
+- [ ] MemT CPU 集成与选项校验实际运行通过。
+- [ ] 真实 Qwen MemT CUDA Checkpoint 实际运行通过。
+- [ ] Residual / Final State 数值等价通过。
+- [ ] VABP 在受控 warm-residency 条件下减少实际 H2D。
+- [ ] 物理 Pipeline overlap 与端到端性能得到独立测量。
+
+测试命令和 Checkpoint 参数见 MemT 的
+`inference/GMMR_R4_VABP_MEMT_VALIDATION.md`。执行前必须把该文档的 GMMR
+依赖指向统一分支的具体 Commit SHA，而不是旧 R4 分支。
+
+**当前状态：R4.1 代码已落地；CPU/CUDA 验收均不能标记为通过。**
