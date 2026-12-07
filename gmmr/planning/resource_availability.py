@@ -4,7 +4,9 @@ The observation is optimistic: unrelated evictable replicas may be reclaimed,
 but Pages required by the candidate remain resident. A passing candidate is
 not guaranteed to allocate because another owner can change the pool afterward.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from collections.abc import Mapping
 
 import numpy as np
 
@@ -19,6 +21,20 @@ class ResourceObservation:
     fixed_inputs: frozenset[str]
     valid_versions: frozenset[str]
     evictable_ranges: tuple[tuple[str, int, int], ...] = ()
+    # Build the PageVersion -> allocation index once per observation, not once
+    # per candidate Tile. The mapping is immutable for the lifetime of the
+    # snapshot and safe to share across all obstruction checks in its window.
+    evictable_by_version: Mapping[str, tuple[int, int]] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def __post_init__(self):
+        if self.evictable_by_version is None:
+            index = {
+                version: (offset, length)
+                for version, offset, length in self.evictable_ranges
+            }
+            object.__setattr__(self, "evictable_by_version", MappingProxyType(index))
 
     @property
     def available_bytes(self):
@@ -70,8 +86,7 @@ class ResourceObservation:
 
     def obstruction(self, tile, output_dtype, scratch_layout=None):
         """Return a known current-ownership obstruction, or None if not ruled out."""
-        evictable = {version: (offset, length)
-                     for version, offset, length in self.evictable_ranges}
+        evictable = self.evictable_by_version
         ranges = list(self.reclaimable_ranges)
         absent_inputs = []
         required_evictable_bytes = 0
