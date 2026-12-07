@@ -28,6 +28,7 @@ class TileScratchAdmission:
     scratch_upper_bytes: int
     page_upper_bytes: int
     joint_upper_bytes: int
+    coordinates: tuple[tuple[int, ...], ...] | None = None
 
 
 def _page_upper(tile, plan):
@@ -48,11 +49,17 @@ def preflight_tile_scratch(plan, scratch, *, coordinates=None):
         raise ValueError("BF16 scratch requires the CUDA backend")
     layout = ScratchLifetimePlan.build(scratch.specs, scratch.lifetimes, alignment=pool.alignment)
     scratch_upper = layout.arena_bytes + layout.alignment - 1
-    tiles = (plan.iter_tiles() if coordinates is None
-             else (plan.tile(tuple(coordinate)) for coordinate in coordinates))
+    selected_coordinates = (None if coordinates is None else
+                            tuple(tuple(coordinate) for coordinate in coordinates))
+    if selected_coordinates is not None and len(set(selected_coordinates)) != len(selected_coordinates):
+        raise ValueError("Duplicate output coordinate in scratch admission")
+    tiles = (plan.iter_tiles() if selected_coordinates is None
+             else (plan.tile(coordinate) for coordinate in selected_coordinates))
     page_upper = max((_page_upper(tile, plan) for tile in tiles), default=0)
     joint = scratch_upper + page_upper
     if joint > pool.capacity_bytes:
         raise ResourceBudgetExceeded(
             f"Tile scratch and Page working set require {joint} pool bytes; capacity is {pool.capacity_bytes}")
-    return TileScratchAdmission(layout.arena_bytes, scratch_upper, page_upper, joint)
+    return TileScratchAdmission(
+        layout.arena_bytes, scratch_upper, page_upper, joint, selected_coordinates
+    )
