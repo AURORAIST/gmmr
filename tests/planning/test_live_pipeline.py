@@ -8,8 +8,9 @@ from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime
 from gmmr.errors import StreamingPlanError
 from gmmr.device.device_pool import BytearrayDeviceBackend, DevicePool
 from gmmr.execution.compute_scope import ScratchLifetime, ScratchSpec
-from gmmr.execution.page_output_plan import ReadRegion
+from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion
 from gmmr.planning import BatchExecutionError, BatchSpec, PageTaskOperation, TaskSpec, TileScratch, VABPExecutor
+from gmmr.planning.live_pages import execute_live_page_pipeline
 
 
 class Identity:
@@ -58,6 +59,43 @@ def matrix(rt, size, page=2):
 
 
 class LivePipelineTests(unittest.TestCase):
+    def test_live_pipeline_reorders_only_within_declared_coordinates(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=512)) as rt:
+            handle, data = matrix(rt, 8)
+            with handle.lease_device_page((2,)):
+                pass
+            order = []
+            scratch = TileScratch(
+                (ScratchSpec("operand", "float32", (2,)),),
+                (ScratchLifetime("operand", 1, 1),),
+            )
+            with handle.begin_transaction() as tx:
+                plan = PageOutputPlan(
+                    rt, (BoundSource(handle, tx.base_snapshot),),
+                    handle.descriptor(tx.base_snapshot), Identity(),
+                )
+
+                def kernel(inputs, output, workspace, tile, stream, scope):
+                    order.append(tile.coordinate)
+                    scope.advance(1)
+                    operand = scope.view("operand")
+                    np.add(inputs.pages[0], 1, out=operand)
+                    output[:] = operand
+
+                report = execute_live_page_pipeline(
+                    tx, plan, kernel, coordinates=((0,), (2,)), ready_window=2,
+                    scratch=scratch,
+                )
+                self.assertEqual(order, [(2,), (0,)])
+                self.assertEqual(report.completed_tiles, 2)
+                self.assertGreaterEqual(report.candidate_count, 2)
+                tx.commit()
+
+            expected = data.copy()
+            expected[0:2] += 1
+            expected[4:6] += 1
+            np.testing.assert_array_equal(handle.read(), expected)
+
     def test_vabp_reorders_warm_tiles_inside_r2_two_slot_pipeline(self):
         with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=512)) as rt:
             handle, data = matrix(rt, 8)
