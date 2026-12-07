@@ -126,6 +126,12 @@ Host budget and GPU can support it. Use `--require-transfer-win` only when
 running the constrained warm-residency experiment; a strict transfer win is
 not expected when the entire working set fits or no warm Pages survive.
 
+The checkpoint script is a correctness and counter probe. Its latency
+measurements are single-run observations, not a statistical speedup claim.
+For performance conclusions, repeat the workload with the warmup, trial count,
+median/P95 and confidence-interval procedure in the GMMR
+[R3.5 performance measurement protocol](https://github.com/AURORAIST/gmmr/blob/research/r4-memt-vabp-r35/docs/design/R3.5_Performance_Measurement_Protocol.md).
+
 ## Targeted regression commands
 
 CPU-backed MemT-to-GMMR integration (selection order, Head-index mapping,
