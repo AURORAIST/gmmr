@@ -201,7 +201,7 @@ t^* = argmin_{tinmathcal{E}}(C(tmid O),operatorname{readyIndex}(t))
 - Pool 与 Residency 共同决定**Pipeline 满深度时的最大输入 Page 数**：
 
 \[
-C_{\\mathrm{input,max}}=\\min(C_{\\mathrm{residency}}, C_{\\mathrm{pool}}-D_{\\mathrm{pipeline}}\\cdot C_{\\mathrm{outputSlot}})
+C_{\mathrm{input,max}}=\min(C_{\mathrm{residency}}, C_{\mathrm{pool}}-D_{\mathrm{pipeline}}\cdot C_{\mathrm{outputSlot}})
 \]
 
 主场景为 Pool=4 Page、Residency=3 Page：
