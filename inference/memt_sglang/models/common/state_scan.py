@@ -32,6 +32,7 @@ def _fwd_h_kernel(
     USE_H0: tl.constexpr,
     STORE_HT: tl.constexpr,
     PAGED: tl.constexpr = False,
+    STORE_SNAPS: tl.constexpr = True,
 ):
     pid = tl.program_id(0)
     NV = tl.cdiv(V, BV)
@@ -84,7 +85,7 @@ def _fwd_h_kernel(
         tok0 = tl.load(chunk_tok0 + c).to(tl.int64)
         clen = tl.load(chunk_len + c)
 
-        if not SLOT_CAPACITY:
+        if STORE_SNAPS and not SLOT_CAPACITY:
             tl.store(
                 snaps + (i_block * H + i_h) * K * V + d_kv,
                 b_h,
@@ -153,6 +154,7 @@ def _fwd_h_wy_kernel(
     USE_H0: tl.constexpr,
     STORE_HT: tl.constexpr,
     PAGED: tl.constexpr = False,
+    STORE_SNAPS: tl.constexpr = True,
 ):
     """One pass for the WY write/value transforms and the state recurrence.
 
@@ -210,7 +212,7 @@ def _fwd_h_wy_kernel(
         tok0 = tl.load(chunk_tok0 + c).to(tl.int64)
         clen = tl.load(chunk_len + c)
 
-        if not SLOT_CAPACITY:
+        if STORE_SNAPS and not SLOT_CAPACITY:
             tl.store(
                 snaps + (i_block * H + i_h) * K * V + d_kv,
                 b_h,

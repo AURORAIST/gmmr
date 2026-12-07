@@ -306,6 +306,12 @@ class _Writer:
             raise
         self.written.append(region)
 
+    def write_native_head(self, matrix_id, prepared, *, stream=None):
+        """Experimental native state scan; does not run the rest of the layer."""
+        from memt_sglang.runtime.matrix.gmmr_native_step import stage_prepared_head
+
+        return stage_prepared_head(self, matrix_id, prepared, stream=stream)
+
 
 @dataclass(frozen=True)
 class _BatchBindings:

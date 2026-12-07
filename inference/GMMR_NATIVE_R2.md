@@ -23,3 +23,31 @@ forward budget or a query plan.
 
 No change to the default MemoryRuntime path. No execution or CUDA conformance
 claim; GMMR package and repository are unavailable in the local sandbox.
+
+
+## R2c implementation checkpoint
+
+GMMR dependency: research/r2-device-candidate commit
+40d36e6ad1d63c8e8e5f62f0e2d737460916ddb8.
+
+The shared state-scan kernels now have a default-on STORE_SNAPS constexpr.
+The new prepared-head entry point passes distinct dense h0 and ht pointers
+and sets STORE_SNAPS=False, so neither intermediate matrix snapshots nor
+an indirect address table are needed for one head. Existing callers keep
+the previous default. Both Qwen (fused and nonfused) and DeepSeek nonfused
+recurrences are exposed. The entry point uses the original recurrence,
+not a new numerical algorithm.
+
+GMMRMemoryStep writer.write_native_head stages one whole head using the
+same input Snapshot, candidate Transaction and declared coverage. A failure
+invalidates the step. Callers must supply prepared, contiguous, single-head
+operands from the trusted existing writer/chunk plan on the same stream.
+No per-head final-state Torch allocation is performed by the scan itself.
+This is a native state-update primitive, not a complete native forward:
+MemoryRuntime still uses the R1 reference route; query residual, projection,
+WY preparation, output normalization and all external operand lifetimes
+remain to be wired. A zero managed scan workspace is not an end-to-end
+HBM budget; internal kernel resources and external tensors are not included.
+No numerical equivalence, CUDA performance or integration execution result
+has been established. The next step must connect actual model preparation
+and residual execution before implementing overlap.
