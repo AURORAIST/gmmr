@@ -10,6 +10,7 @@ import argparse
 import gc
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import torch
@@ -84,12 +85,16 @@ def _forward(runtime, sessions, blocks, hidden, *, label, transaction=None):
     runtime.begin(batch([rid]))
     outputs = {}
     layer_metrics = {}
+    forward_started = time.perf_counter()
     for layer, block in blocks.items():
+        layer_started = time.perf_counter()
         before = None
         if runtime.external_storage:
             before = runtime._matrix_bridge.runtime.device_residency.stats()
         output = hidden.new_empty((len(hidden), block.value_dim))
         runtime.run_layer(layer, hidden, output, block)
+        torch.cuda.synchronize()
+        layer_elapsed_ms = (time.perf_counter() - layer_started) * 1000.0
         outputs[layer] = output.detach().cpu().contiguous()
         if before is not None:
             after = runtime._matrix_bridge.runtime.device_residency.stats()
@@ -99,10 +104,15 @@ def _forward(runtime, sessions, blocks, hidden, *, label, transaction=None):
                 "upload_count": after.upload_count - before.upload_count,
                 "evictions": after.eviction_count - before.eviction_count,
                 "scheduler_report": _report_summary(report),
+                "elapsed_ms": layer_elapsed_ms,
             }
+        else:
+            layer_metrics[layer] = {"elapsed_ms": layer_elapsed_ms}
     runtime.finish(True)
+    torch.cuda.synchronize()
     sessions.fence("a", rid)
-    return outputs, layer_metrics
+    total_elapsed_ms = (time.perf_counter() - forward_started) * 1000.0
+    return outputs, layer_metrics, total_elapsed_ms
 
 
 def _report_summary(report):
@@ -199,7 +209,7 @@ def _run_arm(
     sessions = runtime.worker_sessions
     try:
         sessions.create("a")
-        query_outputs, _ = _forward(
+        query_outputs, query_layer_metrics, query_elapsed_ms = _forward(
             runtime, sessions, blocks, query_hidden, label="r4-query"
         )
         primed = _prime_tail_pages(runtime, sessions, "a", warm_pages)
@@ -212,7 +222,7 @@ def _run_arm(
             capacity = None
 
         sessions.begin("a", "r4-commit")
-        commit_outputs, layer_metrics = _forward(
+        commit_outputs, layer_metrics, commit_elapsed_ms = _forward(
             runtime, sessions, blocks, commit_hidden,
             label="r4-commit", transaction="r4-commit",
         )
@@ -237,6 +247,9 @@ def _run_arm(
             "device_pool_capacity_bytes": capacity,
             "device_pool_pages": device_pool_pages if name != "resident" else None,
             "primed_pages": primed,
+            "query_elapsed_ms": query_elapsed_ms,
+            "query_layers": query_layer_metrics,
+            "commit_elapsed_ms": commit_elapsed_ms,
             "commit_upload_bytes": total_upload_bytes,
             "commit_upload_count": total_upload_count,
             "commit_evictions": total_evictions,
@@ -297,6 +310,11 @@ def main():
 
     first_shape = config.state_shapes[layers[0]]
     page_bytes = int(first_shape[-2] * first_shape[-1] * 4)
+    if any(
+        tuple(config.state_shapes[layer][-2:]) != tuple(first_shape[-2:])
+        for layer in layers
+    ):
+        raise ValueError("GMMR Head-page integration requires uniform K x V geometry across selected Layers")
     pool_bytes = (
         args.device_pool_bytes
         if args.device_pool_bytes > 0
