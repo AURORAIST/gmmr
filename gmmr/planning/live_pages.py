@@ -193,8 +193,13 @@ def _execute_live_page_pipeline_locked(tx, plan, kernel, *, coordinates=None,
     manager = rt.device_residency
     scratch_layout = None if scratch is None else ScratchLifetimePlan.build(
         scratch.specs, scratch.lifetimes, alignment=rt.device_pool.alignment)
-    if scratch is not None and scratch_admission is None:
-        scratch_admission = preflight_tile_scratch(plan, scratch, coordinates=coords)
+    if scratch is not None:
+        if scratch_admission is None:
+            scratch_admission = preflight_tile_scratch(plan, scratch, coordinates=coords)
+        elif scratch_admission.coordinates != coords:
+            raise ValueError("TileScratch admission does not match the declared Page coordinates")
+    elif scratch_admission is not None:
+        raise ValueError("scratch_admission requires a matching TileScratch declaration")
 
     before = manager.stats()
     state = {"completed": 0, "candidates": 0, "maximum": 0,
