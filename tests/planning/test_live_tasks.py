@@ -4,7 +4,10 @@ import unittest
 import numpy as np
 
 from gmmr import AffineOperation, LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime
-from gmmr.execution.page_output_plan import ReadRegion
+from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion
+from gmmr.planning.live_tasks import (
+    LiveTaskScheduler, TaskPrefixScore, TaskWindowBlocked, score_prefix,
+)
 from gmmr.planning import BatchExecutionError, BatchSpec, PageTaskOperation, TaskSpec, VABPExecutor, VABPPlanner
 
 
@@ -37,6 +40,65 @@ class LiveTasksTests(unittest.TestCase):
 
     def matrix(self):
         return self.rt.create_matrix(self.d, self.data.copy())
+
+    def test_live_task_scheduler_scans_past_fully_blocked_window(self):
+        dependencies = {
+            "a-blocked": frozenset(),
+            "b-blocked": frozenset(),
+            "c-feasible": frozenset(),
+        }
+        scores = {
+            "a-blocked": TaskPrefixScore(0, 1, ((("0",), "pool capacity"),), True),
+            "b-blocked": TaskPrefixScore(0, 1, ((("0",), "residency capacity"),), True),
+            "c-feasible": TaskPrefixScore(16, 1, (), True),
+        }
+        scheduler = LiveTaskScheduler(
+            dependencies,
+            lambda task_id, observation: (scores[task_id], (f"manifest-{task_id}",)),
+            window=2,
+            observe=lambda: "one-consistent-observation",
+        )
+        self.assertEqual(scheduler.select(set()), "c-feasible")
+        choice = scheduler.report().choices[0]
+        self.assertEqual(choice.ready_count, 3)
+        self.assertEqual(choice.scored_count, 3)
+        self.assertEqual(choice.deferred_scan_count, 1)
+        self.assertEqual(choice.blocked_task_ids, ("a-blocked", "b-blocked"))
+
+    def test_task_window_blocked_reports_exhaustive_scan(self):
+        dependencies = {
+            "a": frozenset(),
+            "b": frozenset(),
+            "c": frozenset(),
+        }
+        blocked = TaskPrefixScore(0, 1, ((("0",), "pool capacity"),), True)
+        scheduler = LiveTaskScheduler(
+            dependencies, lambda task_id, observation: (blocked, ()),
+            window=2, observe=lambda: None,
+        )
+        with self.assertRaises(TaskWindowBlocked) as cm:
+            scheduler.select(set())
+        self.assertEqual(cm.exception.blocked_task_ids, ("a", "b", "c"))
+        self.assertEqual(cm.exception.scanned_count, 3)
+
+    def test_blocked_prefix_does_not_prove_larger_task_is_blocked(self):
+        class FirstTwoBlocked:
+            available_versions = frozenset()
+
+            def obstruction(self, tile, output_dtype, scratch_layout=None):
+                return "pool capacity" if tile.coordinate in ((0,), (1,)) else None
+
+        handle = self.matrix()
+        with handle.snapshot() as snapshot:
+            plan = PageOutputPlan(
+                self.rt, (BoundSource(handle, snapshot),),
+                handle.descriptor(snapshot), Identity(),
+            )
+            score = score_prefix(plan, FirstTwoBlocked(), tile_window=2)
+        self.assertEqual(score.tile_count, 2)
+        self.assertFalse(score.complete)
+        self.assertEqual(len(score.obstructions), 2)
+        self.assertFalse(score.blocked)
 
     def test_warm_task_then_new_ready_task_uses_actual_residency(self):
         cold, warm, x, y, z = (self.matrix() for _ in range(5))
