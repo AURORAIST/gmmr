@@ -321,16 +321,22 @@ C_{\mathrm{input,max}}=\min(C_{\mathrm{residency}}, C_{\mathrm{pool}}-D_{\mathrm
    才继续按 Window 大小分块扫描后续 dependency-ready Task。
 2. 所有扫描仍只从依赖已满足的 Ready 集合中选择，不越过 DAG 依赖。
 3. `TaskWindowBlocked` 只在全部 dependency-ready Task 扫描后仍无可行任务时抛出，
-   并保留 scanned_count 和全部阻塞任务 ID。
-4. `TaskPrefixScore` 新增 `complete` 标志。只有 Prefix 已覆盖整个 Task，
-   且其中每个 Tile 都阻塞，才能证明 Task 不可执行。
-5. Prefix 未覆盖整个 Task 时，即使 Prefix 中所有 Tile 都阻塞，也必须让 Task
-   进入候选；Task 内部由 G2 的 Tile Deferred Queue 寻找后续可行坐标。
-6. 新增测试覆盖窗口外可执行 Task、全体 Task 阻塞的有限终止，以及部分 Prefix
-   全阻塞但整个 Task 不能被判死。
+   并保留 Task 扫描数、后缀 Tile 可行性扫描数和阻塞 Task ID。
+4. `TaskPrefixScore` 新增 `complete`、`blocked_tile_count` 和
+   `feasibility_scanned_tiles`。若初始 Prefix 中存在可执行 Tile，保留原有局部
+   排名路径；若 Prefix 不完整且全部阻塞，则继续惰性扫描后缀，直到找到一个
+   可执行 Tile，或证明整个 Task 全部阻塞。
+5. 这样 Task 层不会把一个后缀实际也全部阻塞的 Task 错误选中、执行失败后
+   中止整个批次；也不会把后缀存在可执行 Tile 的 Task 误判为 blocked。
+   选中 Task 后，G2 Tile Scheduler 仍在真实执行时重新观察资源并选择坐标。
+6. `LiveTaskChoice` / `LiveTaskReport` 记录 `feasibility_scanned_tiles`，使这项
+   额外检查成本可见。
+7. 新增测试覆盖窗口外可执行 Task、全体 Task 阻塞的有限终止、Prefix 后缀
+   可执行/全阻塞两种情形，以及 DAG 依赖不被绕过。
 
 **关闭条件：** 新增 CPU 测试实际通过；DAG 依赖和顺序 Commit 不变；
-Task 顺序可复现；`scored_count` 与 `deferred_scan_count` 正确反映扫描开销。
+Task 顺序可复现；`scored_count`、`deferred_scan_count` 和
+`feasibility_scanned_tiles` 正确反映扫描开销。
 ### G4 — Pipeline Depth 改变有效输入驻留容量
 
 **发现：** 双槽 Pipeline 同时占用两个输出槽，不能沿用单槽模型的输入缓存容量。
