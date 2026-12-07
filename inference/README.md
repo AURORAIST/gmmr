@@ -12,6 +12,8 @@
 
 The scripts provide one runnable starting configuration. They have not been deeply optimized; adjust parallelism, token budgets and concurrency for your hardware and workload. The Nano backbone's HF configuration identifier is `qwen3_5_moe`.
 
+Explicitly labeled development adaptations are also supported: `MemT-Qwen2-0.5B-Initial` (`memt_qwen2`) and `MemT-Qwen3.5-0.8B-Initial` (`memt_qwen3_5_dense`). They are not released MemT-1.0 models and use the same launcher, memory protocol and snapshot format. See [Checkpoint and snapshot formats](#checkpoint-and-snapshot-formats) for their identities and [Integration constraints](docs/INTEGRATION_CONSTRAINTS.md) for deployment limits.
+
 - [Installation](#installation)
 - [Start a server](#start-a-server)
 - [Python client](#python-client)
@@ -105,7 +107,7 @@ The scripts use explicit memory/KV budgets for single-node BF16 serving. Slot re
 
 ### Launcher arguments
 
-The launcher identifies the model (Nano, Flash or Pro) from the top-level `model_type` in `config.json` and validates its model-specific fields. There is no separate server-side model flag.
+The launcher identifies the model from the top-level `model_type` in `config.json` — the released MemT-1.0 families (Nano, Flash, Pro) and the explicitly labeled adapted Qwen checkpoints — and validates its model-specific fields. There is no separate server-side model flag.
 
 | Argument | Meaning |
 | --- | --- |
@@ -113,7 +115,7 @@ The launcher identifies the model (Nano, Flash or Pro) from the top-level `model
 | `--max-sessions-per-rank` | Override `memt_runtime.max_sessions_per_rank`. |
 | `--max-inflight-commits-per-rank` | Override `memt_runtime.max_inflight_commits_per_rank`. |
 | `--min-kv-tokens` | Override `memt_runtime.min_kv_tokens`. |
-| `--json-model-override-args` | Accepts only `{"memt_runtime": {...}}`; model structure comes from `config.json`. |
+| `--json-model-override-args` | Internal launcher field carrying the validated `memt_runtime` plus, for adapted checkpoints, the registered MemT architecture. It must match `config.json`; do not set model structure manually. |
 | `--state-directory` | Server-owned snapshot directory; required for export/import. |
 | `--deterministic-communication` | Select fixed collective settings for reproducibility experiments; this does not guarantee whole-model determinism. |
 | `--dry-run` | Validate the model/runtime configuration and print the launch identity and proposed SGLang arguments without loading SGLang or model weights. |
@@ -128,7 +130,7 @@ Dry-run does not validate SGLang arguments. Normal startup validates the actual 
 
 Serving requires single-node unquantized BF16 safetensors. Chunked prefill (`--chunked-prefill-size -1`) and overlap are disabled by default; radix cache must remain disabled. Compatible prefill/decode shapes may use CUDA Graph replay; incompatible shapes use eager execution. `max_prefill_tokens` must be at least the checkpoint's `memt.chunk_tokens`.
 
-Nano and Pro require DP attention to be disabled. Flash enables DP attention and requires `tp_size == dp_size`, giving attention TP1. The launcher rejects `trust_remote_code`, `--config` merging and request header overrides. Additional unsupported execution modes are listed in [validation.py](memt_sglang/validation.py).
+Nano and Pro require DP attention to be disabled. Flash enables DP attention and requires `tp_size == dp_size`, giving attention TP1. Adapted Qwen checkpoints require TP1/DP1; dense Qwen3.5 also pins FP32 Mamba SSM state, and the launcher supplies `--mamba-ssm-dtype float32` when omitted. The launcher rejects `trust_remote_code`, `--config` merging and request header overrides. Additional unsupported execution modes are listed in [validation.py](memt_sglang/validation.py) and [docs/INTEGRATION_CONSTRAINTS.md](docs/INTEGRATION_CONSTRAINTS.md).
 
 ### Environment variables
 
@@ -365,7 +367,7 @@ with MemTSession(client, chat_format, parser) as document_session:
     )
 ```
 
-Memory write events use the checkpoint's `memt.chunk_tokens` (2048 in Nano, Flash and Pro), advertised as `chunk_tokens` by the server. This is the internal write-event size, not the maximum length of a commit request.
+Memory write events use the checkpoint's `memt.chunk_tokens` (2048 in Nano, Flash and Pro; 64 in the Qwen2 adaptation; 2048 in the dense Qwen3.5 adaptation), advertised as `chunk_tokens` by the server. This is the internal write-event size, not the maximum length of a commit request.
 
 Each complete Q&A is submitted in one prefill and keeps its read snapshot and native context across internal write events. Its encoded length must fit the server's `max_prefill_tokens`. `ingest(document)` first commits any pending complete history, then submits the document as separate `chunk_tokens` chunks in the same transaction, advancing the read snapshot and resetting native context between document chunks. Successful ingestion clears local history.
 
@@ -487,6 +489,7 @@ A query after publishing the transaction:
 - `sampling_params.max_new_tokens` must be an explicit nonnegative integer, `sampling_params.n` must be 1, and `ignore_eos` must remain false. Commit requests do not return output scores or hidden states.
 - Only queries support `stream: true`. SSE frames contain cumulative text; successful completion includes `finish_reason` and ends with `data: [DONE]`.
 - Retained-KV queries must extend the exact acknowledged token prefix. The service manages the native session; a supplied `session_params` may only be `{"id": "<session>"}` on a query with KV retention enabled.
+- Hybrid GDN checkpoints (Nano and dense Qwen3.5) restore memory only. Their hybrid KV pool has separate full-attention and mamba storage, so eviction does not write a session KV copy; a restored session starts with an empty native KV and is re-prefilled.
 
 ### Errors and recovery
 
@@ -513,6 +516,8 @@ The checkpoint's `config.json` identifies the model:
 | MemT-1.0-Nano | `memt_qwen3_5_moe` | `["MemTQwen3_5MoeForCausalLM"]` | `MemTQwen3_5MoeConfig` |
 | MemT-1.0-Flash | `memt_deepseek_v4` | `["MemTDeepseekV4ForCausalLM"]` | `MemTDeepseekV4Config` |
 | MemT-1.0-Pro | `memt_nemotron_h` | `["MemTNemotronHForCausalLM"]` | `MemTNemotronHConfig` |
+| Adapted Qwen2 | `memt_qwen2` | `["MemTQwen2ForCausalLM"]` | `MemTQwen2Config` |
+| Adapted dense Qwen3.5 | `memt_qwen3_5_dense` | `["MemTQwen35DenseForCausalLM"]` | `MemTQwen35DenseConfig` |
 
 The optional top-level `memt_runtime` contains only `max_sessions_per_rank`, `max_inflight_commits_per_rank` and `min_kv_tokens`, all positive integers. The launcher merges defaults, checkpoint values, JSON runtime overrides and explicit capacity arguments in that order. Without overrides, each field defaults to 1; the supplied scripts set the deployment values shown above.
 

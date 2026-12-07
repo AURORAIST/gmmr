@@ -12,6 +12,8 @@
 
 这些脚本提供可运行的起始配置，尚未经过深入优化；请根据硬件和工作负载调整并行方式、token 预算和并发数。Nano 骨干的 HF 配置标识为 `qwen3_5_moe`。
 
+此外还支持显式标注的开发适配 checkpoint：`MemT-Qwen2-0.5B-Initial`（`memt_qwen2`）和 `MemT-Qwen3.5-0.8B-Initial`（`memt_qwen3_5_dense`）。它们不是已发布的 MemT-1.0 模型，但复用相同的 launcher、记忆协议和快照格式。身份字段见[Checkpoint 与快照格式](#checkpoint-与快照格式)，部署限制见[集成约束](docs/INTEGRATION_CONSTRAINTS.md)。
+
 - [安装](#安装)
 - [启动服务](#启动服务)
 - [Python 客户端](#python-客户端)
@@ -101,7 +103,7 @@ sh start_memt_flash.sh /models/MemT-1.0-Flash \
 
 ### Launcher 参数
 
-Launcher 根据 `config.json` 顶层的 `model_type` 识别模型（Nano、Flash 或 Pro），并校验对应模型的配置字段。服务端不另设模型参数。
+Launcher 根据 `config.json` 顶层的 `model_type` 识别模型（Nano、Flash、Pro 以及显式标注的 Qwen 适配 checkpoint），并校验对应模型的配置字段。服务端不另设模型参数。
 
 | 参数 | 含义 |
 | --- | --- |
@@ -109,7 +111,7 @@ Launcher 根据 `config.json` 顶层的 `model_type` 识别模型（Nano、Flash
 | `--max-sessions-per-rank` | 覆盖 `memt_runtime.max_sessions_per_rank`。 |
 | `--max-inflight-commits-per-rank` | 覆盖 `memt_runtime.max_inflight_commits_per_rank`。 |
 | `--min-kv-tokens` | 覆盖 `memt_runtime.min_kv_tokens`。 |
-| `--json-model-override-args` | 只接受 `{"memt_runtime": {...}}`；模型结构来自 `config.json`。 |
+| `--json-model-override-args` | Launcher 内部字段，携带已校验的 `memt_runtime`，并在适配 checkpoint 上附带已注册的 MemT 架构。它必须与 `config.json` 一致，用户不应手动设置模型结构。 |
 | `--state-directory` | 服务端快照目录；导出／导入快照时必须配置。 |
 | `--deterministic-communication` | 为可复现实验选择固定的集合通信设置；不保证整个模型的确定性。 |
 | `--dry-run` | 校验模型和运行时配置，打印启动身份信息及拟传入 SGLang 的参数，不加载 SGLang 或模型权重。 |
@@ -124,7 +126,7 @@ Dry-run 不校验 SGLang 参数。正常启动会在 SGLang 完成参数解析�
 
 服务使用单节点未量化的 BF16 safetensors 权重。默认关闭 chunked prefill（`--chunked-prefill-size -1`）与 overlap，radix cache 必须关闭；兼容的 prefill/decode shape 可以使用 CUDA Graph，不兼容时使用 eager 路径。`max_prefill_tokens` 不得小于 checkpoint 的 `memt.chunk_tokens`。
 
-Nano 和 Pro 必须关闭 DP attention。Flash 开启 DP attention，并要求 `tp_size == dp_size`，使 attention TP 为 1。Launcher 拒绝 `trust_remote_code`、`--config` 配置合并和 request header overrides。其他不支持的执行模式见 [validation.py](memt_sglang/validation.py)。
+Nano 和 Pro 必须关闭 DP attention。Flash 开启 DP attention，并要求 `tp_size == dp_size`，使 attention TP 为 1。Qwen 适配 checkpoint 要求 TP1/DP1；dense Qwen3.5 还固定 FP32 Mamba SSM 状态，未显式传入时 launcher 会补 `--mamba-ssm-dtype float32`。Launcher 拒绝 `trust_remote_code`、`--config` 配置合并和 request header overrides。其他不支持的执行模式见 [validation.py](memt_sglang/validation.py) 和 [docs/INTEGRATION_CONSTRAINTS.md](docs/INTEGRATION_CONSTRAINTS.md)。
 
 ### 环境变量
 
@@ -356,7 +358,7 @@ with MemTSession(client, chat_format, parser) as document_session:
     )
 ```
 
-记忆写入事件使用 checkpoint 的 `memt.chunk_tokens`，Nano、Flash 和 Pro 均为 2048，服务端通过 `chunk_tokens` 字段公布该值。它表示内部写入事件的大小，不是单次 commit 请求的最大长度。
+记忆写入事件使用 checkpoint 的 `memt.chunk_tokens`（Nano、Flash、Pro 为 2048，Qwen2 适配为 64，dense Qwen3.5 适配为 2048），服务端通过 `chunk_tokens` 字段公布该值。它表示内部写入事件的大小，不是单次 commit 请求的最大长度。
 
 每轮完整问答在一次 prefill 中提交，跨内部写入事件时保留相同的读取快照和原生上下文；编码后的长度必须不超过服务端的 `max_prefill_tokens`。`ingest(document)` 先提交尚未写入的完整历史，再在同一事务中将文档按 `chunk_tokens` 分块提交；文档块之间推进读取快照并重置原生上下文。写入成功后清空本地历史。
 
@@ -478,6 +480,7 @@ python -m memt_sglang.client --tokenizer /models/MemT-1.0-Flash \
 - `sampling_params.max_new_tokens` 必须显式设置为非负整数，`sampling_params.n` 必须为 1，`ignore_eos` 必须保持 false。Commit 请求不返回输出分数或隐藏状态。
 - 只有 query 支持 `stream: true`。SSE 每帧包含累计全文；成功结束时提供 `finish_reason`，并以 `data: [DONE]` 结束。
 - 保留 KV 的 query 必须在已确认的完整 token 前缀上追加内容。服务端管理原生会话；只有启用 KV 保留的 query 可以传入 `session_params`，且其值只能是 `{"id": "<session>"}`。
+- Hybrid GDN checkpoint（Nano 与 dense Qwen3.5）只恢复记忆。其 hybrid KV 池分别保存 full-attention 与 mamba 状态，驱逐时不会写 session KV 副本；恢复后的会话从空原生 KV 开始并重新 prefill。
 
 ### 错误与恢复
 
@@ -504,6 +507,8 @@ Checkpoint 的 `config.json` 用以下字段标识模型：
 | MemT-1.0-Nano | `memt_qwen3_5_moe` | `["MemTQwen3_5MoeForCausalLM"]` | `MemTQwen3_5MoeConfig` |
 | MemT-1.0-Flash | `memt_deepseek_v4` | `["MemTDeepseekV4ForCausalLM"]` | `MemTDeepseekV4Config` |
 | MemT-1.0-Pro | `memt_nemotron_h` | `["MemTNemotronHForCausalLM"]` | `MemTNemotronHConfig` |
+| Qwen2 适配 | `memt_qwen2` | `["MemTQwen2ForCausalLM"]` | `MemTQwen2Config` |
+| dense Qwen3.5 适配 | `memt_qwen3_5_dense` | `["MemTQwen35DenseForCausalLM"]` | `MemTQwen35DenseConfig` |
 
 顶层可选的 `memt_runtime` 只包含 `max_sessions_per_rank`、`max_inflight_commits_per_rank` 和 `min_kv_tokens`，均为正整数。Launcher 按默认值、checkpoint 配置、JSON runtime 覆盖、显式容量参数的顺序合并配置。未覆盖时每个字段默认为 1；启动脚本使用前文表格中的部署值。
 
