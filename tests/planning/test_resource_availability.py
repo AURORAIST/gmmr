@@ -86,7 +86,10 @@ class ResourceAvailabilityTests(unittest.TestCase):
                     self.assertEqual(obs.available_bytes, 48)
                     self.assertEqual(obs.obstruction(plan(rt, h, snap, d).tile((0,)), d.dtype),
                                      "aligned joint allocation")
+                # Release the adjacent block too, creating a 40-byte range
+                # that can hold both simultaneous 16-byte allocations.
                 buffers[1].close()
+                buffers[3].close()
                 with h.snapshot() as snap:
                     obs = observe_resources(rt.device_residency)
                     self.assertIsNone(obs.obstruction(plan(rt, h, snap, d).tile((0,)), d.dtype))

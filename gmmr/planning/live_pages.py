@@ -89,7 +89,7 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
 
                 def cost(item):
                     return sum(p.byte_length for p in item[1].input_pages
-                               if p.page_version_id not in observation.valid_versions)
+                               if p.page_version_id not in observation.available_versions)
 
                 selected, missing = choose_ready(
                     eligible, cost=cost, tie_break=lambda item: item[0])
@@ -130,6 +130,21 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
 
 def execute_live_page_pipeline(tx, plan, kernel, *, ready_window=8, scratch=None,
                                 scratch_admission=None):
+    """Run live VABP selection inside the bounded two-slot Page pipeline.
+
+    The wrapper owns the Runtime execution lock across admission, before/after
+    metrics, selection and execution. The underlying pipeline re-enters the
+    same RLock while retaining ownership of streams, leases and Events.
+    """
+    with tx.runtime._execution_lock:
+        return _execute_live_page_pipeline_locked(
+            tx, plan, kernel, ready_window=ready_window, scratch=scratch,
+            scratch_admission=scratch_admission,
+        )
+
+
+def _execute_live_page_pipeline_locked(tx, plan, kernel, *, ready_window=8, scratch=None,
+                                       scratch_admission=None):
     """Run VABP's live Tile selection inside R2's bounded two-slot Page pipeline.
 
     The existing Page pipeline owns H2D/compute/D2H streams, pinned staging,
