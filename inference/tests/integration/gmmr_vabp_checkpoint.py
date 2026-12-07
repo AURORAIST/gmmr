@@ -12,6 +12,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -168,6 +169,66 @@ def _compare(reference, observed, *, label, atol):
     return {"passed": True, "max_abs_difference": max_abs, "atol": atol}
 
 
+def _failure_rollback_probe(runtime, sessions, blocks, hidden):
+    """Fail the second native Head launch and verify the published state survives."""
+    from memt_sglang.models.common import gmmr_head_scan
+
+    layers = tuple(blocks)
+    if not layers:
+        raise RuntimeError("Failure probe requires at least one MemT Layer")
+    layer = layers[0]
+    if len(runtime._matrix_bridge.groups[layer]) < 2:
+        raise RuntimeError("Failure probe requires at least two Head Pages")
+
+    before = {
+        item: _read_layer(runtime, sessions, "a", item)
+        for item in layers
+    }
+    sessions.begin("a", "r4-failure")
+    rid = "memt|a|commit:1|r4-failure"
+    sessions.prepare(rid, "r4-failure")
+    runtime.begin(batch([rid]))
+
+    original = gmmr_head_scan.launch_prepared_head
+    calls = 0
+
+    def fail_second_head(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("R4_INJECTED_HEAD_FAILURE")
+        return original(*args, **kwargs)
+
+    injected = False
+    try:
+        output = hidden.new_empty((len(hidden), blocks[layer].value_dim))
+        with patch.object(
+            gmmr_head_scan, "launch_prepared_head", new=fail_second_head
+        ):
+            runtime.run_layer(layer, hidden, output, blocks[layer])
+    except RuntimeError as exc:
+        if "R4_INJECTED_HEAD_FAILURE" not in str(exc):
+            raise
+        injected = True
+    finally:
+        if runtime.plan is not None:
+            runtime.finish(False)
+
+    if not injected or calls < 2:
+        raise RuntimeError("Native Page pipeline did not reach the injected failure")
+    sessions.abort("a", "r4-failure")
+    after = {
+        item: _read_layer(runtime, sessions, "a", item)
+        for item in layers
+    }
+    _compare(before, after, label="failure_rollback", atol=0.0)
+    return {
+        "injected_head_calls": calls,
+        "published_state_unchanged": True,
+        "aborted_transaction": "r4-failure",
+    }
+
+
 def _run_arm(
     name, config, blocks, query_hidden, commit_hidden, *,
     device_pool_bytes, device_pool_pages, page_bytes, warm_pages, ready_window,
@@ -232,6 +293,10 @@ def _run_arm(
             layer: _read_layer(runtime, sessions, "a", layer)
             for layer in layers
         }
+        failure_probe = (
+            _failure_rollback_probe(runtime, sessions, blocks, commit_hidden)
+            if name == "gmmr-vabp" else None
+        )
         if before is not None:
             after = store.device_residency.stats()
             total_upload_bytes = after.upload_bytes - before.upload_bytes
@@ -256,6 +321,7 @@ def _run_arm(
             "resident_bytes_after_commit": resident_bytes,
             "device_pool_peak_allocated_bytes": peak_pool_bytes,
             "layers": layer_metrics,
+            "failure_probe": failure_probe,
             "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
             "cuda_peak_reserved_bytes": torch.cuda.max_memory_reserved(),
         }
