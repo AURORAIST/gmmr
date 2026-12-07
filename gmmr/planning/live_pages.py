@@ -196,8 +196,9 @@ def _execute_live_page_pipeline_locked(tx, plan, kernel, *, coordinates=None,
     if scratch is not None:
         if scratch_admission is None:
             scratch_admission = preflight_tile_scratch(plan, scratch, coordinates=coords)
-        elif scratch_admission.coordinates != coords:
-            raise ValueError("TileScratch admission does not match the declared Page coordinates")
+        elif ((None if scratch_admission.coordinates is None else frozenset(scratch_admission.coordinates))
+              != (None if coords is None else frozenset(coords))):
+            raise ValueError("TileScratch admission does not match the declared Page coordinate set")
     elif scratch_admission is not None:
         raise ValueError("scratch_admission requires a matching TileScratch declaration")
 
