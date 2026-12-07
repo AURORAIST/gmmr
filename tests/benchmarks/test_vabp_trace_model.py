@@ -15,7 +15,7 @@ class VABPTraceModelTests(unittest.TestCase):
             3,
         )
         self.assertEqual(
-            effective_input_pages(
+            max_input_pages_at_full_depth(
                 pool_pages=4, residency_pages=3, pipeline_depth=2
             ),
             2,
