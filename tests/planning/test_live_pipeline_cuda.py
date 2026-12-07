@@ -187,15 +187,17 @@ class LivePipelineCudaTests(unittest.TestCase):
             def fail_second_tile(inputs, output, workspace, tile, stream):
                 calls.append(tile.coordinate)
                 torch.add(inputs.pages[0], 1, out=output)
-                if tile.coordinate == (1,):
-                    raise ValueError("CUDA pipeline fault injection")
+                if tile.coordinate == (2,):
+                    raise ValueError("CUDA pipeline fault injection after first staged Tile")
 
             with self.assertRaises(BatchExecutionError) as caught:
                 _run(runtime, handle, "fault", depth=2, kernel=fail_second_tile)
 
             self.assertEqual(caught.exception.committed_task_ids, ())
             self.assertIsInstance(caught.exception.cause, ValueError)
-            self.assertEqual(calls, [(0,), (1,)])
+            # Tile 0 has completed D2H and entered transaction staging;
+            # Tile 1 is still in flight when Tile 2 fails.
+            self.assertEqual(calls, [(0,), (1,), (2,)])
             np.testing.assert_array_equal(handle.read(), values)
 
             pool_stats = runtime.device_pool.stats()
