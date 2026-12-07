@@ -40,21 +40,33 @@ class MemoryRuntime:
         metrics=None,
         tracer=None,
         tenancy=None,
+        gmmr_runtime=None,
+        gmmr_page_bytes=1 << 20,
     ):
         self.pool = pool
         if not isinstance(pool, PagedStatePool):
             raise TypeError("MemoryRuntime requires a paged state backend")
-        if getattr(pool, "external_storage", False):
-            raise RuntimeError(
-                "External state storage is not wired into MemoryRuntime yet; "
-                "use the R1 backend integration path rather than MatrixPoolBridge"
-            )
+        self.external_storage = getattr(pool, "external_storage", False)
+        if self.external_storage != (gmmr_runtime is not None):
+            raise ValueError("External storage requires an explicit GMMR Runtime")
+        if self.external_storage and any(
+            value is not None for value in (host_pool, transfer_engine, tenancy)
+        ):
+            raise ValueError("GMMR reference mode owns storage; no native migration or tenancy")
         self.host_pool = host_pool
         # Optional per-tenant admission gate; ``None`` keeps single-tenant mode.
         self.tenancy = tenancy
         self.metrics = metrics or RuntimeMetrics()
         self.tracer = tracer or RuntimeTracer()
         self.ranks = ranks if ranks is not None else RankAgreement()
+        if self.external_storage and (
+            self.ranks.size != 1
+            or enabled("MEMORY_DECODE_GRAPH")
+            or int(os.environ.get("MEMT_TILED_WINDOW_BYTES", "0") or 0)
+        ):
+            raise ValueError("GMMR reference mode requires single rank, eager, non-TILED execution")
+        self._external_cleanup_pending = False
+        self._external_completion = None
         self.plan: StepPlan | None = None
         self._layers: set[int] = set()
         self.worker_sessions = WorkerSessions(
@@ -62,13 +74,18 @@ class MemoryRuntime:
         )
         self._state_lock = self.worker_sessions._state_lock
         self._execution_stream = None
-        self.residency = MemoryResidencyManager(
-            self.worker_sessions.states,
-            host_pool=host_pool,
-            transfer_engine=transfer_engine,
-            metrics=self.metrics,
-            tracer=self.tracer,
-        )
+        if self.external_storage:
+            from memt_sglang.runtime.residency.external import ExternalStateAdmission
+
+            self.residency = ExternalStateAdmission(self.worker_sessions.states)
+        else:
+            self.residency = MemoryResidencyManager(
+                self.worker_sessions.states,
+                host_pool=host_pool,
+                transfer_engine=transfer_engine,
+                metrics=self.metrics,
+                tracer=self.tracer,
+            )
         self._residency_lease = None
         self.kv_sessions = set()
         self.metadata_cache = enabled("METADATA_CACHE")
@@ -120,6 +137,16 @@ class MemoryRuntime:
                 (("memory_runtime", "native-page-contract-v1"),),
             ),
         )
+        if self.external_storage:
+            from memt_sglang.runtime.matrix.gmmr_backend import GMMRMemoryStatePool
+
+            self._matrix_bridge = GMMRMemoryStatePool(
+                gmmr_runtime, self._matrix_contract, groups,
+                page_bytes=gmmr_page_bytes,
+            )
+            self._matrix_ledger = None
+            pool.install_external_backend(self._matrix_bridge)
+            return
         self._matrix_bridge = MatrixPoolBridge(
             pool,
             self._matrix_contract,
@@ -173,6 +200,11 @@ class MemoryRuntime:
             for rid in (forward_batch.rids or [])
         ]
         plan = StepPlan.from_batch(batch)
+        if self.external_storage:
+            if graph:
+                raise ValueError("GMMR reference mode does not support graph capture")
+            if sum(s.request.operation == "commit" for s in plan.samples) > 1:
+                raise ValueError("GMMR reference mode supports one commit per forward")
         if self.pool.host_backed and plan.token_count > getattr(
             self.pool, "matrix_max_tokens", 256
         ):
@@ -281,8 +313,21 @@ class MemoryRuntime:
                             consumer=self._matrix_contract.compatibility,
                             tenant_id=tenant_id,
                         )
-        except BaseException:
+        except BaseException as error:
             # No model layer has started, so cancellation can preserve contents.
+            if self.external_storage:
+                # Retain all owners until the ordinary cleanup path succeeds.
+                self._matrix_step = matrix_step
+                self._residency_lease = lease
+                self._write_operations = writes
+                self.plan = plan
+                self._external_cleanup_pending = True
+                self._external_completion = None
+                try:
+                    self._cleanup_external(cancel=True)
+                except BaseException as cleanup:
+                    error.add_note(f"External admission cleanup remains owned: {cleanup}")
+                raise
             if matrix_step is not None:
                 matrix_step.close()
             for operation in writes.values():
@@ -327,7 +372,13 @@ class MemoryRuntime:
             if migration is None
             else len(migration.pending),
         }
-        if self.pool.state_layout == "paged":
+        if self.external_storage:
+            gauges.pop("memt_gpu_slots_total")
+            gauges.pop("memt_gpu_slots_free")
+            gauges["memt_external_slots_total"] = self.pool.capacity
+            gauges["memt_external_slots_free"] = self.pool.free_slots
+            gauges["memt_gpu_state_allocated_bytes"] = 0
+        elif self.pool.state_layout == "paged":
             gauges["memt_gpu_pages_total"] = sum(
                 p.capacity for p in self.pool.page_pools.values()
             )
@@ -391,6 +442,8 @@ class MemoryRuntime:
         """Execute prepared samples and fill caller-owned residual rows."""
         if self.plan is None or layer in self._layers or layer not in self.pool.storage:
             raise SessionError("Each registered memory layer must run once per step")
+        if self.external_storage and self._external_cleanup_pending:
+            raise SessionError("External cleanup pending")
         if (
             hidden.ndim != 2
             or output.ndim != 2
@@ -597,6 +650,11 @@ class MemoryRuntime:
     def finish(self, success: bool) -> None:
         if self.plan is None:
             raise SessionError("No active memory step")
+        if self.external_storage and self._external_cleanup_pending:
+            # A previous cleanup failure is not permission to rerun commit.
+            if success:
+                raise SessionError("External cleanup pending; call finish(False) to retry cleanup")
+            return self._cleanup_external(cancel=self._external_completion is None and self._execution_stream is None and not self._layers and not self._resolved_states)
         with self.tracer.span("memt.step.finish", success=success, status="finishing"):
             return self._finish(success)
 
@@ -663,6 +721,8 @@ class MemoryRuntime:
         ]
 
     def _finish_on_stream(self, success):
+        if self.external_storage:
+            return self._finish_external(success)
         completion = None
 
         def prepare():
@@ -727,6 +787,70 @@ class MemoryRuntime:
                         self.residency.release(self._residency_lease, completion)
                 finally:
                     self._clear_step(completion)
+
+    def _finish_external(self, success):
+        """Publish only a private candidate, then acknowledge its receipt."""
+        try:
+            if success:
+                if self.plan.samples and self._layers != self.pool.storage.keys():
+                    raise SessionError("Not all memory layers executed")
+                for sample in self.plan.samples:
+                    if sample.request.operation == "commit":
+                        self.worker_sessions.validate_advance(
+                            sample.request.rid, sample.stop - sample.start,
+                            operation=self._write_operations[sample.request.rid],
+                        )
+                self._external_completion = record_completion(self.pool)
+                self._external_completion.synchronize()
+                if self._matrix_step is not None:
+                    self._matrix_step.commit(self._external_completion, fenced=True)
+                for sample in self.plan.samples:
+                    if sample.request.operation == "commit":
+                        self.worker_sessions.advance(
+                            sample.request.rid, sample.stop - sample.start,
+                            operation=self._write_operations[sample.request.rid],
+                        )
+        except BaseException as error:
+            self._external_cleanup_pending = True
+            try:
+                self._cleanup_external(cancel=False)
+            except BaseException as cleanup:
+                error.add_note(f"External forward cleanup remains owned: {cleanup}")
+            raise
+        self._external_cleanup_pending = True
+        self._cleanup_external(cancel=False)
+
+    def _cleanup_external(self, *, cancel):
+        # Keep step/pin references until each cleanup operation has succeeded.
+        # A failed fence must never release storage or retry a committed write.
+        if not cancel:
+            if self._external_completion is None:
+                context = (
+                    nullcontext() if self._execution_stream is None
+                    else torch.cuda.stream(self._execution_stream)
+                )
+                with context:
+                    self._external_completion = record_completion(self.pool)
+            self._external_completion.synchronize()
+        if self._matrix_step is not None:
+            self._matrix_step.close()
+            self._matrix_step = None
+        for rid, operation in tuple(self._write_operations.items()):
+            record = self.worker_sessions.states.inspect(operation.handle)
+            if record.pending == operation:
+                if cancel:
+                    self.worker_sessions.states.cancel_write(operation.handle, operation)
+                else:
+                    self.worker_sessions.states.fail_write(operation.handle, operation)
+            del self._write_operations[rid]
+        if self._residency_lease is not None:
+            # Already fenced, or the forward never began. No deferred GPU work
+            # can reference these logical pins.
+            self.residency.cancel(self._residency_lease)
+            self._residency_lease = None
+        self._clear_step()
+        self._external_completion = None
+        self._external_cleanup_pending = False
 
     def _clear_step(self, completion=None):
         matrix_step = self._matrix_step
