@@ -22,6 +22,7 @@ class DeferredReadyWindow:
         self.window = window
         self._source = iter(tiles)
         self._deferred = deque()
+        self.deferred_peak = 0
         self.ready = list(islice(self._source, window))
 
     def _take_selected(self, candidates, coordinate):
@@ -30,6 +31,10 @@ class DeferredReadyWindow:
             if tile.coordinate == coordinate:
                 return tile
         raise ValueError("selector must return a coordinate from the supplied window")
+
+    def _defer(self, coordinates):
+        self._defer(coordinates)
+        self.deferred_peak = max(self.deferred_peak, len(self._deferred))
 
     def refill(self):
         """Refill the active window from deferred coordinates, then the source."""
@@ -77,7 +82,7 @@ class DeferredReadyWindow:
                 continue
             except BaseException:
                 self._deferred.extend(coordinates)
-                self._deferred.extend(current_coordinates)
+                self._defer(current_coordinates)
                 raise
             selected = self._take_selected(candidates, selected_coordinate)
             self._deferred.extend(
