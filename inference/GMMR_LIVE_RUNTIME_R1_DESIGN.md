@@ -320,3 +320,26 @@ python -m pytest tests/matrix/test_gmmr_backend.py tests/state/test_state_extern
 ```
 
 These tests have been added but no execution result has been obtained. The local sandbox cannot resolve github.com and neither project is installed; GitHub branch CI was not available during the implementation.
+
+
+## R1d implementation checkpoint
+
+MemTMatrixAdapter explicitly dispatches external reference bindings before
+native page-table selection. The adapter assembles one layer's FP32 heads
+from pinned GMMR readers, calls the unchanged block.packed with the same
+source as read_states and write_states, and stages the resulting head
+tensors in the existing transaction. Query never stages output state.
+The backend validates that a candidate writer is paired with its own
+pinned source. A failed layer invalidates the step even if earlier layers
+already completed their writes.
+
+CPU reference bindings support contract tests with a CPU-capable block.
+Real Qwen/DeepSeek packed entry points require CUDA BF16 hidden states;
+the opt-in adapter therefore supports synchronous CPU-to-CUDA head copies
+and CUDA-to-CPU candidate copies. This is not the bounded native-GPU path:
+layer tensors and kernel workspace are outside GMMR DevicePool.
+No native page pointers, tiled execution, or changes to the original
+packed kernels are introduced. MemoryRuntime admission remains disabled
+for the external backend pending R1e.
+
+Validation status: source changes committed, execution not yet verified.

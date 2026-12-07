@@ -309,9 +309,15 @@ class _Writer:
 
 @dataclass(frozen=True)
 class _BatchBindings:
+    step: object
     readers: tuple
     writers: tuple | None = None
     reference_only: bool = True
+
+    def fail(self):
+        # A failed layer invalidates the whole unpublished candidate, even
+        # if earlier layers already supplied complete write coverage.
+        self.step._failed = True
 
 
 class GMMRMemoryStep:
@@ -393,19 +399,21 @@ class GMMRMemoryStep:
         self._ensure_active()
         readers = tuple(None if self._padding(mid) else self._readers[mid] for mid in reads)
         if writes is None:
-            return _BatchBindings(readers)
+            return _BatchBindings(self, readers)
         writes = tuple(writes)
         if len(writes) != len(readers):
             raise ValueError("Read/write batch lengths differ")
         out = []
-        for mid in writes:
+        for reader, mid in zip(readers, writes, strict=True):
             if self._padding(mid):
                 out.append(None)
             elif self._writer is None or mid != self._writer.target:
                 raise ValueError("Unknown candidate writer")
+            elif reader is None or reader.object_id != self._source:
+                raise ValueError("Candidate writer must use its pinned source")
             else:
                 out.append(self._writer)
-        return _BatchBindings(readers, tuple(out))
+        return _BatchBindings(self, readers, tuple(out))
 
     def run_tiled(self, adapter, read_id, write_id, request):
         raise NotImplementedError("R1c has no native tiled execution")

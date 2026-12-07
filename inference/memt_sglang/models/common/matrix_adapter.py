@@ -396,6 +396,15 @@ class MemTMatrixAdapter:
         self._flash_qk = self._flash_writer = None
 
     def execute(self, bindings, request):
+        # External reference bindings cannot expose native page addresses.
+        # Dispatch before the CUDA/native fast-path selection.
+        if getattr(bindings, "reference_only", False):
+            try:
+                self._verify_parameters()
+                return self._execute_external_reference(bindings, request)
+            except BaseException:
+                bindings.fail()
+                raise
         self._verify_parameters()
         if not isinstance(bindings, NativePageBindings) and (
             request.hidden.device.type == "cpu"
@@ -471,5 +480,98 @@ class MemTMatrixAdapter:
             ).repeat_interleave(
                 torch.tensor(request.lengths, device=request.hidden.device)
             )
+            residual = torch.where(mask[:, None], residual, 0)
+        return residual, None
+
+    def _execute_external_reference(self, bindings, request):
+        """Stage immutable FP32 heads, then call the existing packed algorithm.
+
+        CPU is useful for contract tests. CUDA uses synchronous transfers;
+        these dense tensors are outside the GMMR managed DevicePool.
+        """
+        if self._tiled_enabled:
+            raise ValueError("External reference bindings do not support TILED")
+        hidden = request.hidden
+        if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
+            raise ValueError("Expected packed hidden tensor [tokens, hidden_size]")
+        if hidden.device.type not in ("cpu", "cuda"):
+            raise ValueError("External reference execution requires CPU or CUDA")
+        lengths = tuple(request.lengths)
+        if (
+            not lengths
+            or any(type(n) is not int or n <= 0 for n in lengths)
+            or sum(lengths) != len(hidden)
+        ):
+            raise ValueError("Invalid packed sample lengths")
+        readers = tuple(bindings.readers)
+        if len(readers) != len(lengths):
+            raise ValueError("Reader count does not match packed samples")
+        writers = bindings.writers
+        if request.commit:
+            if writers is None or len(writers) != len(readers):
+                raise ValueError("Commit requires one writer per packed sample")
+            if any(reader is None or writer is None
+                   for reader, writer in zip(readers, writers, strict=True)):
+                raise ValueError("External commit cannot contain padding")
+            if len({id(writer) for writer in writers}) != len(writers):
+                raise ValueError("Duplicate external candidate in packed commit")
+        elif writers is not None:
+            raise ValueError("Query cannot bind external writers")
+
+        # Allocate only this layer's dense working set; never assemble a slot.
+        shape = (len(readers), len(self.contract.matrices),
+                 self._head_rows, self._head_cols)
+        state = torch.zeros(shape, dtype=torch.float32, device=hidden.device)
+        for sample, reader in enumerate(readers):
+            if reader is None:
+                continue
+            for head, descriptor in enumerate(self.contract.matrices):
+                value = reader.read(descriptor.region, device="cpu")
+                if (
+                    not isinstance(value, torch.Tensor)
+                    or value.device.type != "cpu"
+                    or value.dtype != torch.float32
+                    or tuple(value.shape) != descriptor.shape
+                ):
+                    raise ValueError("External reader returned invalid head tensor")
+                state[sample, head].copy_(value, non_blocking=False)
+
+        # Match the native reference path: both read and update initialize
+        # from the same pinned source, never from an unconfirmed candidate.
+        residual, final = self.block.packed(
+            hidden, state, lengths=lengths, commit=request.commit,
+            write_states=state,
+        )
+        if (
+            not isinstance(residual, torch.Tensor)
+            or residual.ndim != 2
+            or len(residual) != len(hidden)
+            or residual.dtype != hidden.dtype
+            or residual.device != hidden.device
+        ):
+            raise RuntimeError("Invalid packed residual")
+        if request.commit:
+            if (
+                not isinstance(final, torch.Tensor)
+                or tuple(final.shape) != shape
+                or final.dtype != torch.float32
+                or final.device != hidden.device
+            ):
+                raise RuntimeError("Invalid packed candidate state")
+            # No publication here. Each synchronous host copy is staged by
+            # the transaction, and only MemoryStep.commit may publish it.
+            for sample, writer in enumerate(writers):
+                for head, descriptor in enumerate(self.contract.matrices):
+                    payload = final[sample, head].detach().to(
+                        device="cpu", non_blocking=False
+                    ).contiguous()
+                    writer.write(descriptor.region, payload)
+        else:
+            if final is not None:
+                raise RuntimeError("Read-only packed execution returned a candidate")
+            mask = torch.tensor(
+                [reader is not None for reader in readers],
+                dtype=torch.bool, device=hidden.device,
+            ).repeat_interleave(torch.tensor(lengths, device=hidden.device))
             residual = torch.where(mask[:, None], residual, 0)
         return residual, None
