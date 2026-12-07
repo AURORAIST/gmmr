@@ -1,6 +1,6 @@
 # GMMR × MemT Live Runtime Adapter — R1 Design
 
-**Status:** R1a/R1b code committed; execution validation pending  
+**Status:** R1a/R1b/R1c code committed; execution validation pending  
 **Target:** MemT `main` at `d59a276c130cbe14557b39401d24d91601880eb9`  
 **GMMR baseline:** `AURORAIST/gmmr` `main` at `6ace0712a3ed933c084815d19605d331f936a387`  
 **Branch:** `integration/gmmr-live-runtime-r1`
@@ -305,3 +305,18 @@ python -m pytest tests/state/test_state_external_storage.py tests/state/test_sta
 ```
 
 Remaining: actual GMMR slot store, atomic backend reset/step transactions, backend version verification, snapshot import/export compatibility, external admission, and model reference bindings. The existing external version tag is a MemT-side acknowledgement, not proof of GMMR manifest publication.
+
+
+## R1c implementation checkpoint
+
+The real opt-in backend is `memt_sglang.runtime.matrix.gmmr_backend.GMMRMemoryStatePool`. Each slot maps to one GMMR MemoryObject, with explicit head offsets and correct rectangular region mapping. It uses public Runtime/MemoryHandle/Snapshot/Transaction operations (including page iteration), not a duplicate payload cache. The same-slot writer binds the pinned source generation; a cross-slot partial update streams the source into the candidate before writes, while a full overwrite avoids the copy. Commit validates declared write coverage and fences a supplied completion before publication. Snapshot ownership prevents slot deletion; the MemT content tag and GMMR manifest identity are separately checked. Reset through PagedStatePool uses the backend's single transaction zero method.
+
+R1c intentionally supports CPU FP32 reference tensors, fixed geometry, synchronous control operations and at most one writer per step; no TILED, CUDA-native path, tenant admission or VABP reorder. Reference tensor materialization is outside the GMMR managed resource budget. The caller owns Runtime lifetime and must not mutate its slot roots directly. Candidate root publication is not WorkerSessions publication; R1d/R1e must wire the existing receipt barrier. MemoryRuntime still rejects external mode. Administrative checkpoint read/export is not enabled.
+
+Real-GMMR integration tests are in `tests/matrix/test_gmmr_backend.py`; they require GMMR 2.0.1 at the baseline above. Run with the installed GMMR package, from MemT inference:
+
+```bash
+python -m pytest tests/matrix/test_gmmr_backend.py tests/state/test_state_external_registry.py tests/state/test_state_external_storage.py -q
+```
+
+These tests have been added but no execution result has been obtained. The local sandbox cannot resolve github.com and neither project is installed; GitHub branch CI was not available during the implementation.

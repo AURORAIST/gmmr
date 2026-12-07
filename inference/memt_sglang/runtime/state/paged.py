@@ -370,6 +370,9 @@ class PagedStatePool(StatePool):
             self.validate_slot(lease)
             if self._external_versions[(lease.slot_id, lease.generation)] != version:
                 raise SessionError("External state version does not match the logical state")
+            validator = getattr(self.matrix_delegate, "validate_version", None)
+            if validator is not None:
+                validator(lease.slot_id, version)
             return
         for page in self._pages(lease):
             if (
@@ -460,8 +463,12 @@ class PagedStatePool(StatePool):
         owner = object()
         self.acquire_transfer(lease, owner)
         try:
-            for layer in self.storage:
-                self.write_layer(lease.slot_id, layer, None, owner=owner)
+            zero = getattr(self.matrix_delegate, "zero", None)
+            if self.external_storage and callable(zero):
+                zero(lease.slot_id, owner=owner)
+            else:
+                for layer in self.storage:
+                    self.write_layer(lease.slot_id, layer, None, owner=owner)
         finally:
             if self.external_storage:
                 self.release_transfer(lease, owner)

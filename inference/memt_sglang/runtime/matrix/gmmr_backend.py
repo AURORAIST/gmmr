@@ -82,7 +82,7 @@ class GMMRMemoryStatePool:
         self._ObjectNotFound = ObjectNotFound
         self._slots = {}
         self._reader_counts = {}
-        self._writers = set()
+        self._writers = {}
         self.cleanup_errors = []
 
     @property
@@ -144,6 +144,9 @@ class GMMRMemoryStatePool:
     def set_version(self, object_id, version):
         if version is not None and (type(version) is not int or version < 0):
             raise ValueError("Expected a nonnegative version or None")
+        writer = self._writers.get(object_id)
+        if writer is not None and not writer._committed:
+            raise RuntimeError("Cannot acknowledge an uncommitted GMMR writer")
         with self._snapshot(object_id, confirmed=False):
             self._slot(object_id).version = version
 
@@ -369,7 +372,7 @@ class GMMRMemoryStep:
             tx = slot.handle.begin_transaction()
             self._writer = _Writer(self, target, tx, plan)
             self._source = source
-            self.pool._writers.add(target)
+            self.pool._writers[target] = self
             try:
                 if tx.base_snapshot.manifest_id != target_snap.manifest_id:
                     raise RuntimeError("Candidate baseline changed")
@@ -437,7 +440,7 @@ class GMMRMemoryStep:
             except BaseException as error:
                 errors.append(error)
             else:
-                self.pool._writers.remove(self._writer.target)
+                del self.pool._writers[self._writer.target]
                 self._writer = None
         for object_id, reader in tuple(self._readers.items()):
             try:
