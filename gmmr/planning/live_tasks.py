@@ -9,6 +9,12 @@ from .vabp import choose_ready
 
 @dataclass(frozen=True)
 class TaskPrefixScore:
+    """Local Task ranking plus sound evidence of whole-Task blockage.
+
+    ``tile_count`` is the number of inspected Tiles; ``complete`` is true only
+    when the entire Task was inspected. ``blocked_tile_count`` avoids retaining
+    every suffix obstruction merely to prove that all Tiles are blocked.
+    """
     missing_bytes: int
     tile_count: int
     obstructions: tuple
