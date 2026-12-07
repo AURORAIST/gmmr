@@ -89,8 +89,10 @@ arms with the same weights and inputs:
 - `gmmr-vabp`: same GMMR native pipeline, live VABP Head selection.
 
 It runs a query and a commit, compares residual outputs and final per-Layer
-states, and records commit H2D bytes/count, evictions, live scheduler reports,
-DevicePool capacity and CUDA allocator peaks.
+states, and records query/commit latency, commit H2D bytes/count, evictions,
+live scheduler reports, DevicePool capacity and CUDA allocator peaks. On the
+VABP arm it also injects a failure at the second Head launch, aborts the
+candidate, and verifies that every published Layer state remains unchanged.
 
 The harness creates a controlled warm-tail residency pattern before commit.
 This isolates the question R4 needs to answer: does PageVersion-aware
