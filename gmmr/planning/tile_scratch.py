@@ -39,8 +39,8 @@ def _page_upper(tile, plan):
     return sum(size + max(alignment, align) - 1 for size, align in sizes if size)
 
 
-def preflight_tile_scratch(plan, scratch):
-    """Check every Tile without allocating scratch, uploading or staging Pages."""
+def preflight_tile_scratch(plan, scratch, *, coordinates=None):
+    """Check selected Tiles without allocating scratch, uploading or staging Pages."""
     if not isinstance(scratch, TileScratch):
         raise TypeError("scratch must be TileScratch")
     pool = plan.runtime.device_pool
@@ -48,7 +48,9 @@ def preflight_tile_scratch(plan, scratch):
         raise ValueError("BF16 scratch requires the CUDA backend")
     layout = ScratchLifetimePlan.build(scratch.specs, scratch.lifetimes, alignment=pool.alignment)
     scratch_upper = layout.arena_bytes + layout.alignment - 1
-    page_upper = max((_page_upper(tile, plan) for tile in plan.iter_tiles()), default=0)
+    tiles = (plan.iter_tiles() if coordinates is None
+             else (plan.tile(tuple(coordinate)) for coordinate in coordinates))
+    page_upper = max((_page_upper(tile, plan) for tile in tiles), default=0)
     joint = scratch_upper + page_upper
     if joint > pool.capacity_bytes:
         raise ResourceBudgetExceeded(
