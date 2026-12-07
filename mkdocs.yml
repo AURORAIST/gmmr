@@ -28,6 +28,7 @@ nav:
       - Master plan (Chinese): design/R3_Research_Project_Master_Plan_CN.md
       - R3.5 measurement protocol: design/R3.5_Performance_Measurement_Protocol.md
       - R3.5 decision matrix: design/R3.5_Experiment_Decision_Matrix.md
+      - R4.1 MemT Native VABP integration: design/R4.1_MemT_Native_VABP_Integration.md
   - Implementation notes:
       - VABP Step 2: implementation/VABP_Step2_PageVersion_Footprints.md
       - VABP Step 3: implementation/VABP_Step3_Serial_Batch_Executor.md
