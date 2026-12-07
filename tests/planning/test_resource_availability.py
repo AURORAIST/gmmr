@@ -39,6 +39,23 @@ def increment(inputs, out, workspace, tile, stream):
 
 
 class ResourceAvailabilityTests(unittest.TestCase):
+    def test_evictable_version_index_is_built_once_and_read_only(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
+            h, d, _ = matrix(rt, 6, 2)
+            with h.lease_device_page((0,)):
+                pass
+            with h.snapshot() as snap:
+                p = plan(rt, h, snap, d)
+                observed = observe_resources(rt.device_residency)
+                index = observed.evictable_by_version
+                self.assertTrue(index)
+                self.assertIn(p.tile((0,)).input_pages[0].page_version_id, index)
+                observed.obstruction(p.tile((0,)), d.dtype)
+                observed.obstruction(p.tile((1,)), d.dtype)
+                self.assertIs(observed.evictable_by_version, index)
+                with self.assertRaises(TypeError):
+                    index["forbidden"] = (0, 1)
+
     def test_required_leased_page_is_not_double_charged(self):
         with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=24)) as rt:
             h, d, data = matrix(rt, 4, 2)
