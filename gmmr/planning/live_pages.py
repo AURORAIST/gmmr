@@ -36,6 +36,7 @@ class LivePageReport:
     pipeline_staging_bytes: int = 0
     backpressure_drains: int = 0
     deferred_scan_candidates: int = 0
+    deferred_queue_peak: int = 0
 
 
 def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scratch=None):
@@ -144,6 +145,7 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
                 after.eviction_count - before.eviction_count,
                 seconds, scratch_admission, blocked_count,
                 deferred_scan_candidates=deferred_scan_candidates,
+                deferred_queue_peak=cursor.deferred_peak,
             )
         except BaseException:
             tx._device_candidate_failed = True
@@ -255,6 +257,7 @@ def _execute_live_page_pipeline_locked(tx, plan, kernel, *, coordinates=None,
             admission.depth, rt.device_pool.device.startswith("cuda"),
             admission.pool_bytes, admission.staging_bytes,
             admission.backpressure_drains, admission.deferred_scan_candidates,
+            admission.deferred_queue_peak,
         )
     except BaseException:
         tx._device_candidate_failed = True
