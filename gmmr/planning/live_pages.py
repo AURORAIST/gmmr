@@ -14,6 +14,7 @@ from ..execution.compute_scope import DeviceComputeScope, ScratchLifetimePlan
 
 from ..execution.page_output_executor import _validate, execute_page_tile
 from .resource_availability import observe_resources
+from .ready_window import DeferredReadyWindow
 from .tile_scratch import TileScratchAdmission, _page_upper, preflight_tile_scratch
 from .vabp import choose_ready
 
@@ -35,6 +36,7 @@ class LivePageReport:
     pipeline_pool_bytes: int = 0
     pipeline_staging_bytes: int = 0
     backpressure_drains: int = 0
+    deferred_scan_candidates: int = 0
 
 
 def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scratch=None):
@@ -63,43 +65,63 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
             scratch_layout = None if scratch is None else ScratchLifetimePlan.build(
                 scratch.specs, scratch.lifetimes, alignment=rt.device_pool.alignment)
             before = manager.stats()
-            pending = iter(enumerate(plan.iter_tiles()))
-            ready = list(islice(pending, ready_window))
+            cursor = DeferredReadyWindow(plan, plan.iter_tiles(), window=ready_window)
             completed = candidates = maximum = predicted = 0
             seconds = 0.0
-            blocked_count = 0
-            while ready:
+            blocked_count = deferred_scan_candidates = 0
+
+            def select(candidates_window):
+                nonlocal candidates, maximum, predicted, seconds, blocked_count
                 started = perf_counter()
-                # Nonblocking maintenance, then one consistent observation
-                # per ready window. Do not reserve or evict during scoring.
-                manager.reap()
-                observation = observe_resources(manager)
-                eligible = []
-                blocked = []
-                for item in ready:
-                    reason = observation.obstruction(item[1], plan.output.dtype, scratch_layout)
-                    if reason is None:
-                        eligible.append(item)
-                    else:
-                        blocked.append((item[1].coordinate, reason))
-                blocked_count += len(blocked)
-                if not eligible:
-                    raise ResourceBudgetExceeded(
-                        f"All ready Tiles blocked in current window under current ownership: {blocked}")
+                try:
+                    manager.reap()
+                    observation = observe_resources(manager)
+                    eligible = []
+                    blocked = []
+                    for index, tile in enumerate(candidates_window):
+                        reason = observation.obstruction(
+                            tile, plan.output.dtype, scratch_layout
+                        )
+                        if reason is None:
+                            eligible.append((index, tile))
+                        else:
+                            blocked.append((tile.coordinate, reason))
+                    candidates += len(candidates_window)
+                    maximum = max(maximum, len(candidates_window))
+                    blocked_count += len(blocked)
+                    if not eligible:
+                        raise ResourceBudgetExceeded(
+                            "All ready Tiles blocked under current ownership: "
+                            f"{blocked}"
+                        )
 
-                def cost(item):
-                    return sum(p.byte_length for p in item[1].input_pages
-                               if p.page_version_id not in observation.available_versions)
+                    def cost(item):
+                        seen = set()
+                        total = 0
+                        for page in item[1].input_pages:
+                            version = page.page_version_id
+                            if version not in seen:
+                                seen.add(version)
+                                if version not in observation.available_versions:
+                                    total += page.byte_length
+                        return total
 
-                selected, missing = choose_ready(
-                    eligible, cost=cost, tie_break=lambda item: item[0])
-                seconds += perf_counter() - started
-                candidates += len(ready)
-                maximum = max(maximum, len(ready))
-                predicted += missing
-                # Reuse serial R2 execution; leases, fencing, allocation,
-                # staging, and failure ownership remain in that executor.
-                tile = selected[1]
+                    selected, missing = choose_ready(
+                        eligible, cost=cost, tie_break=lambda item: item[0]
+                    )
+                    predicted += missing
+                    return selected[1].coordinate
+                finally:
+                    seconds += perf_counter() - started
+
+            while cursor.ready:
+                try:
+                    selected_coordinate = select(tuple(cursor.ready))
+                    tile = cursor.pop_selected(selected_coordinate)
+                except ResourceBudgetExceeded as blocked_error:
+                    tile, scanned = cursor.scan_after_blocked(select, blocked_error)
+                    deferred_scan_candidates += scanned
+
                 if scratch is None:
                     execute_page_tile(tx, plan, tile.coordinate, kernel, stream=stream)
                 else:
@@ -112,8 +134,7 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
                             return kernel(inputs, output, workspace, tile, stream, scope)
                         execute_page_tile(tx, plan, tile.coordinate, scoped_kernel, stream=scope.stream)
                 completed += 1
-                ready.remove(selected)
-                ready.extend(islice(pending, 1))
+                cursor.refill()
             after = manager.stats()
             return LivePageReport(
                 completed, candidates, maximum, predicted,
@@ -121,6 +142,7 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
                 after.upload_count - before.upload_count,
                 after.eviction_count - before.eviction_count,
                 seconds, scratch_admission, blocked_count,
+                deferred_scan_candidates=deferred_scan_candidates,
             )
         except BaseException:
             tx._device_candidate_failed = True
