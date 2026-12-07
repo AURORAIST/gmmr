@@ -45,6 +45,8 @@ class MemoryRuntime:
         gmmr_native=False,
         gmmr_pipeline=False,
         gmmr_compute_envelope=None,
+        gmmr_vabp=False,
+        gmmr_ready_window=8,
     ):
         self.pool = pool
         if not isinstance(pool, PagedStatePool):
@@ -58,6 +60,20 @@ class MemoryRuntime:
             raise ValueError("GMMR pipeline requires explicit native execution")
         self.gmmr_native = gmmr_native
         self.gmmr_pipeline = gmmr_pipeline
+        if type(gmmr_vabp) is not bool:
+            raise TypeError("gmmr_vabp must be boolean")
+        if type(gmmr_ready_window) is not int or gmmr_ready_window <= 0:
+            raise ValueError("gmmr_ready_window must be a positive integer")
+        if gmmr_vabp and not (gmmr_native and gmmr_pipeline):
+            raise ValueError("GMMR VABP requires native GMMR execution and the two-slot pipeline")
+        if gmmr_vabp:
+            try:
+                from gmmr.planning.live_pages import execute_live_page_pipeline
+            except ImportError as exc:
+                raise RuntimeError("GMMR R4 requires the R3 live Page pipeline API") from exc
+        self.gmmr_vabp = gmmr_vabp
+        self.gmmr_ready_window = gmmr_ready_window
+        self.last_gmmr_page_report = None
         if gmmr_compute_envelope is not None:
             from gmmr.execution.compute_scope import ExternalCudaEnvelope
 
@@ -640,11 +656,17 @@ class MemoryRuntime:
                 "Host-backed execution requires a TILED-capable model adapter"
             )
         bindings = self._matrix_step.bindings(read_slots, write_slots)
+        self.last_gmmr_page_report = None
         if self.gmmr_native:
-            return adapter.execute_gmmr_native(
+            result = adapter.execute_gmmr_native(
                 bindings, request, pipeline=self.gmmr_pipeline,
                 compute_envelope=self.gmmr_compute_envelope,
+                live_schedule=self.gmmr_vabp,
+                ready_window=self.gmmr_ready_window,
             )
+            if self._matrix_step is not None:
+                self.last_gmmr_page_report = self._matrix_step.last_page_report
+            return result
         return adapter.execute(bindings, request)
 
     def _run_padded_query(self, layer, hidden, output, compute):
