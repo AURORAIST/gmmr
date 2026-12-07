@@ -29,6 +29,7 @@ nav:
       - R3.5 measurement protocol: design/R3.5_Performance_Measurement_Protocol.md
       - R3.5 decision matrix: design/R3.5_Experiment_Decision_Matrix.md
       - R4.1 MemT Native VABP integration: design/R4.1_MemT_Native_VABP_Integration.md
+      - R3.5 Prep-A G1-G3 review: design/R3.5_Prep_A_G1_G3_Implementation_Review.md
   - Implementation notes:
       - VABP Step 2: implementation/VABP_Step2_PageVersion_Footprints.md
       - VABP Step 3: implementation/VABP_Step3_Serial_Batch_Executor.md
