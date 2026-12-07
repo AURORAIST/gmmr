@@ -1,6 +1,6 @@
 # GMMR × MemT Live Runtime Adapter — R1 Design
 
-**Status:** R1a/R1b/R1c code committed; execution validation pending  
+**Status:** R1a/R1b/R1c/R1d code committed; execution validation pending  
 **Target:** MemT `main` at `d59a276c130cbe14557b39401d24d91601880eb9`  
 **GMMR baseline:** `AURORAIST/gmmr` `main` at `6ace0712a3ed933c084815d19605d331f936a387`  
 **Branch:** `integration/gmmr-live-runtime-r1`
@@ -343,3 +343,19 @@ packed kernels are introduced. MemoryRuntime admission remains disabled
 for the external backend pending R1e.
 
 Validation status: source changes committed, execution not yet verified.
+
+Focused R1d tests: `tests/matrix/test_gmmr_adapter.py` uses the real GMMR
+Runtime with a deterministic packed algebra fixture, not the Qwen/DeepSeek
+model itself. Includes padded query, full multi-layer candidate commit,
+optional CUDA staging, failure after full coverage, and source/duplicate
+writer guards. Existing native adapter regression remains applicable.
+
+```bash
+cd inference
+python -m pytest tests/matrix/test_gmmr_adapter.py tests/matrix/test_gmmr_backend.py tests/matrix/test_native_adapter.py -q
+```
+
+No execution result is claimed. A fresh sandbox probe confirmed torch and
+pytest available but gmmr and memt_sglang absent; git ls-remote fails DNS.
+R1e must wire external admission and the WorkerSessions receipt lifecycle
+before this path can be used by MemoryRuntime.
