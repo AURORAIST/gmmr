@@ -131,6 +131,6 @@ def score_prefix(plan, observation, *, tile_window, scratch_layout=None):
             key = page.page_version_id
             if key not in seen:
                 seen.add(key)
-                if key not in observation.valid_versions:
+                if key not in observation.available_versions:
                     missing += page.byte_length
     return TaskPrefixScore(missing, count, tuple(blocked))

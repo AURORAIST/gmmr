@@ -85,7 +85,7 @@ class ResourceAvailabilityTests(unittest.TestCase):
                     obs = observe_resources(rt.device_residency)
                     self.assertEqual(obs.available_bytes, 48)
                     self.assertEqual(obs.obstruction(plan(rt, h, snap, d).tile((0,)), d.dtype),
-                                     "aligned contiguous range")
+                                     "aligned joint allocation")
                 buffers[1].close()
                 with h.snapshot() as snap:
                     obs = observe_resources(rt.device_residency)

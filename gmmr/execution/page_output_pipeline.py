@@ -6,14 +6,16 @@ Uses the existing allocator, asynchronous residency, events and pinned pools.
 """
 
 from collections import deque
+from itertools import islice
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from .._internal import check_storage_room, host_window
 from ..device.pinned_staging import PinnedHostStagingPool
-from ..errors import StreamingPlanError
+from ..errors import ResourceBudgetExceeded, StreamingPlanError
+from .compute_scope import ScratchLifetimePlan
 from .page_output_executor import TileInputs, _validate
 
 
@@ -27,6 +29,9 @@ class PipelineAdmission:
     input_slots: int
     output_slot_bytes: int
     staging_bytes: int
+    scratch_arena_bytes: int = 0
+    scratch_alignment: int = 1
+    backpressure_drains: int = 0
 
 
 def _tiles(plan, coordinates):
@@ -46,7 +51,7 @@ def _coordinates(coordinates):
     return result
 
 
-def _admit(plan, coordinates):
+def _admit(plan, coordinates, scratch=None):
     """Conservative fresh-pool upper estimate; not a reservation.
 
     Count alignment padding for every allocation, and do not assume
@@ -54,12 +59,24 @@ def _admit(plan, coordinates):
     """
     rt = plan.runtime
     alignment = rt.device_pool.alignment
+    scratch_layout = None
+    if scratch is not None:
+        specs = tuple(getattr(scratch, "specs", ()))
+        lifetimes = tuple(getattr(scratch, "lifetimes", ()))
+        if not specs:
+            raise TypeError("scratch must declare non-empty specs and lifetimes")
+        if (not rt.device_pool.device.startswith("cuda")
+                and any(spec.dtype == "bfloat16" for spec in specs)):
+            raise ValueError("BF16 scratch requires the CUDA backend")
+        scratch_layout = ScratchLifetimePlan.build(specs, lifetimes, alignment=alignment)
     count = max_tile = max_resident = max_inputs = max_input = max_output = 0
     for tile in _tiles(plan, coordinates):
         count += 1
         pairs = [(p.byte_length, np.dtype(p.dtype).alignment) for p in tile.input_pages]
         pairs += [(tile.output_bytes, np.dtype(plan.output.dtype).alignment),
                   (tile.workspace_bytes, 1)]
+        if scratch_layout is not None:
+            pairs.append((scratch_layout.arena_bytes, scratch_layout.alignment))
         padded = sum(size + max(alignment, a) - 1 for size, a in pairs if size)
         max_tile = max(max_tile, padded)
         max_resident = max(max_resident, tile.input_bytes)
@@ -71,8 +88,12 @@ def _admit(plan, coordinates):
     cuda = rt.device_pool.device.startswith("cuda")
     input_slots = depth * max_inputs if cuda else 0
     staging = input_slots * max_input + depth * max_output
-    result = PipelineAdmission(count, depth, depth * max_tile, depth * max_resident,
-                               max_input, input_slots, max_output, staging)
+    result = PipelineAdmission(
+        count, depth, depth * max_tile, depth * max_resident,
+        max_input, input_slots, max_output, staging,
+        0 if scratch_layout is None else scratch_layout.arena_bytes,
+        1 if scratch_layout is None else scratch_layout.alignment,
+    )
     if result.pool_bytes > rt.device_pool.capacity_bytes:
         raise StreamingPlanError("Two-slot Page pipeline exceeds DevicePool capacity")
     if result.residency_bytes > rt.device_residency.capacity_bytes:
@@ -88,9 +109,9 @@ def _admit(plan, coordinates):
     return result
 
 
-def admit_page_output_pipeline(plan, *, coordinates=None):
+def admit_page_output_pipeline(plan, *, coordinates=None, scratch=None):
     """Read-only advisory admission, before model-side operand allocation."""
-    return _admit(plan, _coordinates(coordinates))
+    return _admit(plan, _coordinates(coordinates), scratch=scratch)
 
 
 @dataclass
@@ -102,10 +123,52 @@ class _Flight:
     output: object = None
     staging: object = None
     event: object = None
+    scratch_scope: object = None
+
+
+class _PipelineScratchScope:
+    """One Tile's ScratchLifetimePlan backed by its own event-protected lease."""
+
+    def __init__(self, lease, specs, layout, stream, torch, device):
+        self._lease = lease
+        self._specs = {spec.name: spec for spec in specs}
+        self._placements = {placement.name: placement for placement in layout.placements}
+        self._phase = 0
+        self._active = True
+        self._stream = stream
+        self._torch = torch
+        self._device = device
+
+    def _check_stream(self):
+        if self._torch is not None and self._torch.cuda.current_stream(self._device) != self._stream:
+            raise RuntimeError("Pipeline scratch lifetime requires its owning compute stream")
+
+    def advance(self, phase):
+        if not self._active:
+            raise RuntimeError("Pipeline scratch scope is not active")
+        self._check_stream()
+        if type(phase) is not int or phase < self._phase:
+            raise ValueError("Scratch phases must advance monotonically")
+        self._phase = phase
+
+    def view(self, name):
+        if not self._active:
+            raise RuntimeError("Pipeline scratch scope is not active")
+        self._check_stream()
+        spec = self._specs[name]
+        placement = self._placements[name]
+        if not placement.first <= self._phase <= placement.last:
+            raise RuntimeError(f"Scratch {name} is not live in phase {self._phase}")
+        return self._lease.view(spec.dtype, spec.shape, relative_offset=placement.offset)
+
+    def close(self):
+        # The enclosing DeviceLease.use_on(compute) records the completion
+        # Event. Allocation release is deferred until that Event is complete.
+        self._active = False
 
 
 class _Pipeline:
-    def __init__(self, tx, plan, admission, stream):
+    def __init__(self, tx, plan, admission, stream, *, scratch=None):
         self.tx, self.plan, self.admission = tx, plan, admission
         self.runtime = tx.runtime
         self.manager = self.runtime.device_residency
@@ -116,6 +179,10 @@ class _Pipeline:
         self.active = False
         self.torch = None
         self.requested_stream = stream
+        self.scratch = scratch
+        self.scratch_specs = () if scratch is None else tuple(scratch.specs)
+        self.scratch_layout = (None if scratch is None else ScratchLifetimePlan.build(
+            self.scratch_specs, tuple(scratch.lifetimes), alignment=self.pool.alignment))
 
     def open(self):
         a = self.admission
@@ -167,6 +234,14 @@ class _Pipeline:
         scratch_lease = None
         if tile.workspace_bytes:
             scratch_lease = self._allocate(item, tile.workspace_bytes, 1, "page-pipeline-workspace")
+        arena_lease = None
+        if self.scratch_layout is not None and self.scratch_layout.arena_bytes:
+            arena_lease = self._allocate(
+                item, self.scratch_layout.arena_bytes, self.scratch_layout.alignment,
+                "page-pipeline-scratch-arena")
+            item.scratch_scope = _PipelineScratchScope(
+                arena_lease, self.scratch_specs, self.scratch_layout,
+                self.compute, self.torch, self.pool.device)
         for lease in item.inputs:
             lease.wait_ready_on(self.compute)
         context = (nullcontext() if self.torch is None
@@ -177,12 +252,22 @@ class _Pipeline:
             uses.enter_context(item.output.use_on(self.compute))
             if scratch_lease is not None:
                 uses.enter_context(scratch_lease.use_on(self.compute))
+            if arena_lease is not None:
+                uses.enter_context(arena_lease.use_on(self.compute))
             inputs = TileInputs(tuple(lease.view() for lease in item.inputs), tile)
             out = item.output.view(self.plan.output.dtype, tile.output.shape)
             scratch = (None if scratch_lease is None else
                        scratch_lease.view("uint8", (tile.workspace_bytes,)))
-            if kernel(inputs, out, scratch, tile, self.compute) is not None:
-                raise TypeError("Page kernel must write output and return None")
+            try:
+                if item.scratch_scope is None:
+                    returned = kernel(inputs, out, scratch, tile, self.compute)
+                else:
+                    returned = kernel(inputs, out, scratch, tile, self.compute, item.scratch_scope)
+                if returned is not None:
+                    raise TypeError("Page kernel must write output and return None")
+            finally:
+                if item.scratch_scope is not None:
+                    item.scratch_scope.close()
 
     def queue_readback(self, item):
         item.staging = self.d2h_pool.acquire()
@@ -195,6 +280,8 @@ class _Pipeline:
         # Call only after the item's completion has been fenced, or all
         # pipeline streams synchronized on failure. Do not wait on unrelated
         # later tiles during normal retirement.
+        if item.scratch_scope is not None:
+            item.scratch_scope.close()
         for lease in reversed(item.inputs):
             lease.close(wait=False)
         for lease in reversed(item.leases):
@@ -239,17 +326,30 @@ class _Pipeline:
             self.d2h_pool = None
 
 
-def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=None):
-    """Stage a full plan or selected distinct Pages with at most two in flight.
+def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=None,
+                                  selector=None, ready_window=8, scratch=None):
+    """Stage a full plan or selected Pages with at most two in flight.
 
-    All callbacks are serial submissions on the caller's compute stream.
-    The caller must keep external operands alive and order their dependencies
-    on that stream. The call drains before returning. A failure poisons the
-    entire transaction, including Pages staged by earlier invocations.
+    ``selector`` optionally chooses one Page coordinate from a bounded tuple
+    of ready PageTilePlans before each launch. The selector runs after prior
+    launches, so its read-only resource observation includes in-flight leases
+    and output/workspace allocations. It must not allocate, pin, or submit work.
+    Callbacks remain serial submissions on the compute stream. The call drains
+    before returning; a failure poisons the entire transaction.
+
+    When ``scratch`` is supplied, each in-flight Tile receives a distinct
+    ScratchLifetimePlan arena as a sixth kernel argument. Its DeviceLease records
+    the compute-stream Event; no stream synchronization is needed to retire it.
     """
     _validate(tx, plan)
     if not callable(kernel):
         raise TypeError("kernel must be callable")
+    if selector is not None and coordinates is not None:
+        raise ValueError("coordinates and selector are mutually exclusive")
+    if selector is not None and not callable(selector):
+        raise TypeError("selector must be callable")
+    if type(ready_window) is not int or ready_window <= 0:
+        raise ValueError("ready_window must be a positive integer")
     rt = tx.runtime
     # Reuse the Runtime execution gate; external controllers must also
     # serialize direct Runtime/Transaction/device-pool access.
@@ -257,17 +357,46 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
         _validate(tx, plan)
         try:
             coords = _coordinates(coordinates)
-            admission = _admit(plan, coords)
+            admission = _admit(plan, coords, scratch=scratch)
             if not admission.tile_count:
                 return admission
-            pipeline = _Pipeline(tx, plan, admission, stream)
+            pipeline = _Pipeline(tx, plan, admission, stream, scratch=scratch)
             tx._device_pipeline = pipeline
             pipeline.active = True
             pipeline.open()
-            for tile in _tiles(plan, coords):
-                pipeline.launch(tile, kernel)
-                if len(pipeline.pending) >= admission.depth:
-                    pipeline.finalize_oldest()
+            if selector is None:
+                for tile in _tiles(plan, coords):
+                    pipeline.launch(tile, kernel)
+                    if len(pipeline.pending) >= admission.depth:
+                        pipeline.finalize_oldest()
+            else:
+                source = iter(plan.iter_tiles())
+                ready = list(islice(source, ready_window))
+                backpressure_drains = 0
+                while ready:
+                    try:
+                        selected_coordinate = selector(tuple(ready))
+                    except ResourceBudgetExceeded:
+                        # A previously launched Tile may be the only reason
+                        # the ready window is currently blocked. Drain exactly
+                        # the oldest flight, then take a fresh observation.
+                        # With no in-flight Tile left, propagate the bounded
+                        # window obstruction rather than spin or widen it.
+                        if not pipeline.pending:
+                            raise
+                        pipeline.finalize_oldest()
+                        backpressure_drains += 1
+                        continue
+                    selected = next((tile for tile in ready
+                                     if tile.coordinate == tuple(selected_coordinate)), None)
+                    if selected is None:
+                        raise ValueError("selector must return a coordinate from the ready window")
+                    pipeline.launch(selected, kernel)
+                    ready.remove(selected)
+                    ready.extend(islice(source, 1))
+                    if len(pipeline.pending) >= admission.depth:
+                        pipeline.finalize_oldest()
+                admission = replace(admission, backpressure_drains=backpressure_drains)
             while pipeline.pending:
                 pipeline.finalize_oldest()
             pipeline.active = False

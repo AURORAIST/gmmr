@@ -1,8 +1,8 @@
-"""R3.1 live PageVersion-aware selection over independent semantic output Pages.
+"""Live PageVersion-aware selection for serial and two-slot Page execution.
 
 This is a bounded ready-window scheduler for an existing bound transaction,
-not a new executor or allocator. Only policies whose output Pages are
-independent and whose callback is order-independent may opt in.
+not a new allocator. Only policies whose output Pages are independent and
+whose callback is order-independent may opt into Tile reordering.
 """
 
 from dataclasses import dataclass
@@ -30,6 +30,11 @@ class LivePageReport:
     selection_seconds: float
     scratch_admission: TileScratchAdmission | None = None
     resource_blocked_candidates: int = 0
+    pipeline_depth: int = 1
+    cuda_pipeline: bool = False
+    pipeline_pool_bytes: int = 0
+    pipeline_staging_bytes: int = 0
+    backpressure_drains: int = 0
 
 
 def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scratch=None):
@@ -120,3 +125,90 @@ def execute_live_page_plan(tx, plan, kernel, *, ready_window=8, stream=None, scr
         except BaseException:
             tx._device_candidate_failed = True
             raise
+
+
+
+def execute_live_page_pipeline(tx, plan, kernel, *, ready_window=8, scratch=None,
+                                scratch_admission=None):
+    """Run VABP's live Tile selection inside R2's bounded two-slot Page pipeline.
+
+    The existing Page pipeline owns H2D/compute/D2H streams, pinned staging,
+    DeviceLease Events, output staging and failure cleanup. This wrapper only
+    chooses the next independent Tile from a bounded ready window. Its
+    observation is captured after previous launches, so in-flight allocations
+    and UPLOADING PageVersions participate in the next decision.
+    """
+    from ..execution.page_output_pipeline import execute_page_output_pipeline
+
+    _validate(tx, plan)
+    if type(ready_window) is not int or ready_window <= 0:
+        raise ValueError("ready_window must be a positive integer")
+    if not callable(kernel):
+        raise TypeError("kernel must be callable")
+    rt = tx.runtime
+    manager = rt.device_residency
+    scratch_layout = None if scratch is None else ScratchLifetimePlan.build(
+        scratch.specs, scratch.lifetimes, alignment=rt.device_pool.alignment)
+    if scratch is not None and scratch_admission is None:
+        scratch_admission = preflight_tile_scratch(plan, scratch)
+
+    before = manager.stats()
+    state = {"completed": 0, "candidates": 0, "maximum": 0,
+             "predicted": 0, "seconds": 0.0, "blocked": 0}
+
+    def select(ready):
+        started = perf_counter()
+        # Nonblocking reap makes completed uploads visible without waiting for
+        # the other in-flight Tile's compute or D2H completion.
+        manager.reap(wait=False)
+        observation = observe_resources(manager)
+        eligible = []
+        blocked = []
+        for index, tile in enumerate(ready):
+            reason = observation.obstruction(tile, plan.output.dtype, scratch_layout)
+            if reason is None:
+                eligible.append((index, tile))
+            else:
+                blocked.append((tile.coordinate, reason))
+        state["blocked"] += len(blocked)
+        if not eligible:
+            raise ResourceBudgetExceeded(
+                f"All ready pipeline Tiles blocked under current in-flight ownership: {blocked}")
+
+        def missing(item):
+            seen = set()
+            total = 0
+            for page in item[1].input_pages:
+                version = page.page_version_id
+                if version not in seen:
+                    seen.add(version)
+                    if version not in observation.available_versions:
+                        total += page.byte_length
+            return total
+
+        selected, cost = choose_ready(eligible, cost=missing,
+                                      tie_break=lambda item: item[0])
+        state["candidates"] += len(ready)
+        state["maximum"] = max(state["maximum"], len(ready))
+        state["predicted"] += cost
+        state["completed"] += 1
+        state["seconds"] += perf_counter() - started
+        return selected[1].coordinate
+
+    try:
+        admission = execute_page_output_pipeline(
+            tx, plan, kernel, selector=select, ready_window=ready_window, scratch=scratch)
+        after = manager.stats()
+        return LivePageReport(
+            state["completed"], state["candidates"], state["maximum"], state["predicted"],
+            after.upload_bytes - before.upload_bytes,
+            after.upload_count - before.upload_count,
+            after.eviction_count - before.eviction_count,
+            state["seconds"], scratch_admission, state["blocked"],
+            admission.depth, rt.device_pool.device.startswith("cuda"),
+            admission.pool_bytes, admission.staging_bytes,
+            admission.backpressure_drains,
+        )
+    except BaseException:
+        tx._device_candidate_failed = True
+        raise

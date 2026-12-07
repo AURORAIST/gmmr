@@ -11,8 +11,9 @@ from .._internal import check_metadata_room, check_storage_room, host_window
 from ..core.managed import execute_map, execute_reduce, validate_native_budget
 from ..execution.streaming import StreamingExecutor
 from ..execution.page_output_plan import BoundSource, PageOutputPlan
+from ..execution.page_output_pipeline import admit_page_output_pipeline
 from ..core.transaction import CommitResult
-from .live_pages import LivePageReport, execute_live_page_plan
+from .live_pages import LivePageReport, execute_live_page_plan, execute_live_page_pipeline
 from .tile_scratch import TileScratchAdmission, preflight_tile_scratch
 from .live_tasks import LiveTaskReport, LiveTaskScheduler, score_prefix
 from .resource_availability import observe_resources
@@ -107,11 +108,12 @@ class _ProfiledOperation:
 
 
 class VABPExecutor:
-    """Execute a dependency-constrained batch serially through GMMR.
+    """Execute a dependency-constrained batch through GMMR's existing runtime.
 
     This is an experimental planner entry point, not a second storage or
-    execution engine. Each map/reduce task is delegated to GMMR's managed
-    streaming path. A task's commit is its visibility barrier for successors.
+    execution engine. Map/reduce tasks use GMMR's managed streaming path;
+    Page tasks may opt into the existing bounded two-slot Page pipeline. A
+    task's commit is its visibility barrier for successors.
 
     Batch execution is fail-fast but not batch-atomic: successful earlier
     transactions remain committed if a later task fails.
@@ -277,6 +279,10 @@ class VABPExecutor:
                         access_plan = page_plan.preflight()
                         if operation.scratch is not None:
                             scratch_admission = preflight_tile_scratch(page_plan, operation.scratch)
+                        if operation.pipeline_depth == 2:
+                            # Validate the full two-slot working set before any
+                            # earlier task in this batch can publish.
+                            admit_page_output_pipeline(page_plan, scratch=operation.scratch)
                         storage_required += output_descriptor.logical_nbytes
                         metadata_required += 2 * output_descriptor.page_count + 4
                     elif task.kind == "map":
@@ -486,9 +492,19 @@ class VABPExecutor:
                                                             zip(task.sources, source_snapshots, strict=True)),
                                         admission.output_descriptor, operation.policy,
                                     )
-                                    live = execute_live_page_plan(tx, live_plan, operation.kernel,
-                                                                  ready_window=operation.ready_window,
-                                                                  scratch=operation.scratch)
+                                    if operation.pipeline_depth == 2:
+                                        live = execute_live_page_pipeline(
+                                            tx, live_plan, operation.kernel,
+                                            ready_window=operation.ready_window,
+                                            scratch=operation.scratch,
+                                            scratch_admission=admission.scratch_admission,
+                                        )
+                                    else:
+                                        live = execute_live_page_plan(
+                                            tx, live_plan, operation.kernel,
+                                            ready_window=operation.ready_window,
+                                            scratch=operation.scratch,
+                                        )
                                     commit = tx.commit()
                                     result = PageTaskResult(commit, live, tuple(
                                         snap.manifest_id for snap in source_snapshots))

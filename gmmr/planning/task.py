@@ -13,12 +13,18 @@ from .tile_scratch import TileScratch
 
 @dataclass(frozen=True)
 class PageTaskOperation:
-    """Independent full-output-Page policy and destination-writing kernel."""
+    """Order-independent full-output-Page kernel with an optional R2 pipeline.
+
+    ``pipeline_depth=1`` keeps the serial VABP path. ``pipeline_depth=2`` opts
+    into R2's bounded asynchronous Page pipeline; Tile callbacks are still
+    submitted serially on its compute stream and must not depend on Tile order.
+    """
 
     policy: PageOutputDecomposition
     kernel: object
     ready_window: int = 8
     scratch: TileScratch | None = None
+    pipeline_depth: int = 1
 
     def __post_init__(self):
         if not all(callable(getattr(self.policy, name, None)) for name in
@@ -30,6 +36,8 @@ class PageTaskOperation:
             raise TypeError("page operation requires a callable kernel")
         if type(self.ready_window) is not int or self.ready_window <= 0:
             raise ValueError("ready_window must be a positive integer")
+        if type(self.pipeline_depth) is not int or self.pipeline_depth not in (1, 2):
+            raise ValueError("pipeline_depth must be 1 (serial) or 2 (R2 two-slot pipeline)")
 
 
 @dataclass(frozen=True)
