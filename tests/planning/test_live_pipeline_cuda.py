@@ -97,7 +97,7 @@ class LivePipelineCudaTests(unittest.TestCase):
             self.assertEqual(residency_stats.active_page_leases, 0)
             self.assertEqual(pool_stats.allocated_bytes, residency_stats.resident_bytes)
 
-    def test_shared_uploading_page_version_is_uploaded_once(self):
+    def test_shared_page_version_is_uploaded_once(self):
         page_elements = 16 * 1024
         source_values = np.arange(page_elements, dtype=np.float32)
         destination_values = np.zeros(4 * page_elements, dtype=np.float32)
