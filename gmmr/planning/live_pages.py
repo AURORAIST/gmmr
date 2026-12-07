@@ -249,7 +249,7 @@ def _execute_live_page_pipeline_locked(tx, plan, kernel, *, coordinates=None,
             state["seconds"], scratch_admission, state["blocked"],
             admission.depth, rt.device_pool.device.startswith("cuda"),
             admission.pool_bytes, admission.staging_bytes,
-            admission.backpressure_drains,
+            admission.backpressure_drains, admission.deferred_scan_candidates,
         )
     except BaseException:
         tx._device_candidate_failed = True
