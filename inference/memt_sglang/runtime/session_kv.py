@@ -21,10 +21,12 @@ not satisfy.
 
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import torch
 
+from memt_sglang.runtime import metrics
 from memt_sglang.runtime.config import MAX_SNAPSHOT_NAME_LENGTH, snapshot_retention
 from memt_sglang.runtime.kv import session_cache
 from memt_sglang.runtime.snapshots import defer_write, stage, staged
@@ -198,20 +200,36 @@ def swap_out(
 
     def write():
         cache = _cache(scheduler)
+        capture_started = time.monotonic()
         captured = capture(cache, session) if cache is not None else None
+        metrics.observe(
+            "kv.capture_ms", (time.monotonic() - capture_started) * 1000.0
+        )
         if captured is None:
             # Evicting without a copy must also drop the previous one: the
             # memory snapshot is about to be replaced, so a surviving KV copy
             # would pair with the wrong memory on a restore.
+            metrics.inc("kv.capture_miss")
             path.unlink(missing_ok=True)
             return
+        metrics.inc("kv.capture_hit")
         length, layers = captured
+        metrics.gauge("kv.tokens", float(length))
         # Host staging is the only prefetch that cannot fight capacity: a
         # StatePool slot is a hard bound, so a resident restored session would
         # be the next eviction victim.
         stage(key, "kv", (length, layers))
+        write_started = time.monotonic()
         _write(path, length, layers, identity=identity)
+        metrics.observe("kv.write_ms", (time.monotonic() - write_started) * 1000.0)
+        try:
+            metrics.gauge("kv.file_bytes", float(path.stat().st_size))
+        except OSError:
+            pass
+        metrics.inc("kv.written")
+        prune_started = time.monotonic()
         _prune(directory, rank, keep=retention)
+        metrics.observe("kv.prune_ms", (time.monotonic() - prune_started) * 1000.0)
 
     path = kv_path(directory, session, rank)
     if path is None:
@@ -273,11 +291,20 @@ def restore(scheduler, session, *, key, directory, identity, rank):
     payload = entry.get("kv")
     if payload is None:
         if not path.is_file():
+            metrics.inc("restore.kv_absent")
             return False
+        read_started = time.monotonic()
         try:
             payload = _read(path, identity=identity)
         except (OSError, ValueError):
+            metrics.inc("restore.kv_read_failed")
             return False
+        metrics.observe(
+            "restore.kv_read_ms", (time.monotonic() - read_started) * 1000.0
+        )
+        metrics.inc("restore.kv_from_disk")
+    else:
+        metrics.inc("restore.kv_from_stage")
     length, layers = payload
     if length <= 0 or length > cache.req_to_token_pool.max_context_len:
         return False
@@ -296,13 +323,19 @@ def restore(scheduler, session, *, key, directory, identity, rank):
     try:
         pool.req_generation[req_pool_idx] += 1
         pool.req_to_token[req_pool_idx, :length] = indices
+        transfer_started = time.monotonic()
         for layer in _layers(kvcache):
             key_buffer, value_buffer = kvcache.get_kv_buffer(layer)
             key_buffer[indices] = layers[f"k.{layer}"].to(key_buffer.device)
             value_buffer[indices] = layers[f"v.{layer}"].to(value_buffer.device)
+        metrics.observe(
+            "restore.kv_h2d_ms", (time.monotonic() - transfer_started) * 1000.0
+        )
         _install_slot(cache, session, req_pool_idx, length)
     except BaseException:
         allocator.free(indices)
         pool.free_slots.append(req_pool_idx)
         raise
+    metrics.gauge("kv.restored_tokens", float(length))
+    metrics.inc("restore.kv_installed")
     return True

@@ -10,7 +10,6 @@ from memt_sglang.protocol import (
     HTTP_PROTOCOL,
     MAX_LEASE_SECONDS,
     SNAPSHOT_FORMAT,
-    CapacityError,
     MemoryRequest,
     ReceiptStatus,
     SessionError,
@@ -78,6 +77,23 @@ class SessionService:
             "max_prefill_tokens": self.max_prefill_tokens,
             "snapshot_identity": self.snapshot_identity,
             "memory_encoding": self.memory_encoding,
+        }
+
+    async def rank_metrics(self, reset=False):
+        """Counters and timings from every worker rank, plus an aggregate."""
+        from memt_sglang.runtime.metrics import merge as merge_metrics
+
+        reports = {}
+        for rank in range(self.dp_size):
+            try:
+                reports[rank] = await self.channel().call(
+                    rank, "metrics", reset=bool(reset)
+                )
+            except Exception as error:  # one rank must not hide the others
+                reports[rank] = {"error": type(error).__name__}
+        return {
+            "ranks": {str(rank): report for rank, report in reports.items()},
+            "aggregate": merge_metrics(reports.values()),
         }
 
     def _check_epoch(self, epoch):
@@ -150,6 +166,10 @@ class SessionService:
         self._check_epoch(payload.get("epoch"))
         action = payload.get("action")
         session = payload.get("session")
+        if action == "metrics":
+            # Rank health is not session scoped: expose the worker registries
+            # without requiring a lease or a registered session.
+            return await self.rank_metrics(reset=bool(payload.get("reset")))
         validate_session_id(session)
         match action:
             case "create":
@@ -178,12 +198,16 @@ class SessionService:
                 state.last_accessed = self.clock()
             case "evict":
                 # Evict may target an unknown session (race with a concurrent
-                # close); let the worker decide whether the session is idle
-                # and still in its pool. Route to the last known rank (or 0
-                # if the session is unknown to the service too).
-                state = self._owned(session, None, recovery=False) if session in self.sessions else Session(rank=0)
+                # close); let the worker decide whether the session is idle and
+                # still in its pool. No lease is required: the action is
+                # administrative and the worker still refuses busy sessions.
+                state = self.sessions.get(session) or Session(rank=0)
                 state.last_accessed = self.clock()
-                return await self._call(state, "evict", session=session)
+                result = await self._call(state, "evict", session=session)
+                # The worker closed the session; drop the mirror so a later
+                # create of the same id restores it instead of colliding.
+                self.sessions.pop(session, None)
+                return result
             case "list_snapshots":
                 # Probes the rank for on-disk snapshots without requiring the
                 # caller session to be registered yet; use rank 0 (single-rank

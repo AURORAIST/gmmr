@@ -86,6 +86,16 @@ def prefetch_sessions():
     return value
 
 
+def kv_sync():
+    """Run the session KV copy inline instead of on the writer thread.
+
+    Only used to measure the deferred path against the synchronous one; the
+    default stays deferred so a capacity eviction does not pay for the copy.
+    """
+    raw = os.environ.get("MEMT_KV_SYNC", "0").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
 def eviction_policy():
     """Victim ranking for capacity eviction: ``"cost"`` or pure ``"lru"``."""
     value = os.environ.get("MEMT_EVICTION_POLICY", EVICTION_POLICY).strip().lower()

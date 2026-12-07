@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from uuid import uuid4
 
 from memt_sglang.protocol import (
@@ -17,9 +18,11 @@ from memt_sglang.protocol import (
     UnknownSessionError,
     validate_boolean,
 )
+from memt_sglang.runtime import metrics
 from memt_sglang.runtime.config import (
     control_timeout_seconds,
     eviction_policy,
+    kv_sync,
     snapshot_retention,
 )
 from memt_sglang.runtime.kv import close_kv, kv_status, open_kv, reset_kv
@@ -115,6 +118,7 @@ class WorkerControl:
             "import": "_import",
             "evict": "_evict",
             "list_snapshots": "_list_snapshots",
+            "metrics": "_metrics",
         }
         action = envelope["action"]
         if action not in handlers:
@@ -131,6 +135,7 @@ class WorkerControl:
         }
 
     def _create(self, envelope):
+        started = time.monotonic()
         session = envelope["session"]
         source = envelope.get("source")
         memory_read = envelope.get("memory_read", True)
@@ -138,7 +143,11 @@ class WorkerControl:
         # the queued copy lands. Re-creating the id must wait for that copy and
         # release it first: otherwise ``open_kv`` collides with the session it
         # is replacing, and a create without retain_kv would inherit stale rows.
+        pending_started = time.monotonic()
         self._release_pending_kv(session, wait=True)
+        metrics.observe(
+            "create.pending_kv_ms", (time.monotonic() - pending_started) * 1000.0
+        )
         # The service owns the lease table, so it names the sessions a client is
         # still using; the worker's own idle check cannot see a lease handed out
         # but not yet used.
@@ -171,14 +180,31 @@ class WorkerControl:
         # a window where a concurrent create could evict this session before its
         # snapshot was loaded. A source copy already carries memory, so it is
         # never overwritten by whatever this id left on disk.
+        memory_started = time.monotonic()
         restored = source is None and self._restore_snapshot(session)
+        metrics.observe(
+            "create.restore_memory_ms", (time.monotonic() - memory_started) * 1000.0
+        )
         # KV restore runs after ``_restore_snapshot`` so its ``wait_snapshot``
         # has already flushed the eviction write this copy is read from.
+        kv_started = time.monotonic()
         restored_kv = (
             source is None
             and session in self.runtime.kv_sessions
             and self._restore_kv(session)
         )
+        metrics.observe(
+            "create.restore_kv_ms", (time.monotonic() - kv_started) * 1000.0
+        )
+        metrics.inc("create.count")
+        metrics.inc("create.evicted_total", len(evicted))
+        if evicted:
+            metrics.inc("create.with_eviction")
+        if restored:
+            metrics.inc("create.restored")
+        if restored_kv:
+            metrics.inc("create.restored_kv")
+        metrics.observe("create.total_ms", (time.monotonic() - started) * 1000.0)
         # The service mirrors the worker's session table, so it needs the names
         # that no longer exist here; otherwise re-creating an evicted id would
         # collide with a stale entry on the service side.
@@ -193,8 +219,9 @@ class WorkerControl:
     def _restore_kv(self, session):
         """Rebuild this rank's KV for ``session`` from an evicted copy."""
         options = self._snapshot_options()
+        started = time.monotonic()
         try:
-            return restore_session_kv(
+            restored = restore_session_kv(
                 self.scheduler,
                 session,
                 key=snapshot_key(session, options["backend"]),
@@ -205,7 +232,12 @@ class WorkerControl:
         except (OSError, ValueError):
             # A corrupt or vanished copy is a cache miss: the session was
             # created successfully and simply starts without KV.
+            metrics.inc("restore.kv_failed")
+            metrics.observe("restore.kv_ms", (time.monotonic() - started) * 1000.0)
             return False
+        metrics.observe("restore.kv_ms", (time.monotonic() - started) * 1000.0)
+        metrics.inc("restore.kv_hit" if restored else "restore.kv_miss")
+        return restored
 
     def _restore_snapshot(self, session):
         """Load this rank's snapshot for ``session`` if one exists."""
@@ -214,7 +246,11 @@ class WorkerControl:
         # An eviction that released this id wrote its snapshot from the writer
         # thread. Without this wait the store could still hold the previous
         # copy, or none at all, and the session would start with stale memory.
+        wait_started = time.monotonic()
         wait_snapshot(key)
+        metrics.observe(
+            "restore.memory_wait_ms", (time.monotonic() - wait_started) * 1000.0
+        )
         if not has_snapshot(
             self.sessions.pool,
             options["directory"],
@@ -223,7 +259,9 @@ class WorkerControl:
             backend=options["backend"],
             rank=options["rank"],
         ):
+            metrics.inc("restore.memory_miss")
             return False
+        load_started = time.monotonic()
         try:
             result = load_snapshot(
                 self.sessions.pool,
@@ -234,7 +272,16 @@ class WorkerControl:
         except (OSError, ValueError):
             # The snapshot vanished or does not match this server; the session
             # itself was created successfully, so serve it without memory.
+            metrics.inc("restore.memory_failed")
+            metrics.observe(
+                "restore.memory_load_ms",
+                (time.monotonic() - load_started) * 1000.0,
+            )
             return False
+        metrics.observe(
+            "restore.memory_load_ms", (time.monotonic() - load_started) * 1000.0
+        )
+        metrics.inc("restore.memory_hit")
         self.sessions.has_memory[session] = result["has_memory"]
         return True
 
@@ -256,7 +303,10 @@ class WorkerControl:
         has_memory = self.sessions.has_memory.get(victim, False)
         options = self._snapshot_options()
         key = snapshot_key(victim, options["backend"])
+        started = time.monotonic()
+        metrics.inc("evict.idle")
         if self.scheduler.ps.attn_tp_rank == 0:
+            snapshot_started = time.monotonic()
             defer_snapshot(
                 self.sessions.pool,
                 self.sessions.pool.sessions[victim],
@@ -266,8 +316,13 @@ class WorkerControl:
                 keep=self._retention(),
                 **options,
             )
+            metrics.observe(
+                "evict.memory_stage_ms",
+                (time.monotonic() - snapshot_started) * 1000.0,
+            )
         # Every rank owns a KV shard, so every rank swaps its own copy out, and
         # the capture has to happen while the slot still owns its rows.
+        kv_started = time.monotonic()
         pending = swap_out_session_kv(
             self.scheduler,
             victim,
@@ -276,6 +331,10 @@ class WorkerControl:
             identity=options["identity"],
             rank=options["rank"],
             retention=self._retention(),
+            wait=kv_sync(),
+        )
+        metrics.observe(
+            "evict.kv_submit_ms", (time.monotonic() - kv_started) * 1000.0
         )
         if victim in self.runtime.kv_sessions:
             self.runtime.kv_sessions.remove(victim)
@@ -283,8 +342,10 @@ class WorkerControl:
                 close_kv(self.scheduler, victim)
             else:
                 self.runtime.kv_pending[victim] = pending
+        metrics.gauge("kv.pending_sessions", len(self.runtime.kv_pending))
         self.sessions.reset(victim, close=True)
         self.sessions.last_accessed.pop(victim, None)
+        metrics.observe("evict.total_ms", (time.monotonic() - started) * 1000.0)
 
     def _release_pending_kv(self, session=None, *, wait=False):
         """Close native KV sessions whose deferred copy has landed.
@@ -309,13 +370,23 @@ class WorkerControl:
             done = self.runtime.kv_pending.pop(name, None)
             if done is None:
                 continue
+            started = time.monotonic()
             done.wait()
+            metrics.observe(
+                "kv.release_wait_ms", (time.monotonic() - started) * 1000.0
+            )
+            metrics.inc("kv.release.count")
+            metrics.gauge("kv.pending_sessions", len(self.runtime.kv_pending))
             try:
                 close_kv(self.scheduler, name)
             except SessionError:
                 # The native session expired or was closed out of band; there is
                 # nothing left to free, so dropping the record is correct.
                 logger.warning("Pending KV release for %r failed", name, exc_info=True)
+
+    def _metrics(self, envelope):
+        """Dump this worker's counters and timings for experiments."""
+        return metrics.snapshot(reset=bool(envelope.get("reset")))
 
     def _retention(self):
         """Auto-evicted snapshots to keep; derived from session capacity."""
@@ -528,6 +599,8 @@ class WorkerControl:
         Returns the evicted session id and whether it had memory to save.
         """
         victim = envelope.get("session")
+        metrics.inc("evict.explicit")
+        started = time.monotonic()
         if victim is not None:
             self.sessions.require(victim)
             if not self.sessions._is_evictable(victim):
@@ -582,6 +655,7 @@ class WorkerControl:
         self.sessions.reset(victim, close=True)
         # Drop the LRU record too so a future re-create starts fresh.
         self.sessions.last_accessed.pop(victim, None)
+        metrics.observe("evict.explicit_ms", (time.monotonic() - started) * 1000.0)
         return {
             "evicted": victim,
             "has_memory": has_memory,

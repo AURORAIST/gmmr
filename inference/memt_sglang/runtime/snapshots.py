@@ -7,12 +7,14 @@ import queue
 import re
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 
 import torch
 
 from memt_sglang.protocol import SNAPSHOT_FORMAT
+from memt_sglang.runtime import metrics
 from memt_sglang.runtime.config import (
     EVICTION_QUEUE_DEPTH,
     MAX_SNAPSHOT_NAME_LENGTH,
@@ -549,7 +551,12 @@ def defer_snapshot(
 
     Returns the completion event of the queued write.
     """
+    copy_started = time.monotonic()
     layers = _host_copy(pool, slot) if has_memory else {}
+    if has_memory:
+        metrics.observe(
+            "snapshot.host_copy_ms", (time.monotonic() - copy_started) * 1000.0
+        )
     # Stage before queueing: a create of this id may land while the write is
     # still pending, and the host copy is complete either way.
     stage(snapshot_id, "memory", layers)
@@ -605,6 +612,8 @@ class _SnapshotWriter:
             with self._lock:
                 self._forget(snapshot_id, done)
             raise
+        metrics.gauge("writer.queue_depth", float(self._queue.qsize()))
+        metrics.inc("writer.submitted")
         return done
 
     def wait(self, snapshot_id):
@@ -619,15 +628,22 @@ class _SnapshotWriter:
             if job is None:
                 return
             snapshot_id, write, done = job
+            metrics.gauge("writer.queue_depth", float(self._queue.qsize()))
+            started = time.monotonic()
             try:
                 write()
+                metrics.inc("writer.completed")
             except Exception:
                 # A lost snapshot costs a restore, never a request: the session
                 # was already released and its client holds the only other copy.
+                metrics.inc("writer.failed")
                 logger.warning(
                     "Deferred snapshot %r failed", snapshot_id, exc_info=True
                 )
             finally:
+                metrics.observe(
+                    "writer.job_ms", (time.monotonic() - started) * 1000.0
+                )
                 with self._lock:
                     self._forget(snapshot_id, done)
                 done.set()
@@ -647,6 +663,29 @@ _WRITER = _SnapshotWriter()
 # Evicted state kept in host memory, bounded by ``prefetch_sessions``.
 _STAGE = OrderedDict()
 _STAGE_LOCK = threading.RLock()
+
+
+def _payload_nbytes(payload):
+    """Bytes held by one staged payload (a tensor dict or ``(length, dict)``)."""
+    if isinstance(payload, dict):
+        tensors = payload.values()
+    elif isinstance(payload, tuple) and len(payload) == 2:
+        tensors = payload[1].values() if isinstance(payload[1], dict) else ()
+    else:
+        tensors = ()
+    total = 0
+    for tensor in tensors:
+        if hasattr(tensor, "numel") and hasattr(tensor, "element_size"):
+            total += tensor.numel() * tensor.element_size()
+    return total
+
+
+def _stage_usage():
+    return len(_STAGE), sum(
+        _payload_nbytes(payload)
+        for entry in _STAGE.values()
+        for payload in entry.values()
+    )
 
 
 def stage(snapshot_id, kind, payload):
@@ -669,6 +708,9 @@ def stage(snapshot_id, kind, payload):
         _STAGE.move_to_end(snapshot_id)
         while len(_STAGE) > limit:
             _STAGE.popitem(last=False)
+        entries, nbytes = _stage_usage()
+        metrics.gauge("stage.entries", float(entries))
+        metrics.gauge("stage.bytes", float(nbytes))
 
 
 def staged(snapshot_id):
@@ -676,7 +718,9 @@ def staged(snapshot_id):
     with _STAGE_LOCK:
         entry = _STAGE.get(snapshot_id)
         if entry is None:
+            metrics.inc("stage.miss")
             return None
+        metrics.inc("stage.hit")
         _STAGE.move_to_end(snapshot_id)
         return dict(entry)
 
@@ -690,8 +734,14 @@ def unstage(snapshot_id, kind=None):
         if kind is not None:
             entry.pop(kind, None)
             if entry:
+                entries, nbytes = _stage_usage()
+                metrics.gauge("stage.entries", float(entries))
+                metrics.gauge("stage.bytes", float(nbytes))
                 return
         _STAGE.pop(snapshot_id, None)
+        entries, nbytes = _stage_usage()
+        metrics.gauge("stage.entries", float(entries))
+        metrics.gauge("stage.bytes", float(nbytes))
 
 
 def defer_write(snapshot_id, write):

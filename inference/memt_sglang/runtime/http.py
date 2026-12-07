@@ -32,7 +32,11 @@ def install_http(http_server, identity, *, dp_size):
             "kv_retention": bool(manager.server_args.enable_streaming_session),
         }
 
+    async def metrics(reset: bool = False):
+        return await service.rank_metrics(reset=reset)
+
     http_server.app.add_api_route("/memt/identity", get_identity, methods=["GET"])
     http_server.app.add_api_route("/memt/capabilities", capabilities, methods=["GET"])
+    http_server.app.add_api_route("/memt/metrics", metrics, methods=["GET"])
     http_server.app.add_middleware(MemoryRequestMiddleware, service=service)
     return service
