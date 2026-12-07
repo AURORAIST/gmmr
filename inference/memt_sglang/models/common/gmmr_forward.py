@@ -1,9 +1,9 @@
-"""Opt-in R2c single-sample CUDA memory-layer forward.
+"""Opt-in native CUDA memory-layer forward over GMMR-managed Head Pages.
 
 Use native projections and WY preparation, lease a head only when needed,
 and run the recurrence directly into the transaction-owned candidate.
-Only state input/output Pages are managed in this revision; other tensors
-are ordinary model workspace. Numerical conformance requires CUDA testing.
+The two-slot path can use per-flight TileScratch and coordinate-scoped live
+VABP selection. Numerical conformance still requires CUDA checkpoint testing.
 """
 from contextlib import nullcontext
 
@@ -249,15 +249,8 @@ def _build_head_tile_scratch(adapter, hidden, *, deepseek):
     heads = tuple(adapter.contract.matrices)
     if not heads:
         raise ValueError("Native memory layer has no Head descriptors")
-    backend_heads = tuple(
-        adapter._backend._heads[d.matrix_id] for d in heads
-    ) if hasattr(adapter, "_backend") else ()
-    if backend_heads:
-        max_rows = max(head.rows for head in backend_heads)
-        max_columns = max(head.columns for head in backend_heads)
-    else:
-        # The adapter contract uses one uniform K x V geometry per layer.
-        max_rows, max_columns = adapter._head_rows, adapter._head_cols
+    # The adapter contract uses one uniform K x V geometry per Layer.
+    max_rows, max_columns = adapter._head_rows, adapter._head_cols
 
     raw_bytes = 4 * len(hidden) * max_rows
     specs = [
