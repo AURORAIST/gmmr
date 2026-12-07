@@ -25,7 +25,11 @@
 | R3.5 四模式 Benchmark Runner | 尚未实现 | 否 |
 | R3.5 CUPTI 非对称传输校验 | 现有 tracer 不支持 | 否 |
 | R3.5 真实 CUDA 性能与物理重叠 | 尚无当前 R3.4/VABP 结果 | 否 |
-| Task Ready Window 独立收益 | 尚未单独测量 | 否 |\n| R4.1 MemT Native VABP Integration | 两仓库代码与测试已提交；已迁入 `research/r4.2-prep-a` | 只能作为集成实现证据，不能替代 CUDA 验收 |\n| R3.5-Prep-A G1 | 每个 Observation 预构建不可变 Evictable Index 与 Available Version Set；回归测试已写 | 测试与 CPU 微基准尚未运行 |\n| R3.5-Prep-A G2 | Serial / Pipeline 共用坐标 Deferred Queue，完整扫描后才报全局阻塞；回归测试已写 | 测试尚未运行 |\n| R3.5-Prep-A G3 | Task 窗口阻塞后分块扫描；部分 Prefix 不再证明整个 Task 不可执行 | 测试尚未运行 |
+| Task Ready Window 独立收益 | 尚未单独测量 | 否 |
+| R4.1 MemT Native VABP Integration | 两仓库代码与测试已提交；已迁入 `research/r4.2-prep-a` | 只能作为集成实现证据，不能替代 CUDA 验收 |
+| R3.5-Prep-A G1 | 每个 Observation 预构建不可变 Evictable Index 与 Available Version Set；回归测试已写 | 测试与 CPU 微基准尚未运行 |
+| R3.5-Prep-A G2 | Serial / Pipeline 共用坐标 Deferred Queue，完整扫描后才报全局阻塞；回归测试已写 | 测试尚未运行 |
+| R3.5-Prep-A G3 | Task 窗口阻塞后分块扫描；部分 Prefix 不再证明整个 Task 不可执行 | 测试尚未运行 |
 
 ### 0.2 推进原则
 
