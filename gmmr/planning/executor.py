@@ -14,7 +14,9 @@ from ..execution.page_output_plan import BoundSource, PageOutputPlan
 from ..core.transaction import CommitResult
 from .live_pages import LivePageReport, execute_live_page_plan
 from .tile_scratch import TileScratchAdmission, preflight_tile_scratch
-from .live_tasks import LiveTaskReport, LiveTaskScheduler, prefix_cost
+from .live_tasks import LiveTaskReport, LiveTaskScheduler, score_prefix
+from .resource_availability import observe_resources
+from ..execution.compute_scope import ScratchLifetimePlan
 from .footprint import BatchBindings, VersionAwareCostModel
 from .task import BatchSpec
 from .vabp import PlanReport, VABPPlanner
@@ -57,7 +59,7 @@ class BatchExecutionError(RuntimeError):
 
     def __init__(
         self,
-        task_id: str,
+        task_id: str | None,
         completed_task_ids,
         committed_task_ids,
         completed_results,
@@ -68,8 +70,9 @@ class BatchExecutionError(RuntimeError):
         self.committed_task_ids = tuple(committed_task_ids)
         self.completed_results = MappingProxyType(dict(completed_results))
         self.cause = cause
+        location = "before dispatch" if task_id is None else f"at task {task_id!r}"
         super().__init__(
-            f"VABP batch stopped at task {task_id!r}; "
+            f"VABP batch stopped {location}; "
             f"{len(self.completed_task_ids)} task(s) completed and "
             f"{len(self.committed_task_ids)} task(s) committed: {cause}"
         )
@@ -347,7 +350,7 @@ class VABPExecutor:
         check_metadata_room(self.runtime, metadata_required)
         return admissions
 
-    def _live_task_score(self, task, admission, bindings):
+    def _live_task_score(self, task, admission, bindings, observation):
         with ExitStack() as stack:
             snapshots = self._source_snapshots(task, bindings, stack)
             descriptors = tuple(h.descriptor(s) for h, s in zip(task.sources, snapshots))
@@ -360,8 +363,11 @@ class VABPExecutor:
             plan = PageOutputPlan(self.runtime, tuple(BoundSource(h, s) for h, s in
                                                      zip(task.sources, snapshots, strict=True)),
                                   admission.output_descriptor, operation.policy)
-            return (prefix_cost(plan, self.runtime.device_residency,
-                                tile_window=operation.ready_window),
+            scratch_layout = None if operation.scratch is None else ScratchLifetimePlan.build(
+                operation.scratch.specs, operation.scratch.lifetimes,
+                alignment=self.runtime.device_pool.alignment)
+            return (score_prefix(plan, observation, tile_window=operation.ready_window,
+                                 scratch_layout=scratch_layout),
                     tuple(s.manifest_id for s in snapshots))
 
     @staticmethod
@@ -419,18 +425,30 @@ class VABPExecutor:
                     # cycles) before publication. Its order is not used for dispatch.
                     _, dependencies = VABPPlanner._dependencies(batch)
 
-                    def score(task_id):
+                    def observe():
+                        manager = self.runtime.device_residency
+                        manager.reap()
+                        return observe_resources(manager)
+
+                    def score(task_id, observation):
                         try:
-                            return self._live_task_score(tasks[task_id], admissions[task_id], bindings)
+                            return self._live_task_score(tasks[task_id], admissions[task_id], bindings,
+                                                         observation)
                         except Exception as exc:
                             raise BatchExecutionError(task_id, completed, committed, results, exc) from exc
 
                     live_scheduler = LiveTaskScheduler(dependencies, score,
-                                                       window=self.live_task_window)
+                                                       window=self.live_task_window, observe=observe)
 
                     def live_order():
                         while len(completed) < len(tasks):
-                            yield live_scheduler.select(completed)
+                            try:
+                                task_id = live_scheduler.select(completed)
+                            except BatchExecutionError:
+                                raise
+                            except Exception as exc:
+                                raise BatchExecutionError(None, completed, committed, results, exc) from exc
+                            yield task_id
 
                     order = live_order()
 
