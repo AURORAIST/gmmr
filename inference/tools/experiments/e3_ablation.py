@@ -16,11 +16,21 @@ from .replay import run_replay
 from .workloads import synthetic_sessions
 
 CONFIGS = [
-    {"name": "cost_async_prefetch", "env": {}, "backend": "file"},
-    {"name": "lru", "env": {"MEMT_EVICTION_POLICY": "lru"}, "backend": "file"},
-    {"name": "no_prefetch", "env": {"MEMT_PREFETCH_SESSIONS": "0"}, "backend": "file"},
+    # The inline capture is the safe default; the deferred KV copy is opt-in
+    # here so this ablation still measures it, but it is experimental.
+    {"name": "cost_async_prefetch", "env": {"MEMT_KV_SYNC": "0"}, "backend": "file"},
+    {
+        "name": "lru",
+        "env": {"MEMT_EVICTION_POLICY": "lru", "MEMT_KV_SYNC": "0"},
+        "backend": "file",
+    },
+    {
+        "name": "no_prefetch",
+        "env": {"MEMT_PREFETCH_SESSIONS": "0", "MEMT_KV_SYNC": "0"},
+        "backend": "file",
+    },
     {"name": "sync_kv", "env": {"MEMT_KV_SYNC": "1"}, "backend": "file"},
-    {"name": "gmmr", "env": {}, "backend": "gmmr"},
+    {"name": "gmmr", "env": {"MEMT_KV_SYNC": "0"}, "backend": "gmmr"},
 ]
 
 

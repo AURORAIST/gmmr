@@ -191,36 +191,37 @@ def swap_out(
     ``key`` is the memory snapshot key, so the KV write shares one writer queue
     slot with it and ``wait_snapshot(key)`` gates both before a restore.
 
-    ``wait=False`` queues the device-to-host copy together with the write on the
-    writer thread and returns that write's completion event; the caller must
-    keep the session's rows allocated until the event is set, because they are
-    the copy's source. That contract is what moves the copy off the create path
-    that evicts this session. ``wait=True`` does the copy inline (the caller
-    promises a durable copy and nothing is waiting on the slot) and returns
-    ``None``.
+    The device-to-host capture always runs on the caller (scheduler) thread,
+    which owns the session's rows and the forward stream. Only the disk write is
+    deferred to the writer thread. Capturing on the writer thread raced with the
+    scheduler under session churn and corrupted the KV allocator's free list;
+    ``wait=True`` additionally writes inline (the caller promises a durable copy
+    and nothing is waiting on the slot).
     """
 
+    path = kv_path(directory, session, rank)
+    if path is None:
+        return None
+    cache = _cache(scheduler)
+    capture_started = time.monotonic()
+    captured = capture(cache, session) if cache is not None else None
+    metrics.observe("kv.capture_ms", (time.monotonic() - capture_started) * 1000.0)
+    if captured is None:
+        # Evicting without a copy must also drop the previous one: the
+        # memory snapshot is about to be replaced, so a surviving KV copy
+        # would pair with the wrong memory on a restore.
+        metrics.inc("kv.capture_miss")
+        path.unlink(missing_ok=True)
+        return None
+    metrics.inc("kv.capture_hit")
+    length, layers = captured
+    metrics.gauge("kv.tokens", float(length))
+    # Host staging is the only prefetch that cannot fight capacity: a
+    # StatePool slot is a hard bound, so a resident restored session would
+    # be the next eviction victim.
+    stage(key, "kv", (length, layers))
+
     def write():
-        cache = _cache(scheduler)
-        capture_started = time.monotonic()
-        captured = capture(cache, session) if cache is not None else None
-        metrics.observe(
-            "kv.capture_ms", (time.monotonic() - capture_started) * 1000.0
-        )
-        if captured is None:
-            # Evicting without a copy must also drop the previous one: the
-            # memory snapshot is about to be replaced, so a surviving KV copy
-            # would pair with the wrong memory on a restore.
-            metrics.inc("kv.capture_miss")
-            path.unlink(missing_ok=True)
-            return
-        metrics.inc("kv.capture_hit")
-        length, layers = captured
-        metrics.gauge("kv.tokens", float(length))
-        # Host staging is the only prefetch that cannot fight capacity: a
-        # StatePool slot is a hard bound, so a resident restored session would
-        # be the next eviction victim.
-        stage(key, "kv", (length, layers))
         write_started = time.monotonic()
         _write(path, length, layers, identity=identity)
         metrics.observe("kv.write_ms", (time.monotonic() - write_started) * 1000.0)
@@ -233,9 +234,6 @@ def swap_out(
         _prune(directory, rank, keep=retention)
         metrics.observe("kv.prune_ms", (time.monotonic() - prune_started) * 1000.0)
 
-    path = kv_path(directory, session, rank)
-    if path is None:
-        return None
     if wait:
         write()
         return None

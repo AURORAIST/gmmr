@@ -274,7 +274,7 @@ class RoundTripTest(unittest.TestCase):
 
         self.assertTrue(kv_path(self.directory, "s", 0).is_file())
 
-    def test_deferred_copy_runs_after_the_call_returns(self):
+    def test_deferred_write_is_staged_before_the_call_returns(self):
         if prefetch_sessions() <= 0:
             self.skipTest("host staging is disabled")
         cache, kvcache, scheduler = build()
@@ -285,12 +285,15 @@ class RoundTripTest(unittest.TestCase):
         defer_write(self.key, gate.wait)
         try:
             self.assertIsNotNone(self.swap(scheduler, "s"))
-            self.assertNotIn("kv", staged(self.key) or {})
+            # The device-to-host capture runs on the scheduler thread; only the
+            # disk write may wait behind the gate.
+            self.assertIn("kv", staged(self.key) or {})
+            self.assertFalse(kv_path(self.directory, "s", 0).is_file())
         finally:
             gate.set()
         wait_snapshot(self.key)
 
-        self.assertIn("kv", staged(self.key))
+        self.assertTrue(kv_path(self.directory, "s", 0).is_file())
 
     def test_restore_never_overwrites_a_live_slot(self):
         cache, kvcache, scheduler = build()

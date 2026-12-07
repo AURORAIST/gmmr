@@ -87,12 +87,14 @@ def prefetch_sessions():
 
 
 def kv_sync():
-    """Run the session KV copy inline instead of on the writer thread.
+    """Run the session KV copy inline (default) instead of on the writer thread.
 
-    Only used to measure the deferred path against the synchronous one; the
-    default stays deferred so a capacity eviction does not pay for the copy.
+    The deferred path remains available for measurement with
+    ``MEMT_KV_SYNC=0``, but it is not safe under session churn: it has
+    corrupted the KV allocator's free list in the E2 crossover workload.
+    The default is inline so an eviction cannot race an in-flight forward.
     """
-    raw = os.environ.get("MEMT_KV_SYNC", "0").strip().lower()
+    raw = os.environ.get("MEMT_KV_SYNC", "1").strip().lower()
     return raw not in ("", "0", "false", "no", "off")
 
 

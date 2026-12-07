@@ -134,6 +134,8 @@ class WorkerControl:
             "memory_read": self.sessions.memory_read[session],
         }
 
+
+
     def _create(self, envelope):
         started = time.monotonic()
         session = envelope["session"]
@@ -338,10 +340,11 @@ class WorkerControl:
         )
         if victim in self.runtime.kv_sessions:
             self.runtime.kv_sessions.remove(victim)
-            if pending is None:
-                close_kv(self.scheduler, victim)
-            else:
-                self.runtime.kv_pending[victim] = pending
+            # The capture already copied the rows on this thread, so the native
+            # session can be closed now. Keeping it open until the deferred disk
+            # write lands left a window where a reused req slot was freed again,
+            # corrupting the KV allocator. The disk write itself stays queued.
+            close_kv(self.scheduler, victim)
         metrics.gauge("kv.pending_sessions", len(self.runtime.kv_pending))
         self.sessions.reset(victim, close=True)
         self.sessions.last_accessed.pop(victim, None)

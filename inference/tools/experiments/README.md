@@ -61,6 +61,9 @@ storage growth, and E7 the sensitivity panels.
 
 - Single RTX 5090, SGLang 0.5.16, unquantized BF16 weights, greedy decoding
   where exactness is compared.
+- Session KV copies run inline by default (`MEMT_KV_SYNC=1`). The deferred
+  copy (`MEMT_KV_SYNC=0`) is opt-in and experimental: under E2 session churn it
+  corrupted the KV allocator's free list.
 - Workloads are synthetic agent sessions. `workloads.load_trace()` accepts a
   TraceLab-shaped replay file, but the matrix above does not include a trace
   run yet.
