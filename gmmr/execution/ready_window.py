@@ -74,6 +74,7 @@ class DeferredReadyWindow:
             candidates = [self.plan.tile(coordinate) for coordinate in coordinates]
             try:
                 selected_coordinate = selector(tuple(candidates))
+                selected = self._take_selected(candidates, selected_coordinate)
             except ResourceBudgetExceeded as exc:
                 last_error = exc
                 self._defer(coordinates)
@@ -84,7 +85,6 @@ class DeferredReadyWindow:
                 self._defer(coordinates)
                 self._defer(current_coordinates)
                 raise
-            selected = self._take_selected(candidates, selected_coordinate)
             self._defer(
                 tile.coordinate for tile in candidates if tile is not selected
             )
@@ -93,12 +93,17 @@ class DeferredReadyWindow:
             return selected, scanned
 
         while True:
-            candidates = list(islice(self._source, self.window))
+            try:
+                candidates = list(islice(self._source, self.window))
+            except BaseException:
+                self._defer(current_coordinates)
+                raise
             if not candidates:
                 break
             coordinates = [tile.coordinate for tile in candidates]
             try:
                 selected_coordinate = selector(tuple(candidates))
+                selected = self._take_selected(candidates, selected_coordinate)
             except ResourceBudgetExceeded as exc:
                 last_error = exc
                 self._defer(coordinates)
@@ -108,7 +113,6 @@ class DeferredReadyWindow:
                 self._defer(coordinates)
                 self._defer(current_coordinates)
                 raise
-            selected = self._take_selected(candidates, selected_coordinate)
             self._defer(
                 tile.coordinate for tile in candidates if tile is not selected
             )
