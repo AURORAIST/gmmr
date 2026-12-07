@@ -1,6 +1,6 @@
 """Bounded task-level selection over actual, published PageVersions."""
 from dataclasses import dataclass
-from itertools import islice
+from itertools import chain, islice
 from time import perf_counter
 
 from ..errors import ResourceBudgetExceeded
@@ -13,25 +13,32 @@ class TaskPrefixScore:
     tile_count: int
     obstructions: tuple
     complete: bool = False
+    blocked_tile_count: int | None = None
+    feasibility_scanned_tiles: int = 0
 
     @property
     def blocked(self):
-        # A blocked prefix is not proof that a larger Task has no feasible Tile.
+        blocked_count = (len(self.obstructions) if self.blocked_tile_count is None
+                         else self.blocked_tile_count)
         return (self.complete and self.tile_count > 0
-                and len(self.obstructions) == self.tile_count)
+                and blocked_count == self.tile_count)
 
 
 class TaskWindowBlocked(ResourceBudgetExceeded):
     """No dependency-ready Task can start after a complete bounded-chunk scan."""
 
-    def __init__(self, blocked_tasks, ready_count, *, scanned_count=None):
+    def __init__(self, blocked_tasks, ready_count, *, scanned_count=None,
+                 feasibility_scanned_tiles=0):
         self.blocked_tasks = tuple(blocked_tasks)
         self.blocked_task_ids = tuple(task_id for task_id, _ in self.blocked_tasks)
         self.ready_count = ready_count
         self.scanned_count = (len(self.blocked_tasks) if scanned_count is None
                               else scanned_count)
+        self.feasibility_scanned_tiles = feasibility_scanned_tiles
         super().__init__(f"All dependency-ready Tasks blocked after scanning "
-                         f"{self.scanned_count} of {ready_count}: {self.blocked_tasks}")
+                         f"{self.scanned_count} of {ready_count}; "
+                         f"suffix Tiles inspected={feasibility_scanned_tiles}: "
+                         f"{self.blocked_tasks}")
 
 
 @dataclass(frozen=True)
@@ -43,6 +50,7 @@ class LiveTaskChoice:
     scored_count: int
     blocked_task_ids: tuple[str, ...] = ()
     deferred_scan_count: int = 0
+    feasibility_scanned_tiles: int = 0
 
 
 @dataclass(frozen=True)
@@ -61,6 +69,10 @@ class LiveTaskReport:
     @property
     def prefix_missing_bytes(self):
         return sum(choice.prefix_missing_bytes for choice in self.choices)
+
+    @property
+    def feasibility_scanned_tiles(self):
+        return sum(choice.feasibility_scanned_tiles for choice in self.choices)
 
 
 class LiveTaskScheduler:
@@ -93,14 +105,16 @@ class LiveTaskScheduler:
         eligible = []
         scored_count = 0
         deferred_scan_count = 0
+        feasibility_scanned_tiles = 0
 
         def score_chunk(task_ids):
-            nonlocal scored_count
+            nonlocal scored_count, feasibility_scanned_tiles
             chunk_eligible = []
             for task_id in task_ids:
                 score, manifests = self.score(task_id, observation)
                 scored[task_id] = (score, manifests)
                 scored_count += 1
+                feasibility_scanned_tiles += score.feasibility_scanned_tiles
                 if score.blocked:
                     blocked.append((task_id, score.obstructions))
                 else:
@@ -120,7 +134,8 @@ class LiveTaskScheduler:
 
         if not eligible:
             raise TaskWindowBlocked(
-                blocked, len(ready), scanned_count=scored_count
+                blocked, len(ready), scanned_count=scored_count,
+                feasibility_scanned_tiles=feasibility_scanned_tiles,
             )
 
         chosen, missing = choose_ready(
@@ -130,6 +145,7 @@ class LiveTaskScheduler:
         self.choices.append(LiveTaskChoice(
             chosen, scored[chosen][1], missing, len(ready), scored_count,
             tuple(task_id for task_id, _ in blocked), deferred_scan_count,
+            feasibility_scanned_tiles,
         ))
         self.seconds += perf_counter() - started
         return chosen
@@ -157,15 +173,20 @@ def prefix_cost(plan, residency, *, tile_window):
 
 
 def score_prefix(plan, observation, *, tile_window, scratch_layout=None):
-    """Score a bounded prefix without treating it as whole-Task admission.
+    """Rank a bounded Tile prefix and prove whole-Task blockage when necessary.
 
-    A Task is proven blocked only when the inspected prefix is the entire Task
-    and every Tile in it is obstructed. If more Tiles remain, Tile-level
-    deferred scanning is responsible for finding a feasible later coordinate.
+    The prefix supplies the ranking cost. If every Tile in an incomplete
+    prefix is blocked, inspect the remaining Tiles lazily until either a
+    feasible Tile is found or the whole Task is proven blocked. This avoids
+    both prefix false-negatives and selecting a Task that later cannot make
+    progress while another dependency-ready Task could.
     """
+    if type(tile_window) is not int or tile_window <= 0:
+        raise ValueError("tile_window must be a positive integer")
     tiles_iter = iter(plan.iter_tiles())
     tiles = list(islice(tiles_iter, tile_window))
-    complete = next(tiles_iter, None) is None
+    first_after_prefix = next(tiles_iter, None)
+    complete = first_after_prefix is None
     seen = set()
     missing = count = 0
     blocked = []
@@ -180,5 +201,28 @@ def score_prefix(plan, observation, *, tile_window, scratch_layout=None):
                 seen.add(key)
                 if key not in observation.available_versions:
                     missing += page.byte_length
-    return TaskPrefixScore(missing, count, tuple(blocked), complete)
 
+    blocked_count = len(blocked)
+    if complete or blocked_count < count:
+        return TaskPrefixScore(
+            missing, count, tuple(blocked), complete, blocked_count, 0
+        )
+
+    # The whole inspected prefix is blocked but the Task continues. Continue
+    # with a streaming feasibility probe; retain no full Task/Tile plan.
+    feasibility_scanned = 0
+    for tile in chain((first_after_prefix,), tiles_iter):
+        feasibility_scanned += 1
+        reason = observation.obstruction(tile, plan.output.dtype, scratch_layout)
+        if reason is None:
+            return TaskPrefixScore(
+                missing, count + feasibility_scanned, tuple(blocked),
+                False, blocked_count, feasibility_scanned,
+            )
+        blocked_count += 1
+
+    total_tiles = count + feasibility_scanned
+    return TaskPrefixScore(
+        missing, total_tiles, tuple(blocked), True,
+        blocked_count, feasibility_scanned,
+    )
