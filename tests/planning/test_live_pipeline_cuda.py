@@ -110,7 +110,7 @@ class LivePipelineCudaTests(unittest.TestCase):
             destination = _make_matrix(runtime, destination_values)
 
             def fanout(inputs, output, workspace, tile, stream):
-                torch.copy(inputs.pages[0], output)
+                torch.add(inputs.pages[0], 0, out=output)
 
             operation = PageTaskOperation(
                 ReuseFirstPage(), fanout, ready_window=4, pipeline_depth=2
