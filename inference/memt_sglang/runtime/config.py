@@ -19,9 +19,13 @@ MAX_CONTROL_ARGUMENT_LENGTH = 512
 MAX_TRANSACTION_RECEIPTS = 1024
 # Snapshot file names: [A-Za-z0-9_.-]{1,MAX_SNAPSHOT_NAME_LENGTH}.safetensors.
 MAX_SNAPSHOT_NAME_LENGTH = 120
-# Auto-evicted snapshots kept per rank; older ones are reclaimed on the next
-# eviction. 0 keeps every snapshot and disables reclamation.
-SNAPSHOT_RETENTION = 1024
+# Auto-evicted snapshots kept per rank when MEMT_SNAPSHOT_RETENTION is unset;
+# older ones are reclaimed on the next eviction. The default is derived rather
+# than fixed: a snapshot is only useful for a session that fits on this rank, so
+# keeping a few generations per hostable session bounds the directory by
+# capacity instead of by how long the process has been up.
+SNAPSHOT_RETENTION_PER_SESSION = 4
+SNAPSHOT_RETENTION_FLOOR = 4
 # Eviction victim ranking. "cost" prefers the session whose loss is cheapest to
 # undo and breaks ties by recency; "lru" is pure recency.
 EVICTION_POLICY = "cost"
@@ -46,9 +50,21 @@ def control_timeout_seconds():
     return value
 
 
-def snapshot_retention():
-    """How many auto-evicted snapshots this rank keeps; 0 means unlimited."""
-    raw = os.environ.get("MEMT_SNAPSHOT_RETENTION", SNAPSHOT_RETENTION)
+def snapshot_retention(sessions=None):
+    """How many auto-evicted snapshots this rank keeps; 0 means unlimited.
+
+    An unset ``MEMT_SNAPSHOT_RETENTION`` derives the bound from ``sessions``,
+    how many sessions this rank can host: more than that many generations is
+    dead weight, because the sessions the older ones belong to can only come
+    back by evicting a newer one first. Callers that do not know the capacity
+    still get the floor, which covers a single-session deployment.
+    """
+    raw = os.environ.get("MEMT_SNAPSHOT_RETENTION")
+    if raw is None:
+        return max(
+            SNAPSHOT_RETENTION_FLOOR,
+            SNAPSHOT_RETENTION_PER_SESSION * (sessions or 0),
+        )
     try:
         value = int(raw)
     except (TypeError, ValueError):

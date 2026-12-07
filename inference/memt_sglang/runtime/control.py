@@ -6,6 +6,7 @@ retain native handling. There is no new pickle message, socket or global flush.
 
 import asyncio
 import json
+import logging
 import os
 from uuid import uuid4
 
@@ -16,7 +17,11 @@ from memt_sglang.protocol import (
     UnknownSessionError,
     validate_boolean,
 )
-from memt_sglang.runtime.config import control_timeout_seconds, eviction_policy
+from memt_sglang.runtime.config import (
+    control_timeout_seconds,
+    eviction_policy,
+    snapshot_retention,
+)
 from memt_sglang.runtime.kv import close_kv, kv_status, open_kv, reset_kv
 from memt_sglang.runtime.session_kv import restore as restore_session_kv
 from memt_sglang.runtime.session_kv import swap_out as swap_out_session_kv
@@ -32,6 +37,8 @@ from memt_sglang.runtime.snapshots import (
 )
 
 PREFIX = "memt-control-v1:"
+
+logger = logging.getLogger(__name__)
 
 
 class ControlChannel:
@@ -84,6 +91,10 @@ class WorkerControl:
         self.sessions = self.runtime.worker_sessions
 
     def dispatch(self, envelope):
+        # Free the KV rows of evictions whose deferred copy has landed. Doing it
+        # here keeps every allocator call on the scheduler thread, and any
+        # control message is a fine moment: the rows stay valid while queued.
+        self._release_pending_kv()
         # Every control action counts as one touch; refresh LRU before dispatch.
         session = envelope.get("session")
         if session is not None:
@@ -123,6 +134,11 @@ class WorkerControl:
         session = envelope["session"]
         source = envelope.get("source")
         memory_read = envelope.get("memory_read", True)
+        # A capacity eviction of this id leaves its native KV session open until
+        # the queued copy lands. Re-creating the id must wait for that copy and
+        # release it first: otherwise ``open_kv`` collides with the session it
+        # is replacing, and a create without retain_kv would inherit stale rows.
+        self._release_pending_kv(session, wait=True)
         # The service owns the lease table, so it names the sessions a client is
         # still using; the worker's own idle check cannot see a lease handed out
         # but not yet used.
@@ -229,10 +245,13 @@ class WorkerControl:
         transaction), so we can safely export its memory without a request
         fence. Only rank 0 writes the snapshot; other ranks just close.
 
-        The write is deferred so its fsync stays off the create path that is
-        waiting for this slot. The host copy inside ``defer_snapshot`` is what
-        makes that safe: the slot is reused immediately afterwards and a later
-        create of this id waits for the queued write before restoring.
+        Both writes are deferred so neither the fsync nor the KV copy stays on
+        the create path that is waiting for this slot. The host copy inside
+        ``defer_snapshot`` is what makes the memory write safe: the slot is
+        reused immediately afterwards and a later create of this id waits for
+        the queued write before restoring. The KV copy is not read again until
+        its rows are freed, so those rows are kept allocated and released by
+        ``_release_pending_kv`` once the writer reports the copy.
         """
         has_memory = self.sessions.has_memory.get(victim, False)
         options = self._snapshot_options()
@@ -244,24 +263,63 @@ class WorkerControl:
                 key,
                 overwrite=True,
                 has_memory=has_memory,
+                keep=self._retention(),
                 **options,
             )
         # Every rank owns a KV shard, so every rank swaps its own copy out, and
-        # the capture has to happen before ``close_kv`` returns the indices to
-        # the allocator.
-        swap_out_session_kv(
+        # the capture has to happen while the slot still owns its rows.
+        pending = swap_out_session_kv(
             self.scheduler,
             victim,
             key=key,
             directory=options["directory"],
             identity=options["identity"],
             rank=options["rank"],
+            retention=self._retention(),
         )
         if victim in self.runtime.kv_sessions:
-            close_kv(self.scheduler, victim)
             self.runtime.kv_sessions.remove(victim)
+            if pending is None:
+                close_kv(self.scheduler, victim)
+            else:
+                self.runtime.kv_pending[victim] = pending
         self.sessions.reset(victim, close=True)
         self.sessions.last_accessed.pop(victim, None)
+
+    def _release_pending_kv(self, session=None, *, wait=False):
+        """Close native KV sessions whose deferred copy has landed.
+
+        Runs on the scheduler thread, which owns the KV allocator: an eviction
+        keeps its rows allocated precisely so the copy stays valid off this
+        thread, and only this call may free them. With ``session`` it blocks
+        for that session's copy; without it, it only picks up copies that are
+        already written, so an ordinary control message never waits on a write
+        it did not ask for.
+        """
+        names = (
+            [session]
+            if session is not None
+            else [
+                name
+                for name, done in self.runtime.kv_pending.items()
+                if done.is_set()
+            ]
+        )
+        for name in names:
+            done = self.runtime.kv_pending.pop(name, None)
+            if done is None:
+                continue
+            done.wait()
+            try:
+                close_kv(self.scheduler, name)
+            except SessionError:
+                # The native session expired or was closed out of band; there is
+                # nothing left to free, so dropping the record is correct.
+                logger.warning("Pending KV release for %r failed", name, exc_info=True)
+
+    def _retention(self):
+        """Auto-evicted snapshots to keep; derived from session capacity."""
+        return snapshot_retention(self.sessions.pool.max_sessions)
 
     def _eviction_cost(self):
         """Victim cost function for the configured eviction policy.
@@ -503,6 +561,7 @@ class WorkerControl:
                 identity=options["identity"],
                 backend=options["backend"],
                 rank=options["rank"],
+                keep=self._retention(),
             )
         # Export succeeded; now close the session to return its slot. The KV
         # copy is written inline because this call promises a durable copy and
@@ -514,6 +573,7 @@ class WorkerControl:
             directory=options["directory"],
             identity=options["identity"],
             rank=options["rank"],
+            retention=self._retention(),
             wait=True,
         )
         if victim in self.runtime.kv_sessions:

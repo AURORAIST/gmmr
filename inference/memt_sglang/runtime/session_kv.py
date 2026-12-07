@@ -7,6 +7,9 @@ whole conversation. Now the committed prefix travels with the memory snapshot.
 Capture runs *before* ``close_kv``: freeing a session returns its KV indices to
 the allocator, and the next allocation can write into them immediately, so the
 device-to-host copy is the last moment the rows still belong to this session.
+The deferred path below relies on exactly that ordering -- it keeps the rows
+allocated until the copy lands, so the copy itself can run off the scheduler
+thread and only the release stays on it.
 
 Storage is one file per rank (``kv/rank-<r>/<session>.kv``) for the committed
 prefix. Ranks own different KV shards, so they cannot share a file, and the
@@ -176,43 +179,47 @@ def _prune(directory, rank, keep=None):
         path.unlink(missing_ok=True)
 
 
-def swap_out(scheduler, session, *, key, directory, identity, rank, wait=False):
+def swap_out(
+    scheduler, session, *, key, directory, identity, rank, retention=None, wait=False
+):
     """Store this session's KV for a later restore, or drop a stale copy.
 
     ``key`` is the memory snapshot key, so the KV write shares one writer queue
     slot with it and ``wait_snapshot(key)`` gates both before a restore.
 
-    ``wait=False`` keeps the fsync off the create path that evicts this
-    session; the host copy below is what makes that safe (see ``capture``).
+    ``wait=False`` queues the device-to-host copy together with the write on the
+    writer thread and returns that write's completion event; the caller must
+    keep the session's rows allocated until the event is set, because they are
+    the copy's source. That contract is what moves the copy off the create path
+    that evicts this session. ``wait=True`` does the copy inline (the caller
+    promises a durable copy and nothing is waiting on the slot) and returns
+    ``None``.
     """
-    path = kv_path(directory, session, rank)
-    if path is None:
-        return
-    cache = _cache(scheduler)
-    captured = capture(cache, session) if cache is not None else None
-    if captured is None:
-        # Evicting without a copy must also drop the previous one: the memory
-        # snapshot is about to be replaced, so a surviving KV copy would pair
-        # with the wrong memory on a restore.
 
-        def write():
+    def write():
+        cache = _cache(scheduler)
+        captured = capture(cache, session) if cache is not None else None
+        if captured is None:
+            # Evicting without a copy must also drop the previous one: the
+            # memory snapshot is about to be replaced, so a surviving KV copy
+            # would pair with the wrong memory on a restore.
             path.unlink(missing_ok=True)
-
-    else:
+            return
         length, layers = captured
         # Host staging is the only prefetch that cannot fight capacity: a
         # StatePool slot is a hard bound, so a resident restored session would
         # be the next eviction victim.
         stage(key, "kv", (length, layers))
+        _write(path, length, layers, identity=identity)
+        _prune(directory, rank, keep=retention)
 
-        def write():
-            _write(path, length, layers, identity=identity)
-            _prune(directory, rank)
-
+    path = kv_path(directory, session, rank)
+    if path is None:
+        return None
     if wait:
         write()
-        return
-    defer_write(key, write)
+        return None
+    return defer_write(key, write)
 
 
 def _install_slot(cache, session, req_pool_idx, length):

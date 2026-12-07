@@ -1,6 +1,7 @@
 """Snapshot reclamation: only auto-evicted copies are retired, oldest first."""
 
 import json
+import os
 import tempfile
 import unittest
 from importlib.util import find_spec
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import torch
 
+from memt_sglang.runtime.config import snapshot_retention
 from memt_sglang.runtime.snapshots import (
     close_stores,
     list_snapshots,
@@ -195,6 +197,34 @@ class SnapshotPruneTest(unittest.TestCase):
                 identity=IDENTITY,
                 backend="gmmr",
             )
+
+
+class RetentionTest(unittest.TestCase):
+    """The default retention follows capacity, not how long the process ran."""
+
+    def setUp(self):
+        self.previous = os.environ.pop("MEMT_SNAPSHOT_RETENTION", None)
+
+    def tearDown(self):
+        os.environ.pop("MEMT_SNAPSHOT_RETENTION", None)
+        if self.previous is not None:
+            os.environ["MEMT_SNAPSHOT_RETENTION"] = self.previous
+
+    def test_unset_retention_is_a_multiple_of_session_capacity(self):
+        self.assertEqual(snapshot_retention(2), 8)
+        self.assertEqual(snapshot_retention(16), 64)
+        # A caller without the capacity still gets the single-session floor.
+        self.assertEqual(snapshot_retention(), 4)
+
+    def test_explicit_retention_still_wins(self):
+        os.environ["MEMT_SNAPSHOT_RETENTION"] = "3"
+        self.assertEqual(snapshot_retention(16), 3)
+
+    def test_invalid_retention_is_rejected(self):
+        for value in ("-1", "many"):
+            os.environ["MEMT_SNAPSHOT_RETENTION"] = value
+            with self.assertRaises(ValueError):
+                snapshot_retention(4)
 
 
 if __name__ == "__main__":

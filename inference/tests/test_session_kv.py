@@ -1,6 +1,7 @@
 """Session KV swap-out: the committed prefix survives an eviction."""
 
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -9,7 +10,7 @@ import torch
 
 from memt_sglang.runtime.config import prefetch_sessions
 from memt_sglang.runtime.session_kv import capture, kv_path, restore, swap_out
-from memt_sglang.runtime.snapshots import staged, wait_snapshot
+from memt_sglang.runtime.snapshots import defer_write, staged, wait_snapshot
 
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -264,11 +265,32 @@ class RoundTripTest(unittest.TestCase):
     def test_deferred_write_is_ordered_before_a_restore(self):
         cache, kvcache, scheduler = build()
         occupy(cache, kvcache, "s", [7, 3], committed=2)
-        self.swap(scheduler, "s")
+        done = self.swap(scheduler, "s")
+        # The copy reads the live rows, so the release waits for it: that is the
+        # contract a capacity eviction relies on to keep ``close_kv`` honest.
+        done.wait()
         cache.release_session("s")
         wait_snapshot(self.key)
 
         self.assertTrue(kv_path(self.directory, "s", 0).is_file())
+
+    def test_deferred_copy_runs_after_the_call_returns(self):
+        if prefetch_sessions() <= 0:
+            self.skipTest("host staging is disabled")
+        cache, kvcache, scheduler = build()
+        occupy(cache, kvcache, "s", [7, 3], committed=2)
+        # Hold the single writer thread so the deferred job cannot start; the
+        # same key puts this gate ahead of the KV write in the queue.
+        gate = threading.Event()
+        defer_write(self.key, gate.wait)
+        try:
+            self.assertIsNotNone(self.swap(scheduler, "s"))
+            self.assertNotIn("kv", staged(self.key) or {})
+        finally:
+            gate.set()
+        wait_snapshot(self.key)
+
+        self.assertIn("kv", staged(self.key))
 
     def test_restore_never_overwrites_a_live_slot(self):
         cache, kvcache, scheduler = build()
