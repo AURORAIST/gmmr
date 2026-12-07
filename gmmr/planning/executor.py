@@ -311,6 +311,25 @@ class VABPExecutor:
         check_metadata_room(self.runtime, metadata_required)
         return admissions
 
+    @staticmethod
+    def _validate_plan(batch, plan):
+        """Reject an invalid schedule before any task can publish a version."""
+        if not isinstance(plan, PlanReport) or not isinstance(plan.order, tuple):
+            raise ValueError("Invalid planner order: expected PlanReport with tuple order")
+        tasks, dependencies = VABPPlanner._dependencies(batch)
+        order = plan.order
+        if (len(order) != len(tasks) or any(not isinstance(task_id, str) for task_id in order)
+                or set(order) != set(tasks)):
+            raise ValueError("Invalid planner order: each task must appear exactly once")
+        completed = set()
+        for task_id in order:
+            missing = dependencies[task_id] - completed
+            if missing:
+                raise ValueError(
+                    f"Invalid planner order: task {task_id!r} precedes {sorted(missing)}"
+                )
+            completed.add(task_id)
+
     def execute(self, batch: BatchSpec) -> BatchExecutionResult:
         if not isinstance(batch, BatchSpec):
             raise TypeError("batch must be a BatchSpec")
@@ -329,6 +348,7 @@ class VABPExecutor:
                     cost=VersionAwareCostModel(bindings, admissions=admissions)
                 )
                 plan = planner.plan(batch)
+                self._validate_plan(batch, plan)
                 tasks = batch.by_id()
 
                 for task_id in plan.order:
