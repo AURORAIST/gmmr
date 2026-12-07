@@ -722,6 +722,20 @@ class PageResidencyManager:
                     self._remove_record_locked(page_version_id)
                 return True
 
+    def _lru_snapshot(self) -> tuple[tuple[str, int], ...]:
+        """Return a read-only (PageVersionId, bytes) snapshot, oldest first.
+
+        This is an internal observation hook for planning/diagnostics. Callers
+        must not mutate the returned order or treat it as a reservation.
+        """
+        with self._lock:
+            return tuple(
+                (page_version_id, record.info.byte_length)
+                for page_version_id in self._lru
+                if (record := self._records.get(page_version_id)) is not None
+                and record.state == "VALID"
+            )
+
     def get_replica(self, page_version_id: str) -> DeviceReplicaInfo | None:
         with self._lock:
             record = self._records.get(page_version_id)
