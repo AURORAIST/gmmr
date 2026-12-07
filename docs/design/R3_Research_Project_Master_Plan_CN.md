@@ -617,14 +617,29 @@ benchmarks/
 
 ### 8.2 代码与工具准备
 
-- [ ] G1 资源观测重复索引构造已优化或有测量证明其可接受。
-- [ ] G2 Tile Window 全阻塞 / 后续可执行 Tile 的行为有测试和明确策略。
-- [ ] G3 Task Window 全阻塞 / 窗口外可执行任务有测试和明确策略。
+- [ ] G1 每 Observation 一次索引/集合构造的回归测试通过；剩余 best-fit 区间模拟开销已量化。
+- [ ] G2 Serial 与 Pipeline DeferredReadyWindow 测试通过；全局无可行候选时有限终止，R4 坐标子集不越界。
+- [ ] G3 Task 窗口外扫描、全阻塞终止和 Prefix 不完整证明测试通过；DAG 依赖保持不变。
 - [ ] G6 CUPTI Trace 支持非对称 H2D / D2H 期望字节。
 - [ ] 四模式 Runner 已实现。
 - [ ] Runner 的 CPU Backend 控制测试全部通过。
 - [ ] 预分析模型脚本能生成可复现 JSON。
 - [ ] 旧不等价 Baseline 不再被用作 VABP 对照。
+
+#### R3.5-Prep-A G1–G3 targeted CPU regression commands
+
+```powershell
+python -m unittest tests.planning.test_resource_availability.ResourceAvailabilityTests.test_evictable_version_index_is_built_once_and_read_only -v
+
+python -m unittest tests.planning.test_live_pages.LivePageTests.test_scans_past_blocked_ready_window_and_retries_deferred_tiles -v
+
+python -m unittest tests.planning.test_live_pipeline.LivePipelineTests.test_pipeline_scans_past_blocked_window_and_retries_deferred_coordinates -v
+
+python -m unittest tests.planning.test_live_tasks -v
+```
+
+These tests are committed but have **not** been executed in the current
+environment. A successful GitHub content write is not a test result.
 
 ### 8.3 软件正确性验收
 
