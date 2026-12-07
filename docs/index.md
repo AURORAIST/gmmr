@@ -17,6 +17,7 @@ execution.
 - [R3.5 performance measurement protocol](design/R3.5_Performance_Measurement_Protocol.md)
 - [R3.5 experiment decision matrix](design/R3.5_Experiment_Decision_Matrix.md)
 - [R4.1 MemT Native VABP integration](design/R4.1_MemT_Native_VABP_Integration.md)
+- [R3.5 Prep-A G1–G3 implementation review](design/R3.5_Prep_A_G1_G3_Implementation_Review.md)
 
 Formal R3.5 performance experiments are blocked until the master plan's Go / No-Go checklist is complete.
 
