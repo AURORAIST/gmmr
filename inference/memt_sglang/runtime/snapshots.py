@@ -145,6 +145,15 @@ def delete_snapshot(
     path.unlink(missing_ok=True)
 
 
+def has_snapshot(pool, directory, snapshot_id, *, identity=None, backend="file", rank=0):
+    """True when this rank holds a snapshot for ``snapshot_id``."""
+    if backend == "gmmr":
+        if identity is None:
+            raise ValueError("GMMR lookup requires the snapshot identity")
+        return _get_store(pool, directory, identity, rank).contains(snapshot_id)
+    return snapshot_path(directory, snapshot_id).is_file()
+
+
 def _existing_keys(pool, directory, *, identity, backend, rank):
     """Every stored key in the backend's own key namespace.
 

@@ -123,8 +123,9 @@ class SessionService:
             # lost reply belonged to a create that never took effect or to a
             # close that did. Either way there is nothing left to fence, and
             # keeping the tokenizer entry would reserve a session slot that no
-            # worker holds.
-            del self.sessions[session]
+            # worker holds. The mirror may already be gone: a capacity eviction
+            # reported by another create removes it first.
+            self.sessions.pop(session, None)
             raise
         except SessionError:
             # Any other session error describes a session that still exists
@@ -251,15 +252,17 @@ class SessionService:
         memory_read = payload.get("memory_read", True)
         validate_boolean(memory_read, "memory_read")
 
-        # Worker-side create auto-evicts idle sessions when the rank is full,
-        # so the service does not need to pre-count ranks here. We always
-        # prefer the source's rank if there is one; otherwise we round-robin
-        # to distribute load across ranks. Capacity failures bubble up as
-        # CapacityError when every session on the target rank is busy.
+        # Worker-side create auto-evicts idle sessions when the rank is full, so
+        # the service does not pre-count capacity. A source copy stays on its
+        # rank; otherwise the least-loaded rank takes the new session so a
+        # hot rank does not accumulate pressure while another sits empty.
         if source_state is not None:
             rank = source_state.rank
         else:
-            rank = len(self.sessions) % self.dp_size
+            counts = [0] * self.dp_size
+            for state_for_rank in self.sessions.values():
+                counts[state_for_rank.rank] += 1
+            rank = min(range(self.dp_size), key=lambda index: (counts[index], index))
 
         state = Session(
             rank,
@@ -271,6 +274,15 @@ class SessionService:
         self.sessions[session] = state
         if source_state:
             source_state.busy = True
+        # Sessions a client is still using must survive another create's
+        # eviction pass: the worker sees no request for a lease that was handed
+        # out but not yet exercised, so this table has to supply the names.
+        protected = [
+            name
+            for name, other in self.sessions.items()
+            if name != session
+            and (other.busy or (other.token and self.clock() < other.expires))
+        ]
         try:
             result = await self._call(
                 state,
@@ -279,34 +291,13 @@ class SessionService:
                 source=source,
                 retain_kv=retain_kv,
                 memory_read=memory_read,
+                protect=protected,
             )
-            # Eviction happens inside the worker; mirror it here so a later
-            # create of the same id is not rejected as a duplicate.
+            # Eviction and snapshot restore both happen inside the worker; the
+            # reply carries the evicted ids so this mirror can drop them, which
+            # keeps a later create of the same id from being a duplicate.
             for victim in result.pop("evicted", ()):
                 self.sessions.pop(victim, None)
-            # Auto-restore from a prior on-disk snapshot if present.
-            listing = await self.channel().call(rank, "list_snapshots", session=session)
-            if session in listing.get("snapshot_ids", ()):
-                try:
-                    await self.channel().call(
-                        rank,
-                        "import",
-                        session=session,
-                        file=session,
-                        encoding=self.memory_encoding,
-                    )
-                    result = {**result, "restored": True}
-                except (SessionError, ValueError):
-                    # Reclamation may retire the snapshot between the listing and
-                    # the import. Only that race falls back to a fresh session;
-                    # a snapshot still on disk means the import itself failed and
-                    # the error must surface.
-                    remaining = await self.channel().call(
-                        rank, "list_snapshots", session=session
-                    )
-                    if session in remaining.get("snapshot_ids", ()):
-                        raise
-                    result = {**result, "restored": False}
             return {"session": session, "epoch": self.epoch, **result}
         except (SessionError, ValueError):
             del self.sessions[session]
@@ -368,6 +359,11 @@ class SessionService:
             # Expiration is reclaimed lazily, always after a worker fence.
             if state.token or state.uncertain:
                 await self._recover(state, session)
+            else:
+                # Another create may have evicted this session after create
+                # returned; a lease is only meaningful over a session the worker
+                # still holds, so confirm before handing one out.
+                await self._call(state, "fence", session)
             state.token = uuid4().hex
             state.expires = self.clock() + ttl
             return {"lease": state.token, "ttl": ttl}

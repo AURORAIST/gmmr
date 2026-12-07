@@ -19,6 +19,7 @@ from memt_sglang.protocol import (
 from memt_sglang.runtime.config import control_timeout_seconds, snapshot_retention
 from memt_sglang.runtime.kv import close_kv, kv_status, open_kv, reset_kv
 from memt_sglang.runtime.snapshots import (
+    has_snapshot,
     list_snapshots,
     load_snapshot,
     prune_snapshots,
@@ -118,6 +119,10 @@ class WorkerControl:
         session = envelope["session"]
         source = envelope.get("source")
         memory_read = envelope.get("memory_read", True)
+        # The service owns the lease table, so it names the sessions a client is
+        # still using; the worker's own idle check cannot see a lease handed out
+        # but not yet used.
+        protected = tuple(envelope.get("protect") or ())
         # Retry loop: Worker handles its own capacity limits by evicting the
         # LRU idle session to free a slot. ``session`` must never collide with
         # ``victim``, which ``least_recently_used`` enforces implicitly by only
@@ -128,7 +133,7 @@ class WorkerControl:
                 self.sessions.create(session, source, memory_read=memory_read)
                 break
             except CapacityError:
-                victim = self.sessions.least_recently_used()
+                victim = self.sessions.least_recently_used(exclude=protected)
                 if victim is None:
                     raise
                 self._evict_idle(victim)
@@ -140,6 +145,11 @@ class WorkerControl:
                 self.sessions.reset(session, close=True)
                 raise
             self.runtime.kv_sessions.add(session)
+        # Restore inside create: doing it from the service as a second call left
+        # a window where a concurrent create could evict this session before its
+        # snapshot was loaded. A source copy already carries memory, so it is
+        # never overwritten by whatever this id left on disk.
+        restored = source is None and self._restore_snapshot(session)
         # The service mirrors the worker's session table, so it needs the names
         # that no longer exist here; otherwise re-creating an evicted id would
         # collide with a stale entry on the service side.
@@ -147,7 +157,34 @@ class WorkerControl:
             **self.sessions.status(session),
             "memory_read": self.sessions.memory_read[session],
             "evicted": evicted,
+            "restored": restored,
         }
+
+    def _restore_snapshot(self, session):
+        """Load this rank's snapshot for ``session`` if one exists."""
+        options = self._snapshot_options()
+        if not has_snapshot(
+            self.sessions.pool,
+            options["directory"],
+            session,
+            identity=options["identity"],
+            backend=options["backend"],
+            rank=options["rank"],
+        ):
+            return False
+        try:
+            result = load_snapshot(
+                self.sessions.pool,
+                self.sessions.pool.sessions[session],
+                session,
+                **options,
+            )
+        except (OSError, ValueError):
+            # The snapshot vanished or does not match this server; the session
+            # itself was created successfully, so serve it without memory.
+            return False
+        self.sessions.has_memory[session] = result["has_memory"]
+        return True
 
     def _evict_idle(self, victim):
         """Persist one idle session and release its slot.
