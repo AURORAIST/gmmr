@@ -6,7 +6,6 @@ whose callback is order-independent may opt into Tile reordering.
 """
 
 from dataclasses import dataclass
-from itertools import islice
 from time import perf_counter
 
 from ..errors import ResourceBudgetExceeded
