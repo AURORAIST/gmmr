@@ -21,16 +21,18 @@ from memt_sglang.runtime.state.paged import PagedStatePool
 from tests.fixtures.state_fixtures import batch
 
 
-def _slot_id(sessions, name):
-    sessions.states.materialize(sessions.sessions[name])
-    record = sessions.states.resolve(sessions.sessions[name])
-    if record.external_slot is not None:
+def _slot_id(runtime, sessions, name):
+    handle = sessions.sessions[name]
+    record = sessions.states.resolve(handle)
+    if runtime.external_storage:
         return record.external_slot.slot_id
+    sessions.states.materialize(handle)
+    record = sessions.states.resolve(handle)
     return record.physical.slot_id
 
 
 def _read_layer(runtime, sessions, name, layer):
-    slot_id = _slot_id(sessions, name)
+    slot_id = _slot_id(runtime, sessions, name)
     if not runtime.external_storage:
         return runtime.pool.read_layer(slot_id, layer).detach().cpu().contiguous()
 
@@ -50,7 +52,7 @@ def _prime_tail_pages(runtime, sessions, name, warm_pages):
     if not runtime.external_storage or warm_pages <= 0:
         return 0
     backend = runtime._matrix_bridge
-    slot_id = _slot_id(sessions, name)
+    slot_id = _slot_id(runtime, sessions, name)
     stream = torch.cuda.current_stream(torch.device("cuda:0"))
     primed = 0
     with backend._snapshot(slot_id) as snapshot:
@@ -158,7 +160,7 @@ def _compare(reference, observed, *, label, atol):
 
 def _run_arm(
     name, config, blocks, query_hidden, commit_hidden, *,
-    device_pool_bytes, device_pool_pages, warm_pages, ready_window,
+    device_pool_bytes, device_pool_pages, page_bytes, warm_pages, ready_window,
 ):
     layers = tuple(blocks)
     geometry = {layer: config.state_shapes[layer] for layer in layers}
@@ -187,8 +189,7 @@ def _run_arm(
         runtime = MemoryRuntime(
             pool,
             gmmr_runtime=store,
-            gmmr_page_bytes=device_pool_bytes // device_pool_pages
-            if device_pool_pages else 1 << 20,
+            gmmr_page_bytes=page_bytes,
             gmmr_native=True,
             gmmr_pipeline=True,
             gmmr_vabp=(name == "gmmr-vabp"),
@@ -328,6 +329,7 @@ def main():
             name, config, blocks, query_hidden, commit_hidden,
             device_pool_bytes=pool_bytes,
             device_pool_pages=pool_pages,
+            page_bytes=page_bytes,
             warm_pages=warm_pages,
             ready_window=ready_window,
         )
