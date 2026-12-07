@@ -2,8 +2,11 @@
 
 ## Branch baseline
 
-- GMMR: `AURORAIST/gmmr`, branch `research/r4-memt-vabp-r35`, dependency commit
-  `76a91f86d990af3dbdc1a35cea1f6e2a5ef3d3e9`.
+- GMMR: `AURORAIST/gmmr`, unified branch `research/r4.2-prep-a`, dependency commit
+  `e31e511c645cac2890498ac4b23e049f4c3db809`.
+- Original R4.1 provenance: branch `research/r4-memt-vabp-r35`, commit
+  `76a91f86d990af3dbdc1a35cea1f6e2a5ef3d3e9`; this branch diverged from the
+  latest R3.5 line and is not the current dependency pin.
 - MemT: `AURORAIST/memt`, branch `integration/gmmr-r4-vabp`, based on
   `integration/gmmr-native-r2`.
 
@@ -12,7 +15,7 @@ Install GMMR from the R4 branch before importing the MemT integration:
 ```bash
 git clone https://github.com/AURORAIST/gmmr.git
 cd gmmr
-git checkout research/r4-memt-vabp-r35
+git fetch origin research/r4.2-prep-a\ngit checkout e31e511c645cac2890498ac4b23e049f4c3db809
 pip install -e .
 ```
 
@@ -54,7 +57,8 @@ MemoryRuntime._execute_matrix
 1. The GMMR slot is one flat MemoryObject, but a MemT forward invokes one
    Layer at a time. The adapter supplies only the current Layer's Head Page
    coordinates to the live scheduler. The selector cannot dispatch another
-   Layer's pages.
+   Layer's pages. If the current Ready Window is fully blocked, GMMR's deferred
+   scan remains restricted to this same coordinate subset.
 2. Each Head output depends on its own immutable source PageVersion. The
    callback index remains the original Head index, so read outputs are written
    back to the same logical position even when dispatch order changes.
@@ -131,7 +135,7 @@ The checkpoint script is a correctness and counter probe. Its latency
 measurements are single-run observations, not a statistical speedup claim.
 For performance conclusions, repeat the workload with the warmup, trial count,
 median/P95 and confidence-interval procedure in the GMMR
-[R3.5 performance measurement protocol](https://github.com/AURORAIST/gmmr/blob/research/r4-memt-vabp-r35/docs/design/R3.5_Performance_Measurement_Protocol.md).
+[R3.5 performance measurement protocol](https://github.com/AURORAIST/gmmr/blob/research/r4.2-prep-a/docs/design/R3.5_Performance_Measurement_Protocol.md).
 
 ## Targeted regression commands
 
