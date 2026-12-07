@@ -11,6 +11,7 @@ from gmmr.execution.compute_scope import ScratchLifetime, ScratchSpec
 from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion
 from gmmr.planning import BatchExecutionError, BatchSpec, PageTaskOperation, TaskSpec, TileScratch, VABPExecutor
 from gmmr.planning.live_pages import execute_live_page_pipeline
+from gmmr.planning.tile_scratch import preflight_tile_scratch
 
 
 class Identity:
@@ -89,6 +90,52 @@ class LivePipelineTests(unittest.TestCase):
                 self.assertEqual(order, [(2,), (0,)])
                 self.assertEqual(report.completed_tiles, 2)
                 self.assertGreaterEqual(report.candidate_count, 2)
+                tx.commit()
+
+            expected = data.copy()
+            expected[0:2] += 1
+            expected[4:6] += 1
+            np.testing.assert_array_equal(handle.read(), expected)
+
+    def test_scratch_admission_is_bound_to_exact_coordinate_subset(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=512)) as rt:
+            handle, data = matrix(rt, 8)
+            scratch = TileScratch(
+                (ScratchSpec("operand", "float32", (2,)),),
+                (ScratchLifetime("operand", 1, 1),),
+            )
+            order = []
+            with handle.begin_transaction() as tx:
+                plan = PageOutputPlan(
+                    rt, (BoundSource(handle, tx.base_snapshot),),
+                    handle.descriptor(tx.base_snapshot), Identity(),
+                )
+                full_admission = preflight_tile_scratch(plan, scratch)
+                subset = ((0,), (2,))
+                subset_admission = preflight_tile_scratch(
+                    plan, scratch, coordinates=subset
+                )
+                self.assertIsNone(full_admission.coordinates)
+                self.assertEqual(subset_admission.coordinates, subset)
+
+                def kernel(inputs, output, workspace, tile, stream, scope):
+                    order.append(tile.coordinate)
+                    scope.advance(1)
+                    operand = scope.view("operand")
+                    np.add(inputs.pages[0], 1, out=operand)
+                    output[:] = operand
+
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    execute_live_page_pipeline(
+                        tx, plan, kernel, coordinates=subset, ready_window=2,
+                        scratch=scratch, scratch_admission=full_admission,
+                    )
+                report = execute_live_page_pipeline(
+                    tx, plan, kernel, coordinates=subset, ready_window=2,
+                    scratch=scratch, scratch_admission=subset_admission,
+                )
+                self.assertEqual(order, [(0,), (2,)])
+                self.assertEqual(report.scratch_admission, subset_admission)
                 tx.commit()
 
             expected = data.copy()
