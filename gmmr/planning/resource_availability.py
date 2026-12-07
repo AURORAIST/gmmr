@@ -27,6 +27,9 @@ class ResourceObservation:
     evictable_by_version: Mapping[str, tuple[int, int]] | None = field(
         default=None, repr=False, compare=False
     )
+    _available_versions: frozenset[str] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self):
         if self.evictable_by_version is None:
@@ -35,6 +38,10 @@ class ResourceObservation:
                 for version, offset, length in self.evictable_ranges
             }
             object.__setattr__(self, "evictable_by_version", MappingProxyType(index))
+        if self._available_versions is None:
+            object.__setattr__(
+                self, "_available_versions", self.valid_versions | self.fixed_inputs
+            )
 
     @property
     def available_bytes(self):
@@ -43,7 +50,7 @@ class ResourceObservation:
     @property
     def available_versions(self):
         """VALID or UPLOADING versions already backed by a live allocation."""
-        return self.valid_versions | self.fixed_inputs
+        return self._available_versions
 
     @staticmethod
     def _remove_range(ranges, offset, length):
