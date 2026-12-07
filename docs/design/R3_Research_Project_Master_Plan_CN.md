@@ -11,7 +11,7 @@
 当前审查分支：`research/r3-unified-vabp`。
 
 本次审查基线：R3.4c 之后的代码与文档；预分析模型脚本位于
-`benchmarks/preanalysis/vabp_trace_model.py)。
+`benchmarks/preanalysis/vabp_trace_model.py`）。
 
 | 工作项 | 当前状态 | 能否作为正式实验依据 |
 |---|---|---|
@@ -188,7 +188,7 @@ t^* = argmin_{tinmathcal{E}}(C(tmid O),operatorname{readyIndex}(t))
 
 ### 4.1 模型用途和假设
 
-可复现脚本：`benchmarks/preanalysis/vabp_trace_model.py)。
+可复现脚本：`benchmarks/preanalysis/vabp_trace_model.py`。
 
 该模型只验证调度规则和正负控制是否有区分能力，不运行 GMMR，也不模拟真实 GPU。
 
