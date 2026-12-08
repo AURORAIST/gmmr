@@ -45,7 +45,8 @@ class TaskSpec:
     """One declared operation; execution remains owned by GMMR Runtime.
 
     `operation` may be a concrete GMMR StreamingOperation/reducer, or an
-    adapter OperatorDescriptor created by `TaskSpec.from_adapter()`.
+    adapter OperatorDescriptor. Update tasks use destination as input zero and
+    bind its current version only after predecessor commits.
     """
 
     task_id: str
