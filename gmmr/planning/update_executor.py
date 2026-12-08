@@ -21,8 +21,8 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
         raise TypeError("expected ordinary Transaction and UpdateAdmission")
     if not callable(kernel):
         raise TypeError("kernel must be callable")
-    if schedule not in ("fifo", "vabp"):
-        raise ValueError("schedule must be fifo or vabp")
+    if schedule not in ("fifo", "vabp", "ve-vabp"):
+        raise ValueError("schedule must be fifo, vabp or ve-vabp")
     if type(ready_window) is not int or ready_window <= 0:
         raise ValueError("ready_window must be a positive integer")
     with tx.runtime._execution_lock:
@@ -39,7 +39,11 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
                                     or target.page_shape != tx.base_descriptor.page_shape)
             tx.descriptor = target
             completed = 0
-            if schedule == "vabp":
+            if schedule == "ve-vabp":
+                from .update_scheduler import iter_evolution_candidates
+                candidates = ((c.transition, c.plan) for c in
+                              iter_evolution_candidates(admission, ready_window=ready_window))
+            elif schedule == "vabp":
                 from .update_scheduler import iter_vabp_candidates
                 candidates = ((c.transition, c.plan) for c in
                               iter_vabp_candidates(admission, ready_window=ready_window))
