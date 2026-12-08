@@ -55,6 +55,7 @@ class BoundedUpdatePolicy:
     def __init__(self, policy, resource):
         self.policy = policy
         self.resource = resource
+        self._scratch_bytes = 0
         if not all(callable(getattr(policy, name, None)) for name in
                    ("validate_output", "read_regions", "workspace_bytes")):
             raise TypeError("update policy must implement PageOutputDecomposition")
@@ -73,8 +74,18 @@ class BoundedUpdatePolicy:
             raise ValueError("update workspace exceeds declared ResourceProfile")
         return actual
 
+    def bind_scratch(self, scratch, alignment):
+        """Charge named scratch including worst-case arena alignment padding."""
+        from ..execution.compute_scope import ScratchLifetimePlan
+        self._scratch_bytes = 0
+        if scratch is not None:
+            layout = ScratchLifetimePlan.build(scratch.specs, scratch.lifetimes, alignment=alignment)
+            self._scratch_bytes = layout.arena_bytes + layout.alignment - 1
+
     def validate_tile(self, tile):
-        if tile.input_bytes + tile.output_bytes + tile.workspace_bytes > self.resource.max_tile_bytes:
+        if tile.workspace_bytes + self._scratch_bytes > self.resource.workspace_for(tile.output.shape):
+            raise ValueError("combined workspace and named scratch exceed ResourceProfile")
+        if tile.input_bytes + tile.output_bytes + tile.workspace_bytes + self._scratch_bytes > self.resource.max_tile_bytes:
             raise ValueError("update Tile exceeds declared ResourceProfile")
 
     def __getattr__(self, name):
