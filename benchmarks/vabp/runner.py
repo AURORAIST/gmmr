@@ -17,7 +17,8 @@ from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan
 from gmmr.planning.live_pages import execute_live_page_plan, execute_live_page_pipeline
 from .metrics import check_clean, counter_delta, resource_report
 from .schema import SCHEMA_VERSION, save_sample
-from .workloads import PATTERNS, TracePolicy, Workload
+from .workloads import (PATTERNS, TracePolicy, Workload, page_index,
+                        source_chunks, verify_output)
 
 MODES = ("fifo-serial", "vabp-serial", "fifo-pipe2", "vabp-pipe2")
 
@@ -46,10 +47,11 @@ def run_sample(workload, mode, device="cpu", *, commit=None, trace_window=None):
         if cuda:
             torch.cuda.synchronize(device)
 
-    n = workload.elements
     budget = ResourceBudget(device_bytes=workload.pool_bytes,
                             host_payload_bytes=max(64 << 20, 32 * workload.page_bytes),
-                            pinned_bytes=max(8 << 20, 4 * workload.page_bytes))
+                            pinned_bytes=max(8 << 20, 4 * workload.page_bytes),
+                            storage_bytes=max(16 << 30, 4 * workload.tiles * workload.page_bytes),
+                            cached_metadata_entries=max(65536, 8 * workload.tiles))
     backend = None if cuda else BytearrayDeviceBackend()
     order = []
     started = perf_counter()
@@ -61,20 +63,22 @@ def run_sample(workload, mode, device="cpu", *, commit=None, trace_window=None):
                      device_cache_bytes=workload.residency_bytes) as rt:
             source = rt.create_matrix(
                 workload.descriptor(workload.source_pages),
-                np.repeat(np.arange(workload.source_pages, dtype=np.float32), n),
+                chunks=source_chunks(workload),
             )
-            dest = rt.create_matrix(workload.descriptor(workload.tiles),
-                                    np.zeros(workload.tiles * n, dtype=np.float32))
+            dest = rt.create_empty_matrix(workload.descriptor(workload.tiles))
             with source.snapshot() as snapshot, dest.begin_transaction() as tx:
                 plan = PageOutputPlan(rt, (BoundSource(source, snapshot),),
                                       workload.descriptor(workload.tiles), TracePolicy(workload))
                 def kernel(inputs, output, workspace, tile, stream):
-                    order.append(tile.coordinate[0])
+                    order.append(page_index(workload, tile.output))
                     # Explicit elementwise kernel, not an ambiguous D2D copy.
-                    if cuda:
-                        torch.add(inputs.pages[0], 0, out=output)
+                    ops = torch if cuda else np
+                    if workload.pattern == "scale":
+                        multiply = torch.mul if cuda else np.multiply
+                        multiply(inputs.pages[0], 2, out=output)
+                        ops.add(output, 1, out=output)
                     else:
-                        np.add(inputs.pages[0], 0, out=output)
+                        ops.add(inputs.pages[0], 0, out=output)
 
                 sync()
                 preparation_seconds = perf_counter() - started
@@ -97,7 +101,7 @@ def run_sample(workload, mode, device="cpu", *, commit=None, trace_window=None):
                     execution_seconds = perf_counter() - t0
                 after_execution = rt.device_residency.stats()
                 t0 = perf_counter()
-                tx.commit()
+                publication = tx.commit()
                 sync()
                 commit_seconds = perf_counter() - t0
                 after_commit = rt.device_residency.stats()
@@ -108,8 +112,9 @@ def run_sample(workload, mode, device="cpu", *, commit=None, trace_window=None):
             if mode.startswith("fifo") and order != list(range(workload.tiles)):
                 raise RuntimeError("FIFO order changed")
             # Full validation, after all timed intervals and counter sampling.
-            expected = np.repeat(np.asarray(workload.trace, dtype=np.float32), n)
-            np.testing.assert_array_equal(dest.read(), expected)
+            verified_pages = verify_output(dest, workload)
+            if not publication.committed or publication.changed_pages != workload.tiles:
+                raise RuntimeError("incomplete atomic publication")
             execution_delta = counter_delta(before, after_execution)
             commit_delta = counter_delta(after_execution, after_commit)
             if mode.startswith("vabp") and (
@@ -138,6 +143,12 @@ def run_sample(workload, mode, device="cpu", *, commit=None, trace_window=None):
                 "deferred_scan_candidates": getattr(report, "deferred_scan_candidates", None),
                 "physical_h2d_bytes": None, "physical_d2h_bytes": None,
                 "resources": resources, "output_verified": True,
+                "verified_pages": verified_pages,
+                "publication_generation": publication.generation,
+                "logical_output_bytes": workload.tiles * workload.page_bytes,
+                "host_budget_bytes": budget.host_payload_bytes,
+                "storage_budget_bytes": budget.storage_bytes,
+                "metadata_budget_entries": budget.cached_metadata_entries,
             }
     return sample
 
@@ -149,12 +160,14 @@ def main():
     parser.add_argument("--page-bytes", type=int, default=1 << 20)
     parser.add_argument("--tiles", type=int, default=64)
     parser.add_argument("--ready-window", type=int, default=8)
+    parser.add_argument("--pool-bytes", type=int)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    workload = Workload(args.pattern, args.page_bytes, args.tiles, args.ready_window)
+    workload = Workload(args.pattern, args.page_bytes, args.tiles, args.ready_window,
+                        args.pool_bytes)
     commit = git_sha()
     for index in range(args.repeats):
         for mode in MODES[index % 4:] + MODES[:index % 4]:
