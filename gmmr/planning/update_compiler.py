@@ -203,7 +203,8 @@ class BoundUpdatePlan:
     def _validate(self):
         snap = self.snapshot
         actual = (snap.runtime_id, snap.object_id, snap.manifest_id, snap.generation)
-        if snap.closed or actual != self.identity:
+        if (snap.closed or actual != self.identity
+                or not self.handle._runtime.snapshot_manager.is_active(snap)):
             raise ValueError("update snapshot is closed or changed")
         if self.handle.descriptor(snap) != self.geometry.base:
             raise ValueError("update base descriptor changed")
@@ -243,6 +244,8 @@ def compile_snapshot_update(spec: UpdateSpec, handle, snapshot) -> BoundUpdatePl
     if not isinstance(handle, MemoryHandle) or not isinstance(snapshot, Snapshot):
         raise TypeError("expected MemoryHandle and Snapshot")
     with handle._runtime._metadata_lock:
+        if not handle._runtime.snapshot_manager.is_active(snapshot):
+            raise ValueError("update snapshot is not registered")
         base = handle.descriptor(snapshot)
         identity = (snapshot.runtime_id, snapshot.object_id,
                     snapshot.manifest_id, snapshot.generation)
