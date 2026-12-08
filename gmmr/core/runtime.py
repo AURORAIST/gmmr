@@ -132,6 +132,9 @@ class Runtime:
             if working_set_bytes < 0:
                 raise ValueError("working_set_bytes must be non-negative")
         self.runtime_id = f"runtime-{uuid4().hex}"
+        # Experimental version-continuous residency remains opt-in until CUDA
+        # validation and the full producer pipeline have passed.
+        self.retain_backed_outputs = False
         self.budget = budget
         self._host_window = (
             budget.host_payload_bytes - budget.pinned_bytes - working_set_bytes
@@ -530,6 +533,8 @@ class Runtime:
             + self.manifest_store.manifest_count()
             + len(self.manifest_store.all_segments())
             + self.object_store.count()
+            + (self.device_residency._candidate_metadata_count
+               if self.device_residency is not None else 0)
         )
 
     def _check_metadata_room(self, requested):

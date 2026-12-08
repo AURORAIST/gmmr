@@ -13,6 +13,7 @@ from .device_events import CompletedDeviceEvent
 from ..errors import (
     DataCorruption,
     DeviceBufferLeased,
+    DeviceBufferReleased,
     DeviceOutOfMemory,
     DevicePoolBusy,
     PageResidencyBusy,
@@ -20,6 +21,7 @@ from ..errors import (
 )
 from ..core.metadata import PageVersion
 from ..storage.storage import content_checksum
+from ..storage.staging import StageReceipt
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,29 @@ class DeviceResidencyStats:
     backend: str
     device: str
     closed: bool
+    retained_candidate_count: int = 0
+    retained_candidate_bytes: int = 0
+    reclaimed_candidate_count: int = 0
+    reclaimed_candidate_bytes: int = 0
+    candidate_cleanup_pending_count: int = 0
+    candidate_cleanup_pending_bytes: int = 0
+    adopted_candidate_count: int = 0
+    adopted_candidate_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class _BackedCandidateKey:
+    transaction_id: str
+    coordinate: tuple[int, ...]
+    revision: int
+
+
+@dataclass
+class _BackedCandidate:
+    key: _BackedCandidateKey
+    buffer: DeviceBuffer
+    receipt: StageReceipt | None = None
+    cleanup_pending: bool = False
 
 
 @dataclass
@@ -230,6 +255,11 @@ class PageResidencyManager:
         self._records: dict[str, _DeviceReplica] = {}
         self._lru: OrderedDict[str, None] = OrderedDict()
         self._pending_page_leases: dict[str, tuple[str, object]] = {}
+        self._backed_candidates: OrderedDict[_BackedCandidateKey, _BackedCandidate] = OrderedDict()
+        self._reclaimed_candidate_count = 0
+        self._reclaimed_candidate_bytes = 0
+        self._adopted_candidate_count = 0
+        self._adopted_candidate_bytes = 0
         self._resident_bytes = 0
         self._peak_resident_bytes = 0
         self._upload_count = 0
@@ -271,6 +301,250 @@ class PageResidencyManager:
             if self._resident_bytes < 0:
                 raise RuntimeError("Device residency byte accounting underflow")
 
+    @property
+    def _candidate_metadata_count(self):
+        with self._lock:
+            return len(self._backed_candidates)
+
+    def _try_retain_backed(
+        self, key: _BackedCandidateKey, buffer: DeviceBuffer, *,
+        receipt: StageReceipt | None = None,
+    ) -> bool:
+        """Internal producer handoff, not a public staging/commit API.
+
+        Caller certifies a completed, fenced full-Page staging write and no
+        escaped writable views. This layer verifies physical ownership only.
+        The producer handle is invalidated on success, not on rejection.
+        Adoption and staging receipts are deliberately not enabled yet.
+        """
+        if not isinstance(key, _BackedCandidateKey) or not key.transaction_id:
+            raise ValueError("a transaction candidate key is required")
+        if (type(key.revision) is not int or key.revision < 1 or not key.coordinate
+                or any(type(i) is not int or i < 0 for i in key.coordinate)):
+            raise ValueError("invalid candidate coordinate or revision")
+        if not isinstance(buffer, DeviceBuffer) or buffer._pool is not self.pool:
+            return False
+        if receipt is not None and (
+            not isinstance(receipt, StageReceipt)
+            or receipt.coordinate != key.coordinate
+            or receipt.revision != key.revision
+            or receipt.nbytes != buffer.byte_length
+        ):
+            return False
+        with self.runtime._metadata_lock, self._lock:
+            self._ensure_open()
+            if any(k.transaction_id == key.transaction_id and k.coordinate == key.coordinate
+                   for k in self._backed_candidates):
+                return False  # revision invalidation is an explicit producer operation
+            if any(r.buffer.allocation_id == buffer.allocation_id for r in self._records.values()):
+                return False
+            if any(r.buffer.allocation_id == buffer.allocation_id for r in self._backed_candidates.values()):
+                return False
+            budget = self.runtime.budget
+            if budget is not None and self.runtime._metadata_entry_count() + 1 > budget.cached_metadata_entries:
+                return False
+            # Reserve metadata before moving. Registry is inaccessible while
+            # the lock is held. Failed physical validation leaves the caller owner.
+            record = _BackedCandidate(key, buffer, receipt=receipt)
+            self._backed_candidates[key] = record
+            try:
+                record.buffer = self.pool._move_unleased_buffer(buffer)
+            except (DeviceBufferReleased, DeviceBufferLeased):
+                del self._backed_candidates[key]
+                return False
+            except BaseException:
+                del self._backed_candidates[key]
+                raise
+            return True
+
+    def _candidate_reclaimable_locked(self, record):
+        """Requires manager and pool locks. Also used by ResourceObservation."""
+        buffer = record.buffer
+        key = buffer.allocation_id
+        allocation = self.pool._allocations.get(key)
+        return (not record.cleanup_pending and buffer._pool is self.pool
+                and not buffer.closed and key not in self.pool._release_requested
+                and allocation is not None and allocation.generation == buffer.generation
+                and allocation.offset == buffer.offset and allocation.length == buffer.byte_length
+                and not self.pool._allocation_leases.get(key))
+
+    def _release_candidate_locked(self, key, *, reclaimed=False, wait=False):
+        """Keep cleanup responsibility until physical release is confirmed."""
+        record = self._backed_candidates.get(key)
+        if record is None:
+            return False
+        buffer = record.buffer
+        record.cleanup_pending = True
+        try:
+            buffer.close()
+            if self.pool.has_allocation(buffer.allocation_id, buffer.generation):
+                self.pool.reap(wait=wait)
+            if self.pool.has_allocation(buffer.allocation_id, buffer.generation):
+                raise DevicePoolBusy("candidate allocation still has outstanding ownership")
+        finally:
+            if not self.pool.has_allocation(buffer.allocation_id, buffer.generation):
+                del self._backed_candidates[key]
+                if reclaimed:
+                    self._reclaimed_candidate_count += 1
+                    self._reclaimed_candidate_bytes += buffer.byte_length
+        return True
+
+    def _invalidate_backed_candidate(
+        self, transaction_id: str, coordinate, *, wait: bool = True,
+    ) -> tuple[str, ...]:
+        """Invalidate retained output after a newer staging write to its Page."""
+        coordinate = tuple(coordinate)
+        errors = []
+        with self._lock:
+            self._ensure_open()
+            for key in tuple(self._backed_candidates):
+                if key.transaction_id != transaction_id or key.coordinate != coordinate:
+                    continue
+                try:
+                    self._release_candidate_locked(key, wait=wait)
+                except Exception as exc:
+                    errors.append(
+                        f"invalidate candidate {coordinate}: {type(exc).__name__}: {exc}"
+                    )
+        return tuple(errors)
+
+    def _discard_backed_candidate(self, key, *, wait=False):
+        with self._lock:
+            self._ensure_open()
+            return self._release_candidate_locked(key, wait=wait)
+
+    def _discard_transaction_candidates(self, transaction_id, *, wait=False):
+        with self._lock:
+            self._ensure_open()
+            for key in tuple(self._backed_candidates):
+                if key.transaction_id == transaction_id:
+                    self._release_candidate_locked(key, wait=wait)
+
+    def _adopt_backed_candidates(
+        self, transaction_id: str, page_versions, *, layout_epoch: int,
+        stage_receipts=None,
+    ) -> tuple[str, ...]:
+        """Best-effort post-publication transfer from private candidates to replicas.
+
+        The caller holds Runtime._metadata_lock and has already switched the
+        published root. A failed optimization is cold-published, never rolled
+        back or reported as a retryable transaction failure.
+        """
+        errors = []
+        with self.runtime._metadata_lock, self._lock:
+            self._ensure_open()
+            by_coordinate = {
+                tuple(page.page_key.coordinate): page for page in page_versions
+            }
+            for key in tuple(self._backed_candidates):
+                if key.transaction_id != transaction_id:
+                    continue
+                record = self._backed_candidates.get(key)
+                if record is None:
+                    continue
+                page = by_coordinate.get(key.coordinate)
+                receipt = record.receipt
+                current_receipt = (
+                    None if stage_receipts is None
+                    else stage_receipts.get(key.coordinate)
+                )
+                reason = None
+                if record.cleanup_pending:
+                    reason = "candidate cleanup is already pending"
+                elif page is None:
+                    reason = "no prepared PageVersion for candidate coordinate"
+                elif receipt is None:
+                    reason = "candidate has no staging receipt"
+                elif receipt.coordinate != key.coordinate or receipt.revision != key.revision:
+                    reason = "staging receipt identity mismatch"
+                elif current_receipt != receipt:
+                    reason = "candidate staging revision is no longer current"
+                elif receipt.layout_epoch != layout_epoch:
+                    reason = "staging layout epoch mismatch"
+                elif receipt.shape != tuple(page.valid_region.shape):
+                    reason = "staging shape does not match PageVersion"
+                elif receipt.dtype != page.dtype:
+                    reason = "staging dtype does not match PageVersion"
+                elif receipt.nbytes != record.buffer.byte_length:
+                    reason = "staging byte length does not match Allocation"
+                elif receipt.checksum != page.content_checksum:
+                    reason = "staging checksum does not match PageVersion"
+                elif self.runtime.page_version_store.get(page.page_version_id) != page:
+                    reason = "prepared PageVersion is not registered"
+                elif page.page_version_id in self._records:
+                    reason = "PageVersion already has a device replica"
+                elif self.capacity_bytes is not None and (
+                    self._resident_bytes + record.buffer.byte_length > self.capacity_bytes
+                ):
+                    reason = "published residency capacity is insufficient"
+                else:
+                    try:
+                        with self.pool._lock:
+                            allocation = self.pool._validate_unleased_buffer(record.buffer)
+                        if allocation.generation != record.buffer.generation:
+                            reason = "Allocation generation changed"
+                    except Exception as exc:
+                        reason = f"Allocation is not adoptable: {type(exc).__name__}: {exc}"
+
+                if reason is not None:
+                    try:
+                        self._release_candidate_locked(key, wait=True)
+                    except Exception as exc:
+                        errors.append(
+                            f"candidate {key.coordinate} not adopted ({reason}); "
+                            f"cleanup pending: {type(exc).__name__}: {exc}"
+                        )
+                    else:
+                        errors.append(f"candidate {key.coordinate} not adopted: {reason}")
+                    continue
+
+                buffer = record.buffer
+                info = DeviceReplicaInfo(
+                    replica_id=f"device-replica-{uuid4().hex}",
+                    page_version_id=page.page_version_id,
+                    allocation_id=buffer.allocation_id,
+                    allocation_generation=buffer.generation,
+                    byte_offset=buffer.offset,
+                    byte_length=buffer.byte_length,
+                    dtype=page.dtype,
+                    shape=tuple(page.valid_region.shape),
+                    device=self.pool.device,
+                    content_checksum=page.content_checksum,
+                    state="VALID",
+                )
+                # Registry handoff is atomic under manager + metadata locks.
+                del self._backed_candidates[key]
+                replica = _DeviceReplica(info=info, buffer=buffer)
+                self._records[page.page_version_id] = replica
+                self._lru[page.page_version_id] = None
+                self._resident_bytes += buffer.byte_length
+                self._peak_resident_bytes = max(
+                    self._peak_resident_bytes, self._resident_bytes
+                )
+                self._adopted_candidate_count += 1
+                self._adopted_candidate_bytes += buffer.byte_length
+        return tuple(errors)
+
+    def _reclaim_one_backed_locked(self):
+        for key, record in self._backed_candidates.items():
+            with self.pool._lock:
+                eligible = self._candidate_reclaimable_locked(record)
+            if eligible:
+                # No consumer can obtain a candidate view through the manager.
+                # This private handle is exclusively owned by the registry.
+                return self._release_candidate_locked(key, reclaimed=True)
+        return False
+
+    def _allocate_physical_locked(self, size, *, owner, alignment=None):
+        while True:
+            try:
+                return self.pool.allocate(size, owner=owner, alignment=alignment)
+            except DeviceOutOfMemory:
+                if self._reclaim_one_backed_locked():
+                    continue
+                if not self._evict_one_locked():
+                    raise
+
     def _evict_one_locked(self) -> bool:
         for page_version_id in tuple(self._lru.keys()):
             record = self._records.get(page_version_id)
@@ -304,15 +578,10 @@ class PageResidencyManager:
                     min(self.capacity_bytes, pool_stats.largest_free_block),
                 )
 
-        while True:
-            try:
-                return self.pool.allocate(
-                    size, owner=f"page:{page_version.page_version_id}",
-                    alignment=np.dtype(page_version.dtype).alignment,
-                )
-            except DeviceOutOfMemory:
-                if not self._evict_one_locked():
-                    raise
+        return self._allocate_physical_locked(
+            size, owner=f"page:{page_version.page_version_id}",
+            alignment=np.dtype(page_version.dtype).alignment,
+        )
 
     def _ensure_resident_locked(self, page_version: PageVersion) -> _DeviceReplica:
         self._ensure_open()
@@ -547,12 +816,7 @@ class PageResidencyManager:
             raise ValueError("size_bytes must be a positive integer")
         with self._lock:
             self._ensure_open()
-            while True:
-                try:
-                    return self.pool.allocate(size_bytes, owner=f"workspace:{owner}", alignment=alignment)
-                except DeviceOutOfMemory:
-                    if not self._evict_one_locked():
-                        raise
+            return self._allocate_physical_locked(size_bytes, owner=f"workspace:{owner}", alignment=alignment)
 
     def prefetch(self, page_version: PageVersion) -> DeviceReplicaInfo:
         """Materialize one immutable PageVersion in the DevicePool."""
@@ -744,7 +1008,21 @@ class PageResidencyManager:
             return self._info(record)
 
     def stats(self) -> DeviceResidencyStats:
-        with self._lock:
+        with self._lock, self.pool._lock:
+            # Keep registry responsibility distinct from live physical bytes:
+            # a deferred release can complete before the next manager cleanup.
+            retained_count = retained_bytes = pending_count = pending_bytes = 0
+            for record in self._backed_candidates.values():
+                buffer = record.buffer
+                allocation = self.pool._allocations.get(buffer.allocation_id)
+                live_bytes = (allocation.length if allocation is not None
+                              and allocation.generation == buffer.generation else 0)
+                if record.cleanup_pending:
+                    pending_count += 1
+                    pending_bytes += live_bytes
+                elif live_bytes:
+                    retained_count += 1
+                    retained_bytes += live_bytes
             return DeviceResidencyStats(
                 capacity_bytes=self.capacity_bytes,
                 resident_bytes=self._resident_bytes,
@@ -763,6 +1041,14 @@ class PageResidencyManager:
                 backend=str(getattr(self.pool._backend, "name", type(self.pool._backend).__name__)),
                 device=self.pool.device,
                 closed=self._closed,
+                retained_candidate_count=retained_count,
+                retained_candidate_bytes=retained_bytes,
+                reclaimed_candidate_count=self._reclaimed_candidate_count,
+                reclaimed_candidate_bytes=self._reclaimed_candidate_bytes,
+                candidate_cleanup_pending_count=pending_count,
+                candidate_cleanup_pending_bytes=pending_bytes,
+                adopted_candidate_count=self._adopted_candidate_count,
+                adopted_candidate_bytes=self._adopted_candidate_bytes,
             )
 
     def close(self, *, wait: bool = False) -> None:
@@ -776,6 +1062,8 @@ class PageResidencyManager:
                     raise DevicePoolBusy(
                         f"cannot close PageResidencyManager with {active} active/deferred Page lease(s)"
                     )
+                for key in tuple(self._backed_candidates):
+                    self._release_candidate_locked(key, wait=wait)
                 for page_version_id in tuple(self._records):
                     record = self._records[page_version_id]
                     record.buffer.close()

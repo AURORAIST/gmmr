@@ -65,6 +65,9 @@ class Transaction:
         self.runtime = runtime
         self.handle = handle
         self.object_id = handle.object_id
+        self.transaction_id = f"transaction-{uuid4().hex}"
+        self._retained_candidate_keys = {}
+        self._candidate_cleanup_errors = []
         self.base_snapshot = handle.snapshot()
         try:
             self.base_manifest = runtime.manifest_store.get_manifest(
@@ -137,6 +140,19 @@ class Transaction:
             for start, stop, base in zip(starts, stops, target_region.starts)
         )
         target[target_slices] = source[source_slices]
+
+    def _put_staged_page(self, coordinate, payload):
+        receipt = self._staged_pages.put(
+            coordinate, payload,
+            layout_epoch=self.descriptor.layout.layout_epoch,
+        )
+        if self.runtime.retain_backed_outputs and self.runtime.device_residency is not None:
+            self._candidate_cleanup_errors.extend(
+                self.runtime.device_residency._invalidate_backed_candidate(
+                    self.transaction_id, coordinate, wait=True
+                )
+            )
+        return receipt
 
     def _read_base_page(self, coordinate):
         key = PageKey(self.object_id, self.base_segment.segment_id, tuple(coordinate))
@@ -217,7 +233,7 @@ class Transaction:
                 )
             )
             if covers_full_page and packed:
-                self._staged_pages.put(fragment.page_key.coordinate, np.asarray(array[source_slices], dtype=dtype))
+                self._put_staged_page(fragment.page_key.coordinate, np.asarray(array[source_slices], dtype=dtype))
                 continue
             page = self._get_mutable_page(
                 fragment.page_key.coordinate, full_overwrite=covers_full_page
@@ -230,7 +246,7 @@ class Transaction:
                 )
             )
             page[target_slices] = array[source_slices]
-            self._staged_pages.put(fragment.page_key.coordinate, page)
+            self._put_staged_page(fragment.page_key.coordinate, page)
         return self
 
 
@@ -286,7 +302,7 @@ class Transaction:
             page = self._get_mutable_page(page_coordinate)
             for page_local, value in updates:
                 page[page_local] = value
-            self._staged_pages.put(page_coordinate, page)
+            self._put_staged_page(page_coordinate, page)
         return self
 
     def overwrite(self, data):
@@ -310,7 +326,7 @@ class Transaction:
                 new_region.shape, dtype=np.dtype(new_descriptor.dtype)
             )
             self._copy_overlap(old_payload, old_region, new_payload, new_region)
-            self._staged_pages.put(coordinate, new_payload)
+            self._put_staged_page(coordinate, new_payload)
 
     def append(self, axis: int, data):
         """Append along one axis; all other dimensions must remain unchanged."""
@@ -386,7 +402,7 @@ class Transaction:
             if previous is not None:
                 old_payload = self._get_mutable_page(coordinate)
                 self._copy_overlap(old_payload, previous, payload, info.valid_region)
-            self._staged_pages.put(coordinate, payload)
+            self._put_staged_page(coordinate, payload)
         for coordinate in self._staged_pages.keys():
             if any(index >= limit for index, limit in zip(coordinate, new.page_grid)):
                 self._staged_pages.discard(coordinate)
@@ -428,7 +444,7 @@ class Transaction:
             self.object_id, self.base_segment.segment_id, descriptor
         ):
             payload = self.handle.read(info.valid_region, snapshot=self.base_snapshot)
-            self._staged_pages.put(info.page_key.coordinate, payload)
+            self._put_staged_page(info.page_key.coordinate, payload)
         for coordinate in self._staged_pages.keys():
             if any(index >= limit for index, limit in zip(coordinate, descriptor.page_grid)):
                 self._staged_pages.discard(coordinate)
@@ -686,6 +702,18 @@ class Transaction:
         # The root switch is the commit point. Cleanup errors must not make
         # callers retry a write that has already published.
         self.runtime._maybe_durable_checkpoint()
+        adoption_errors = ()
+        if self.runtime.retain_backed_outputs and self.runtime.device_residency is not None:
+            adoption_errors = self.runtime.device_residency._adopt_backed_candidates(
+                self.transaction_id,
+                prepared.page_versions,
+                layout_epoch=prepared.segment.layout_epoch,
+                stage_receipts={
+                    coordinate: self._staged_pages.receipt(coordinate)
+                    for coordinate in self._staged_pages.keys()
+                    if hasattr(self._staged_pages, "receipt")
+                },
+            )
         return CommitResult(
             manifest_id=prepared.manifest_id,
             generation=prepared.manifest.generation,
@@ -695,17 +723,28 @@ class Transaction:
             candidate_payload_bytes_written=getattr(self._staged_pages, "payload_bytes_written", 0),
             published_payload_bytes=prepared.published_payload_bytes,
             cleanup_errors=self._finish_commit(
-                [page.page_version_id for page in prepared.page_versions]
+                [page.page_version_id for page in prepared.page_versions],
+                initial_errors=adoption_errors,
             ),
         )
 
-    def _finish_commit(self, page_version_ids=()) -> tuple[str, ...]:
-        errors = []
+    def _finish_commit(self, page_version_ids=(), *, initial_errors=()) -> tuple[str, ...]:
+        errors = list(self._candidate_cleanup_errors)
+        errors.extend(initial_errors)
         for page_version_id in page_version_ids:
             try:
                 self.runtime.lifecycle.release_pending(page_version_id)
             except Exception as exc:
                 errors.append(f"release pending Page {page_version_id}: {type(exc).__name__}: {exc}")
+        if self.runtime.device_residency is not None:
+            try:
+                self.runtime.device_residency._discard_transaction_candidates(
+                    self.transaction_id, wait=True
+                )
+            except Exception as exc:
+                errors.append(
+                    f"discard transaction candidates: {type(exc).__name__}: {exc}"
+                )
         try:
             self._close()
         except Exception as exc:
@@ -723,15 +762,23 @@ class Transaction:
             self._device_tile_cleanup.close()
             self._device_tile_cleanup = None
         self._staged_pages.clear()
+        if self.runtime.device_residency is not None:
+            self.runtime.device_residency._discard_transaction_candidates(
+                self.transaction_id, wait=True
+            )
         self._close()
 
     def _close(self):
         if not self._closed:
+            # Do not make the transaction irreversibly closed while it still
+            # owns cleanup responsibility for retained physical allocations.
+            if self.runtime.device_residency is not None:
+                self.runtime.device_residency._discard_transaction_candidates(
+                    self.transaction_id, wait=True
+                )
+            self.base_snapshot.close()
+            self._staged_pages.close()
             self._closed = True
-            try:
-                self.base_snapshot.close()
-            finally:
-                self._staged_pages.close()
 
     @property
     def staging_disk_bytes(self) -> int:

@@ -169,6 +169,11 @@ def observe_resources(manager):
             protected_resident += allocation.length
             if live and record.state in ("VALID", "UPLOADING"):
                 fixed_inputs.add(version)
+        # Backed private outputs are physical reclaim opportunities, never
+        # published versions or input-cache hits.
+        for record in manager._backed_candidates.values():
+            if manager._candidate_reclaimable_locked(record):
+                evictable.add(record.buffer.allocation_id)
         fixed = sorted((a.offset, a.length) for key, a in pool._allocations.items()
                        if key not in evictable)
         free = []

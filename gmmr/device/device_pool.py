@@ -286,6 +286,7 @@ class DeviceBuffer:
         self.generation = allocation.generation
         self.owner = allocation.owner
         self.closed = False
+        self._moved = False
         self._close_lock = RLock()
 
     def _ensure_live(self) -> _Allocation:
@@ -573,6 +574,19 @@ class DevicePool:
                     f"stale DeviceBuffer generation {buffer.generation}"
                 )
             return allocation
+
+    def _move_unleased_buffer(self, buffer: DeviceBuffer) -> DeviceBuffer:
+        """Internal ownership handoff, preserving physical allocation identity.
+
+        The producer must have stopped using all borrowed views. An existing
+        Python/Torch view cannot be revoked by this operation.
+        """
+        with buffer._close_lock, self._lock:
+            allocation = self._validate_unleased_buffer(buffer)
+            moved = DeviceBuffer(self, allocation)
+            buffer._moved = True
+            buffer.closed = True
+            return moved
 
     def _validate_unleased_buffer(self, buffer: DeviceBuffer) -> _Allocation:
         allocation = self._validate_buffer(buffer)
@@ -902,6 +916,8 @@ class DevicePool:
     def release(self, buffer: DeviceBuffer) -> None:
         with self._lock:
             self._ensure_open()
+            if buffer._moved:
+                raise DeviceBufferReleased("DeviceBuffer ownership has been transferred")
             if buffer.pool_id != self.pool_id:
                 raise DeviceBufferReleased("DeviceBuffer belongs to another DevicePool")
             allocation = self._allocations.get(buffer.allocation_id)

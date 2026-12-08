@@ -1,10 +1,32 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Dict, Iterator, Tuple
 
 import numpy as np
+
+
+@dataclass(frozen=True)
+class StageReceipt:
+    """Immutable identity for one successful staged payload revision."""
+
+    coordinate: Tuple[int, ...]
+    revision: int
+    layout_epoch: int
+    shape: Tuple[int, ...]
+    dtype: str
+    nbytes: int
+    checksum: str
+
+
+def _stage_checksum(array: np.ndarray) -> str:
+    contiguous = np.ascontiguousarray(array)
+    return sha256(
+        memoryview(contiguous).cast("B") if contiguous.nbytes else b""
+    ).hexdigest()
 
 
 class StagingStore:
@@ -16,6 +38,8 @@ class StagingStore:
         self._items: Dict[Tuple[int, ...], Tuple[Path, Tuple[int, ...], str, int]] = {}
         self._closed = False
         self.max_materialized_page_bytes = 0
+        self._revision = 0
+        self._receipts: Dict[Tuple[int, ...], StageReceipt] = {}
 
     @staticmethod
     def _key(coordinate: Tuple[int, ...]) -> Tuple[int, ...]:
@@ -24,7 +48,7 @@ class StagingStore:
     def contains(self, coordinate) -> bool:
         return self._key(coordinate) in self._items
 
-    def put(self, coordinate, payload) -> None:
+    def put(self, coordinate, payload, *, layout_epoch: int = 0) -> StageReceipt:
         if self._closed:
             raise RuntimeError("StagingStore is closed")
         key = self._key(coordinate)
@@ -38,6 +62,21 @@ class StagingStore:
         array.tofile(temporary)
         temporary.replace(path)
         self._items[key] = (path, tuple(array.shape), array.dtype.name, int(array.nbytes))
+        self._revision += 1
+        receipt = StageReceipt(
+            coordinate=key,
+            revision=self._revision,
+            layout_epoch=int(layout_epoch),
+            shape=tuple(array.shape),
+            dtype=array.dtype.name,
+            nbytes=int(array.nbytes),
+            checksum=_stage_checksum(array),
+        )
+        self._receipts[key] = receipt
+        return receipt
+
+    def receipt(self, coordinate) -> StageReceipt:
+        return self._receipts[self._key(coordinate)]
 
     def get(self, coordinate) -> np.ndarray:
         if self._closed:
@@ -65,6 +104,7 @@ class StagingStore:
         path, _, _, _ = self._items[key]
         path.unlink(missing_ok=True)
         del self._items[key]
+        self._receipts.pop(key, None)
 
     def items(self) -> Iterator[Tuple[Tuple[int, ...], np.ndarray]]:
         for coordinate in tuple(self._items.keys()):
@@ -76,6 +116,7 @@ class StagingStore:
         for path, _, _, _ in self._items.values():
             path.unlink(missing_ok=True)
         self._items.clear()
+        self._receipts.clear()
 
     @property
     def used_bytes(self) -> int:
@@ -103,6 +144,7 @@ class StagingStore:
         if self._closed:
             return
         self._items.clear()
+        self._receipts.clear()
         self._closed = True
         self._temporary_directory.cleanup()
 
@@ -117,16 +159,35 @@ class PackedStagingStore:
         self.max_materialized_page_bytes = 0
         self.payload_bytes_written = 0
         self.closed = False
+        self._revision = 0
+        self._receipts = {}
 
-    def put(self, coordinate, payload):
+    def put(self, coordinate, payload, *, layout_epoch: int = 0) -> StageReceipt:
         if self.closed:
             raise RuntimeError("StagingStore is closed")
+        key = tuple(coordinate)
+        array = np.ascontiguousarray(payload)
         if self._pack is None:
             self._pack = self._disk.new_pack()
-        extent = self._disk.append_to_pack(self._pack, payload)
-        self._items[tuple(coordinate)] = extent
+        extent = self._disk.append_to_pack(self._pack, array)
+        self._items[key] = extent
         self.payload_bytes_written += extent.length
         self.max_materialized_page_bytes = max(self.max_materialized_page_bytes, extent.length)
+        self._revision += 1
+        receipt = StageReceipt(
+            coordinate=key,
+            revision=self._revision,
+            layout_epoch=int(layout_epoch),
+            shape=tuple(extent.shape),
+            dtype=extent.dtype,
+            nbytes=int(extent.length),
+            checksum=extent.checksum,
+        )
+        self._receipts[key] = receipt
+        return receipt
+
+    def receipt(self, coordinate) -> StageReceipt:
+        return self._receipts[tuple(coordinate)]
 
     def contains(self, coordinate):
         return tuple(coordinate) in self._items
@@ -141,7 +202,9 @@ class PackedStagingStore:
         return tuple(self._items)
 
     def discard(self, coordinate):
-        del self._items[tuple(coordinate)]
+        key = tuple(coordinate)
+        del self._items[key]
+        self._receipts.pop(key, None)
 
     def seal(self):
         if self._pack is not None:
@@ -162,6 +225,7 @@ class PackedStagingStore:
 
     def clear(self):
         self._items.clear()
+        self._receipts.clear()
 
     def close(self):
         if not self.closed:
