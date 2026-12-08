@@ -131,6 +131,9 @@ The capacity and inversion claims do not depend on the memory model's quality:
 they compare representations and placement costs. H4 is the claim that the
 serving path preserves whatever quality MemT-1.0 establishes.
 
+The paper-level contract — headline, contributions, evaluation matrix and kill
+criteria — is in [Paper story and contract](PAPER_STORY.md).
+
 ## Operating envelope
 
 - **Strong:** long context, sessions greater than resident slots, capacity
