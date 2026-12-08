@@ -468,7 +468,7 @@ class GroupedMatrixDurabilityTests(unittest.TestCase):
 
             self.assertEqual(runtime.object_store.count(), 0)
             self.assertEqual(runtime.group_store.count(), 0)
-            self.assertEqual(runtime.manifest_store.count(), 0)
+            self.assertEqual(runtime.manifest_store.manifest_count(), 0)
             self.assertEqual(runtime.page_version_store.count(), 0)
             self.assertEqual(runtime._unpublished_roots, {})
             self.assertEqual(runtime.disk_store._packs, {})
