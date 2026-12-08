@@ -552,7 +552,8 @@ class Runtime:
                 except Exception as exc:
                     errors.append(f"{key}: {type(exc).__name__}: {exc}")
                 else:
-                    del self._pending_update_cleanup[key]
+                    with self._metadata_lock:
+                        del self._pending_update_cleanup[key]
         return tuple(errors)
 
     @property
