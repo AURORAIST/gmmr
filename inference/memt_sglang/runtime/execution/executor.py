@@ -44,6 +44,7 @@ class MemoryRuntime:
         gmmr_page_bytes=1 << 20,
         gmmr_native=False,
         gmmr_pipeline=False,
+        gmmr_retain_backed_outputs=False,
         gmmr_compute_envelope=None,
         gmmr_vabp=False,
         gmmr_ready_window=8,
@@ -58,8 +59,15 @@ class MemoryRuntime:
             raise ValueError("Native GMMR execution requires external storage")
         if type(gmmr_pipeline) is not bool or (gmmr_pipeline and not gmmr_native):
             raise ValueError("GMMR pipeline requires explicit native execution")
+        if type(gmmr_retain_backed_outputs) is not bool:
+            raise TypeError("gmmr_retain_backed_outputs must be boolean")
+        if gmmr_retain_backed_outputs and not (gmmr_native and gmmr_pipeline):
+            raise ValueError(
+                "GMMR backed-output retention requires native GMMR and the two-slot pipeline"
+            )
         self.gmmr_native = gmmr_native
         self.gmmr_pipeline = gmmr_pipeline
+        self.gmmr_retain_backed_outputs = gmmr_retain_backed_outputs
         if type(gmmr_vabp) is not bool:
             raise TypeError("gmmr_vabp must be boolean")
         if type(gmmr_ready_window) is not int or gmmr_ready_window <= 0:
@@ -188,6 +196,15 @@ class MemoryRuntime:
                 ):
                     raise ValueError("Native GMMR requires a managed CUDA pool on the compute device")
                 HeadPagePolicy(self._matrix_bridge, lambda mid, shape: 0)
+            if self.gmmr_retain_backed_outputs:
+                if not hasattr(gmmr_runtime, "retain_backed_outputs"):
+                    raise RuntimeError(
+                        "Backed-output retention requires GMMR R7.5 Candidate Adoption"
+                    )
+                # This GMMR Runtime is dedicated to the attached external
+                # backend. Retention stays opt-in and is consumed by the
+                # transaction-owned native two-slot Page output pipeline.
+                gmmr_runtime.retain_backed_outputs = True
             self._matrix_ledger = None
             pool.install_external_backend(self._matrix_bridge)
             return

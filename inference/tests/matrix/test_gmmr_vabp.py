@@ -68,8 +68,10 @@ class GMMRVABPTests(unittest.TestCase):
         with handle.lease_device_page((1,), snapshot=snapshot, owner="r4-test-warm"):
             pass
 
-    def _run(self, *, fail_at=None):
+    def _run(self, *, fail_at=None, retain=False, adoption_observation=None):
         order = []
+        self.runtime.retain_backed_outputs = retain
+        manager = self.runtime.device_residency
         layer0_regions = self.regions[:2]
         with self.backend.step(
             AccessPlan(self.regions, layer0_regions), request_id="r4-vabp-cpu"
@@ -104,7 +106,40 @@ class GMMRVABPTests(unittest.TestCase):
                 )
                 self.assertEqual(report.completed_tiles, 2)
                 self.assertEqual(report.pipeline_depth, 2)
+                if adoption_observation is not None:
+                    adoption_observation["retained_before_commit"] = (
+                        manager.stats().retained_candidate_count
+                    )
+                    adoption_observation["uploads_before_commit"] = (
+                        manager.stats().upload_count
+                    )
+                    transaction_id = step._writer.transaction.transaction_id
+                    adoption_observation["allocations"] = {
+                        key.coordinate: (
+                            record.buffer.allocation_id,
+                            record.buffer.generation,
+                        )
+                        for key, record in manager._backed_candidates.items()
+                        if key.transaction_id == transaction_id
+                    }
                 step.commit()
+                if adoption_observation is not None:
+                    stats = manager.stats()
+                    adoption_observation["adopted_after_commit"] = (
+                        stats.adopted_candidate_count
+                    )
+                    adoption_observation["uploads_after_commit"] = stats.upload_count
+                    adoption_observation["retained_after_commit"] = (
+                        stats.retained_candidate_count
+                    )
+                    for coordinate, identity in adoption_observation["allocations"].items():
+                        with self.backend._slot("candidate").handle.lease_device_page(
+                            coordinate
+                        ) as lease:
+                            self.assertEqual(
+                                (lease.allocation_id, lease.allocation_generation),
+                                identity,
+                            )
             self.backend.set_version("candidate", 2)
         return order, report
 
@@ -126,6 +161,27 @@ class GMMRVABPTests(unittest.TestCase):
             self._read_all("source"),
             torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2),
             rtol=0, atol=0,
+        )
+
+    def test_memt_native_vabp_pipeline_adopts_head_allocations(self):
+        observed = {}
+        order, report = self._run(
+            retain=True, adoption_observation=observed
+        )
+        self.assertEqual(order, [1, 0])
+        self.assertEqual(report.pipeline_depth, 2)
+        self.assertEqual(observed["retained_before_commit"], 2)
+        self.assertEqual(set(observed["allocations"]), {(0,), (1,)})
+        self.assertEqual(observed["adopted_after_commit"], 2)
+        self.assertEqual(observed["retained_after_commit"], 0)
+        # Commit/adoption must not upload the producer output a second time.
+        self.assertEqual(
+            observed["uploads_after_commit"], observed["uploads_before_commit"]
+        )
+        expected = torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2)
+        expected[:, :2] += 1
+        torch.testing.assert_close(
+            self._read_all("candidate"), expected, rtol=0, atol=0
         )
 
     def test_mid_pipeline_failure_does_not_publish_candidate(self):
