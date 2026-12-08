@@ -370,7 +370,13 @@ class JournalRepairTests(DurabilityTestCase):
             loser.commit()
 
         scan = _read_journal(self.store / "journal" / "log", start_seq=0)
-        roots = [body for _, kind, body in scan.records if kind == "root"]
+        roots = [
+            entry["body"]
+            for _, kind, body in scan.records
+            if kind == "transaction"
+            for entry in body["records"]
+            if entry["type"] == "root"
+        ]
         self.assertEqual(len(roots), 2)  # creation plus the winning commit
         self.assertEqual(roots[-1]["manifest_id"], published.manifest_id)
 
