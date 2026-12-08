@@ -161,10 +161,7 @@ def stage_prepared_heads(
             # Preserve the existing MemoryStep transaction and layer barrier.
             # Source zero is the target transaction base; source one is the
             # pinned MemT recurrent source (possibly a different slot).
-            from gmmr.adapters import UpdateExecutionOptions
-            from gmmr.execution.page_output_plan import BoundSource, ReadRegion
-            from gmmr.planning.update_compiler import UpdateSpec
-            from gmmr.planning.update_runtime import stage_bound_pages
+            from gmmr.adapters import BoundSource, ReadRegion, UpdateExecutionOptions, UpdateSpec
 
             class RecurrentHeadPolicy:
                 def validate_output(self, descriptor):
@@ -191,8 +188,8 @@ def stage_prepared_heads(
             def update_kernel(inputs, out, workspace, tile, active_stream, transition, *scope):
                 return kernel(inputs, out, workspace, tile, active_stream, *scope)
 
-            report = stage_bound_pages(
-                writer.transaction, spec, RecurrentHeadPolicy(), update_kernel,
+            report = writer.transaction.stage_update(
+                spec, RecurrentHeadPolicy(), update_kernel,
                 sources=(BoundSource(plan.sources[0].handle, snapshot),),
                 coordinates=coordinates,
                 options=UpdateExecutionOptions(
