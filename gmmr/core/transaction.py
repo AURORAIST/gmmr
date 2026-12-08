@@ -765,7 +765,9 @@ class Transaction:
                 self._published = True
                 if journal_committed:
                     self.runtime._durability.crashed = True
-                    error.add_note("Durable commit recorded; reopen before retrying")
+                    add_note = getattr(error, "add_note", None)
+                    if add_note is not None:
+                        add_note("Durable commit recorded; reopen before retrying")
                 # A simulated crash leaves on-disk state exactly as it was.
                 # Pending flags are process-local, so releasing them is safe.
                 if prepared is not None:
@@ -773,7 +775,9 @@ class Transaction:
                 try:
                     self._close()
                 except BaseException as cleanup:
-                    error.add_note(f"Transaction cleanup remains incomplete: {cleanup}")
+                    add_note = getattr(error, "add_note", None)
+                    if add_note is not None:
+                        add_note(f"Transaction cleanup remains incomplete: {cleanup}")
                 raise
             try:
                 self._discard_prepared(prepared)
@@ -912,5 +916,7 @@ class Transaction:
             except BaseException as cleanup:
                 if exc is None:
                     raise
-                exc.add_note(f"Transaction rollback remains incomplete: {cleanup}")
+                add_note = getattr(exc, "add_note", None)
+                if add_note is not None:
+                    add_note(f"Transaction rollback remains incomplete: {cleanup}")
         return False
