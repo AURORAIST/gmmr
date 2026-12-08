@@ -74,6 +74,7 @@ def iter_vabp_candidates(admission, *, ready_window=8):
         except ResourceBudgetExceeded as error:
             candidate, _ = cursor.scan_after_blocked(select, error)
         yield candidate
+        del candidate
         cursor.refill()
 
 
@@ -155,15 +156,18 @@ def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
     while cursor.ready:
         manager.reap()
         observation = observe_resources(manager)
-        ranked = [(cost, i, c) for i, c in enumerate(cursor.ready)
+        ranked = [(cost, i) for i, c in enumerate(cursor.ready)
                   if (cost := score(c, observation)) is not None]
-        best = min(ranked, default=None, key=lambda x: x[:2])
+        best = min(ranked, default=None)
         force_anchor = dispatched % anchor_period == anchor_period - 1
         if force_anchor and ranked:
             best = min(ranked, key=lambda x: x[1])
-        hint = None
+        hint_coordinate = None
         hint_cost = None
-        if not force_anchor and len(early) < ledger_limit:
+        with runtime._metadata_lock:
+            room = (runtime.budget.cached_metadata_entries - runtime._metadata_entry_count()
+                    if runtime.budget is not None else ledger_limit)
+        if not force_anchor and len(early) < min(ledger_limit, max(0, room)):
             # The observation already contains the resident set. Sorting it
             # costs O(R log R); only a bounded slice is resolved to candidates.
             versions = sorted(observation.valid_versions)
@@ -185,20 +189,22 @@ def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
                         candidate = plan.tile(q)
                         if not any(p.page_version_id == version
                                    for p in candidate.physical.input_pages):
+                            del candidate
                             continue
                         cost = score(candidate, observation)
                         if cost is not None and (hint_cost is None or cost < hint_cost):
-                            hint, hint_cost = candidate, cost
-                        # Do not retain more than one discovered candidate.
+                            hint_coordinate, hint_cost = q, cost
+                        # Keep only the winning coordinate, never a second Tile plan.
+                        del candidate
                 except KeyError:
                     # A resident observation may become stale before metadata lookup.
                     continue
             rotation += count
-        if hint is not None and (best is None or hint_cost < best[0]):
-            early.add(hint.coordinate)
-            candidate = hint
+        if hint_coordinate is not None and (best is None or hint_cost < best[0]):
+            candidate = plan.tile(hint_coordinate)
+            early.add(hint_coordinate)
         elif best is not None:
-            candidate = cursor.pop_selected(best[2].coordinate)
+            candidate = cursor.pop_selected(cursor.ready[best[1]].coordinate)
         else:
             candidate, _ = cursor.scan_after_blocked(
                 select, ResourceBudgetExceeded("All ready update Pages are blocked"))
