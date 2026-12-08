@@ -426,41 +426,46 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
                         pipeline.finalize_oldest()
             else:
                 cursor = DeferredReadyWindow(
-                    plan, _tiles(plan, coords), window=ready_window
+                    plan, _tiles(plan, coords), window=ready_window,
+                    reserve=rt._try_reserve_planning_entries,
+                    release=rt._release_planning_entries,
                 )
-                backpressure_drains = 0
-                deferred_scan_candidates = 0
-                while cursor.ready:
-                    try:
-                        selected_coordinate = selector(tuple(cursor.ready))
-                        selected = cursor.pop_selected(selected_coordinate)
-                    except ResourceBudgetExceeded as blocked_error:
-                        # A previously launched Tile may be the only reason
-                        # the current window is blocked. Drain it first and
-                        # re-observe the same bounded window.
-                        if pipeline.pending:
-                            pipeline.finalize_oldest()
-                            backpressure_drains += 1
-                            continue
-                        # With no in-flight work left, scan deferred and future
-                        # coordinates in bounded chunks. The queue stores only
-                        # coordinates and remains restricted to the declared
-                        # coordinate subset.
-                        selected, scanned = cursor.scan_after_blocked(
-                            selector, blocked_error
-                        )
-                        deferred_scan_candidates += scanned
+                try:
+                    backpressure_drains = 0
+                    deferred_scan_candidates = 0
+                    while cursor.ready:
+                        try:
+                            selected_coordinate = selector(tuple(cursor.ready))
+                            selected = cursor.pop_selected(selected_coordinate)
+                        except ResourceBudgetExceeded as blocked_error:
+                            # A previously launched Tile may be the only reason
+                            # the current window is blocked. Drain it first and
+                            # re-observe the same bounded window.
+                            if pipeline.pending:
+                                pipeline.finalize_oldest()
+                                backpressure_drains += 1
+                                continue
+                            # With no in-flight work left, scan deferred and future
+                            # coordinates in bounded chunks. The queue stores only
+                            # coordinates and remains restricted to the declared
+                            # coordinate subset.
+                            selected, scanned = cursor.scan_after_blocked(
+                                selector, blocked_error
+                            )
+                            deferred_scan_candidates += scanned
 
-                    pipeline.launch(selected, kernel)
-                    cursor.refill()
-                    if len(pipeline.pending) >= admission.depth:
-                        pipeline.finalize_oldest()
-                admission = replace(
-                    admission,
-                    backpressure_drains=backpressure_drains,
-                    deferred_scan_candidates=deferred_scan_candidates,
-                    deferred_queue_peak=cursor.deferred_peak,
-                )
+                        pipeline.launch(selected, kernel)
+                        cursor.refill()
+                        if len(pipeline.pending) >= admission.depth:
+                            pipeline.finalize_oldest()
+                    admission = replace(
+                        admission,
+                        backpressure_drains=backpressure_drains,
+                        deferred_scan_candidates=deferred_scan_candidates,
+                        deferred_queue_peak=cursor.deferred_peak,
+                    )
+                finally:
+                    cursor.close()
             while pipeline.pending:
                 pipeline.finalize_oldest()
             pipeline.active = False
