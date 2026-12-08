@@ -43,6 +43,7 @@ nav:
       - R3.4c pipeline acceptance hardening: design/R3.4c_Pipeline_Acceptance_Hardening.md
   - R7 ownership continuity:
       - R7.5 dual-slot Pipeline ownership: design/R7.5_Dual_Slot_Pipeline_Candidate_Ownership_CN.md
+      - R7.5 implementation record: design/R7.5_Implementation_Record_CN.md
   - R2 design notes:
       - Device candidate: design/R2a_Device_Candidate.md
       - Semantic page planning: design/R2b_Semantic_Page_Planning.md
