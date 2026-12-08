@@ -76,6 +76,24 @@ untrained (near-zero) memory block, so their memory arm behaves like a
 context-free model; run this on official or trained weights before drawing any
 quality conclusion.
 
+## Cost parameters
+
+`cost_probe` times full prefill, KV capture/restore, memory capture/restore and
+the per-session footprint at each context; `policy_model` fits the slopes and
+derives the context where keeping KV stops paying for itself. Run the probe on
+the target hardware before the capacity experiments, and pass an explicit
+`--state-dir` so the KV file can be measured.
+
+```bash
+python -m tools.experiments.cost_probe \
+  --contexts 2048,8192,16384 --state-dir /tmp/memt-state
+python -m tools.experiments.policy_model \
+  --probe 'tools/experiments/results/cost-probe-*.json' --return-prob 0.5
+```
+
+The server-side procedure, outputs and handoff rules are in
+[docs/RUNBOOK.md](../../docs/RUNBOOK.md).
+
 ## Correctness checks
 
 `verify` drives a live server through the retention contract and asserts exact

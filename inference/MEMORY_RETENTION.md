@@ -195,6 +195,12 @@ block, so local runs exercise the mechanism but cannot reproduce the inherited
 quality: `tools/experiments/e4b_recall.py` reports memory-only 0/3 against KV
 3/3 on those shells. Quality numbers require official or trained weights.
 
+`cost_probe` on the local shell quantifies the inversion: the memory state is
+0.44 MB regardless of context, KV is 24 MB at 2k and 96 MB at 8k, memory restore
+is ~2.7 ms against KV restore 19 ms and 64 ms. Fitted with
+`tools/experiments/policy_model.py` at a 0.5 return probability, the KV/memory
+crossover is ~2.1k tokens (see `docs/COST_MODEL.md`).
+
 ### 6.1 Accepted trade-offs
 
 The short-context and high-concurrency rows are closed as accepted, not as open

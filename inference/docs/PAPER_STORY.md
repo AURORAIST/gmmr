@@ -76,7 +76,7 @@ official or trained weights; local shells exercise mechanism only.
 | --- | --- | --- | --- | --- | --- | --- |
 | E1 | A capacity | sessions at fixed p95 SLO, sweeping context and load | this work (adaptive), fixed-KV, fixed-memory, stateless, HiCache, LMCache, Mooncake, APC | sessions at SLO, sessions/GB, goodput | 7B+, TP, 100+ sessions, real traces | planned, server |
 | E2 | B elasticity | evict/restore under steady turns | this work vs KV offload vs re-prefill | restore p50/p95, recompute tokens per turn, degraded rate | same as E1 | local partial (P1), server pending |
-| E3 | policy | oracle gap and threshold sensitivity | adaptive vs fixed thresholds vs oracle | cost gap, predicted vs observed inversion point | 3 hardware/backend configs | local single config (P1) |
+| E3 | policy | oracle gap and threshold sensitivity | adaptive vs fixed thresholds vs oracle | cost gap, predicted vs observed inversion point | 3 hardware/backend configs | model + local probe; crossover ~2.1k tokens at p=0.5; server verification pending |
 | E4 | protocol | fault injection | kill -9, partial snapshot, stale marker, concurrent create/evict | invariant violations, silent-change rate | local | implemented (`verify` 6/6); injection pending |
 | E5 | generality | two state kinds, two model families, third if available | latent + KV (+ recurrent) | same metrics as E1 | server | planned |
 | E6 | overhead | resident short-context case | this work vs HiCache | p50/p95, throughput | local | measured (8k envelope) |

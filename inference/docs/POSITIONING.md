@@ -113,7 +113,7 @@ abstraction; the memory model's quality is MemT's result.
 | claim | experiment | asset | stage | status |
 | --- | --- | --- | --- | --- |
 | H1 capacity elasticity: at fixed GPU memory and a p95 SLO, more sessions fit when per-session state is O(1) instead of KV-sized | `p1_pressure` (memory / kv / adaptive / native / hicache; 8k and 24k; 8 and 16 sessions) | adapted shell | local | single-GPU evidence, 1 seed x 2 repeats |
-| H2 inversion: KV retention for spilled sessions is not net-positive | `p1_pressure` arms plus the measured cost model | adapted shell | local | measured; policy default |
+| H2 inversion: KV retention for spilled sessions is not net-positive | `p1_pressure` arms plus the measured cost model | adapted shell | local | measured; policy default; model in `docs/COST_MODEL.md` |
 | H3 protocol safety: eviction and restart cannot change an answer silently | `verify` (delta, KV restore, memory-only replay, commit/publish, restart markers) | adapted shell | local | implemented, 6/6 in both modes |
 | H4 serving fidelity: eviction, restore and chunking do not degrade the inherited memory quality | `e4b_recall` on trained weights, plus `verify` round trips | official / trained | server | harness ready; local shells cannot exercise it |
 
