@@ -527,6 +527,20 @@ class Runtime:
         with self._execution_lock:
             return execute_reduce(self, source, reducer)
 
+    def execute_update(self, handle, operator, *, sources=(), options=None,
+                       successor_regions=None, stream=None):
+        """Execute an independent-page adapter update and publish on success.
+
+        The destination base is input zero. Additional managed handles are
+        captured atomically with that base. The Runtime owns the ordinary
+        transaction and its snapshots; no automatic retry is performed.
+        """
+        from ..planning.update_runtime import execute_update
+        return execute_update(
+            self, handle, operator, sources=sources, options=options,
+            successor_regions=successor_regions, stream=stream,
+        )
+
     def _metadata_entry_count(self) -> int:
         """Count each metadata identity once; PageMap entries are references."""
         return (
