@@ -5,6 +5,7 @@ from dataclasses import asdict
 import platform
 from pathlib import Path
 import subprocess
+from uuid import uuid4
 from time import perf_counter
 
 import numpy as np
@@ -15,6 +16,7 @@ from gmmr.execution.page_output_executor import execute_page_output_plan
 from gmmr.execution.page_output_pipeline import execute_page_output_pipeline
 from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan
 from gmmr.planning.live_pages import execute_live_page_plan, execute_live_page_pipeline
+from .control import mode_order, require_clean_checkout, telemetry
 from .metrics import check_clean, counter_delta, resource_report
 from .schema import SCHEMA_VERSION, save_sample
 from .workloads import (PATTERNS, TracePolicy, Workload, page_index,
@@ -161,28 +163,53 @@ def main():
     parser.add_argument("--tiles", type=int, default=64)
     parser.add_argument("--ready-window", type=int, default=8)
     parser.add_argument("--pool-bytes", type=int)
-    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--repeats", type=int)
+    parser.add_argument("--warmups", type=int, default=1)
+    parser.add_argument("--smoke", action="store_true", help="non-formal control run")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    if args.repeats < 1:
-        parser.error("--repeats must be positive")
+    minimum = 5 if args.pattern == "scale" else 10
+    repeats = args.repeats if args.repeats is not None else (1 if args.smoke else minimum)
+    if repeats < 1 or args.warmups < 0:
+        parser.error("invalid repeats or warmups")
+    if not args.smoke and (args.warmups < 1 or repeats < minimum):
+        parser.error("formal candidate requires warmup and minimum trial count")
+    if not args.smoke and args.device == "cpu":
+        parser.error("CPU runs must use --smoke; they are not GPU performance evidence")
+    require_clean_checkout(Path(__file__).resolve().parents[2])
     workload = Workload(args.pattern, args.page_bytes, args.tiles, args.ready_window,
                         args.pool_bytes)
     commit = git_sha()
-    for index in range(args.repeats):
-        for mode in MODES[index % 4:] + MODES[:index % 4]:
-            path = args.out / commit / args.pattern / mode / f"{index:04d}.json"
-            if path.exists():
-                raise FileExistsError(path)
-            try:
-                sample = run_sample(workload, mode, args.device, commit=commit)
-            except Exception as error:
-                save_sample(path, {"schema_version": SCHEMA_VERSION, "status": "failed",
-                                   "git_sha": commit, "mode": mode, "device": args.device,
-                                   "workload": asdict(workload),
-                                   "error_type": type(error).__name__, "error": str(error)})
-                raise
-            save_sample(path, sample)
+    run_id = uuid4().hex
+    root = args.out / commit / args.pattern / run_id
+    root.mkdir(parents=True, exist_ok=False)
+    save_sample(root / "manifest.json", {
+        "kind": "manifest", "run_id": run_id, "git_sha": commit,
+        "workload": asdict(workload), "device": args.device,
+        "repeats": repeats, "warmups": args.warmups, "smoke": args.smoke,
+        "orders": [list(mode_order(i)) for i in range(repeats)],
+    })
+    for phase, count in (("warmup", args.warmups), ("measured", repeats)):
+        for index in range(count):
+            for position, mode in enumerate(mode_order(index)):
+                path = root / phase / mode / f"{index:04d}.json"
+                metadata = {"kind": "sample", "run_id": run_id, "phase": phase,
+                            "trial": index, "position": position, "smoke": args.smoke}
+                before = telemetry(args.device)
+                try:
+                    sample = run_sample(workload, mode, args.device, commit=commit)
+                except Exception as error:
+                    save_sample(path, {**metadata, "schema_version": SCHEMA_VERSION,
+                                       "status": "failed", "git_sha": commit,
+                                       "mode": mode, "device": args.device,
+                                       "workload": asdict(workload),
+                                       "telemetry_before": before,
+                                       "error_type": type(error).__name__, "error": str(error)})
+                    raise
+                sample.update(metadata, telemetry_before=before,
+                              telemetry_after=telemetry(args.device))
+                save_sample(path, sample)
+    save_sample(root / "complete.json", {"kind": "complete", "run_id": run_id})
 
 
 if __name__ == "__main__":
