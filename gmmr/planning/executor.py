@@ -30,7 +30,7 @@ class TaskAdmission:
     operation: object
     source_descriptors: tuple
     output_descriptor: object | None
-    access_plan: object
+    access_plan: object | None
     scratch_admission: TileScratchAdmission | None = None
 
 
@@ -477,8 +477,9 @@ class VABPExecutor:
                     task = tasks[task_id]
                     try:
                         with ExitStack() as stack:
-                            source_snapshots = self._source_snapshots(
-                                task, bindings, stack
+                            source_snapshots = (
+                                () if task.kind == "update"
+                                else self._source_snapshots(task, bindings, stack)
                             )
                             admission = admissions[task_id]
                             actual_source_descriptors = tuple(
