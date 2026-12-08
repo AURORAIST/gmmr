@@ -42,6 +42,12 @@ nav:
       - R3.4 async VABP page pipeline: design/R3.4_Async_VABP_Page_Pipeline.md
       - R3.4b CUDA acceptance: design/R3.4b_CUDA_Acceptance.md
       - R3.4c pipeline acceptance hardening: design/R3.4c_Pipeline_Acceptance_Hardening.md
+  - R6 unified update runtime:
+      - Unified delivery baseline (Chinese): design/R6.4_Unified_Delivery_CN.md
+      - Complete design: design/R6_Complete_Design_CN.md
+      - Update compilation: design/R6.2_Update_Compilation_CN.md
+      - Version evolution scheduling: design/R6.3_Version_Evolution_Scheduling_CN.md
+      - Integration and acceptance: design/R6.4_Integration_and_Acceptance_CN.md
   - R7 ownership continuity:
       - R7.5 dual-slot Pipeline ownership: design/R7.5_Dual_Slot_Pipeline_Candidate_Ownership_CN.md
       - R7.6 MemT Native Candidate Adoption: design/R7.6_MemT_Native_Candidate_Adoption_CN.md
