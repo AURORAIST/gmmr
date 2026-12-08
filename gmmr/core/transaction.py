@@ -785,10 +785,9 @@ class Transaction:
         # callers retry a write that has already published.
         self._published = True
         adoption_errors = []
-        try:
-            self.runtime._maybe_durable_checkpoint()
-        except Exception as exc:
-            adoption_errors.append(f"post-publication checkpoint: {type(exc).__name__}: {exc}")
+        checkpoint_error = self.runtime._maybe_durable_checkpoint()
+        if checkpoint_error is not None:
+            adoption_errors.append(f"post-publication checkpoint: {checkpoint_error}")
         if self.runtime.retain_backed_outputs and self.runtime.device_residency is not None:
             try:
                 adoption_errors.extend(self.runtime.device_residency._adopt_backed_candidates(
