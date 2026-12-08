@@ -7,9 +7,11 @@ from ..core.transaction import Transaction
 from ..errors import ResourceBudgetExceeded
 from ..execution.page_output_executor import execute_page_tile
 from .update_admission import UpdateAdmission
+from .successor_hint import SuccessorHint
 
 
-def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_window=8):
+def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_window=8,
+                 successor_hint=None):
     """Stage changed Pages; leave inherited Pages untouched.
 
     kernel(inputs, output, workspace, tile, stream, transition) must write
@@ -29,6 +31,11 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
         admission.bound.validate_transaction(tx)
         if tx.descriptor != tx.base_descriptor or tx._staged_pages.keys():
             raise ValueError("update execution requires a pristine transaction")
+        if successor_hint is not None:
+            if not isinstance(successor_hint, SuccessorHint):
+                raise TypeError("expected SuccessorHint")
+            if not successor_hint.matches(tx, admission.output):
+                successor_hint = None
         try:
             summary = admission.preflight()
             target = admission.output
@@ -38,6 +45,7 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
             tx._relayout_applied = (target.layout != tx.base_descriptor.layout
                                     or target.page_shape != tx.base_descriptor.page_shape)
             tx.descriptor = target
+            tx._successor_hint = successor_hint
             completed = 0
             if schedule == "ve-vabp":
                 from .update_scheduler import iter_evolution_candidates
