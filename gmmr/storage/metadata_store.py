@@ -81,11 +81,40 @@ class ManifestStore:
     def __init__(self):
         self._manifests: Dict[str, Manifest] = {}
         self._segments: Dict[str, SegmentVersion] = {}
+        # Incoming edges from registered roots and unique parent nodes.
+        self._map_refs: Dict[int, int] = {}
 
     def put_segment(self, segment: SegmentVersion) -> None:
         if segment.segment_version_id in self._segments:
             raise ValueError(f"duplicate SegmentVersion id: {segment.segment_version_id}")
+        self._retain_map_node(segment.page_map._root)
         self._segments[segment.segment_version_id] = segment
+
+    def _retain_map_node(self, node):
+        if node is None:
+            return
+        key = id(node)
+        count = self._map_refs.get(key, 0)
+        self._map_refs[key] = count + 1
+        if count == 0:
+            self._retain_map_node(node.left)
+            self._retain_map_node(node.right)
+
+    def _release_map_node(self, node):
+        if node is None:
+            return
+        key = id(node)
+        count = self._map_refs[key]
+        if count > 1:
+            self._map_refs[key] = count - 1
+            return
+        del self._map_refs[key]
+        self._release_map_node(node.left)
+        self._release_map_node(node.right)
+
+    def page_map_node_count(self) -> int:
+        """Unique physical nodes reachable from registered SegmentVersions."""
+        return len(self._map_refs)
 
     def put_manifest(self, manifest: Manifest) -> None:
         if manifest.manifest_id in self._manifests:
@@ -110,7 +139,9 @@ class ManifestStore:
         self._manifests.pop(manifest_id, None)
 
     def delete_segment(self, segment_version_id: str) -> None:
-        self._segments.pop(segment_version_id, None)
+        segment = self._segments.pop(segment_version_id, None)
+        if segment is not None:
+            self._release_map_node(segment.page_map._root)
 
     def segment_count(self) -> int:
         return len(self._segments)
