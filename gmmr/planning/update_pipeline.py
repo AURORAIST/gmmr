@@ -26,11 +26,14 @@ class _ChangedPagePlan(PageOutputPlan):
         return self.geometry.transition_at(coordinate, sparse_index=self.index)
 
     def tile(self, coordinate):
+        if self.admission.coordinates is not None and tuple(coordinate) not in self.admission.coordinates:
+            raise ValueError("coordinate outside declared subset")
         transition = self.transition(coordinate)
         return self.admission.page_plan(transition).tile(coordinate)
 
     def iter_tiles(self):
-        for transition in self.geometry.transitions():
+        for q in self.admission.candidate_coordinates():
+            transition = self.transition(q)
             if transition.kind in ("MERGE", "PRODUCE"):
                 yield self.tile(transition.coordinate)
 
