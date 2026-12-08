@@ -682,6 +682,9 @@ class CheckpointFailureTests(DurabilityTestCase):
             result = group.commit()
 
         self.assertEqual(result.generation, 1)
+        self.assertTrue(any("OSError: disk full" in item for item in result.cleanup_errors))
+        self.assertFalse(runtime.durability_status["healthy"])
+        self.assertIn("disk full", runtime.durability_status["error"])
         group.rollback()
         np.testing.assert_array_equal(
             a.read(), np.full((4, 4), 5.0, np.float32)
