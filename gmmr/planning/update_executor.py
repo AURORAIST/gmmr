@@ -63,7 +63,7 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
             completed = 0
             from .update_scheduler import iter_update_candidates
             with closing(iter_update_candidates(
-                admission, schedule=schedule, ready_window=ready_window,
+                admission, schedule=schedule, ready_window=ready_window, lease_plans=True,
             )) as source:
                 for candidate in source:
                     transition, plan, tile = candidate.transition, candidate.plan, candidate.physical
@@ -76,7 +76,8 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
                     def invoke(inputs, output, workspace, tile, stream):
                         return kernel(inputs, output, workspace, tile, stream, transition)
 
-                    execute_page_tile(tx, plan, transition.coordinate, invoke, stream=stream)
+                    execute_page_tile(tx, plan, transition.coordinate, invoke, stream=stream,
+                                      _bound_tile=tile, _planning_lease=candidate.lease)
                     completed += 1
             if completed != summary.tile_count or len(tx._staged_pages.keys()) != completed:
                 raise RuntimeError("update staging coverage mismatch")

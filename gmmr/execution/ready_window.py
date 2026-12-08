@@ -33,6 +33,7 @@ class DeferredReadyWindow:
         self._release_tile = release_tile
         self._owned = {}
         self.ready = []
+        self._retry_coordinate = None
         try:
             self.refill()
         except BaseException:
@@ -82,6 +83,10 @@ class DeferredReadyWindow:
         count = len(self._deferred)
         self._deferred.clear()
         self.ready.clear()
+        if self._retry_coordinate is not None:
+            self._retry_coordinate = None
+            if self._release is not None:
+                self._release(1)
         for tile in tuple(self._owned.values()):
             self.release_selected(tile)
         if self._release is not None:
@@ -90,12 +95,30 @@ class DeferredReadyWindow:
     def refill(self):
         """Refill the active window from deferred coordinates, then the source."""
         while len(self.ready) < self.window:
-            if self._deferred:
-                self.ready.append(self.retain(self.plan.tile(self._take_deferred())))
-                continue
+            if self._retry_coordinate is not None:
+                coordinate = self._retry_coordinate
+                self._retry_coordinate = None
+                if self._release is not None:
+                    self._release(1)
+                tile = self.plan.tile(coordinate)
+            elif self._deferred:
+                tile = self.plan.tile(self._take_deferred())
+            else:
+                try:
+                    tile = next(self._source)
+                except StopIteration:
+                    break
             try:
-                self.ready.append(self.retain(next(self._source)))
-            except StopIteration:
+                self.ready.append(self.retain(tile))
+            except ResourceBudgetExceeded:
+                if not self.ready or self._retain_tile is None:
+                    raise
+                # Keep the consumed coordinate, not the failed full plan.
+                # A failed coordinate reservation is fatal, never silently lost.
+                if self._reserve is not None and not self._reserve(1):
+                    raise
+                self._retry_coordinate = tile.coordinate
+                self.window = len(self.ready)
                 break
 
     def pop_selected(self, coordinate):
@@ -124,6 +147,9 @@ class DeferredReadyWindow:
         last_error = initial_error
         scanned = 0
 
+        if self._retry_coordinate is not None:
+            self._deferred.appendleft(self._retry_coordinate)
+            self._retry_coordinate = None
         deferred_remaining = len(self._deferred)
         while deferred_remaining:
             count = min(self.window, deferred_remaining)

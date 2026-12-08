@@ -332,7 +332,22 @@ def iter_update_candidates(admission, *, schedule="fifo", ready_window=8,
     resource observation and backpressure interface in either executor.
     """
     if schedule == "fifo":
-        yield from _UpdateCandidatePlan(admission).iter_tiles()
+        ownership = _ownership(admission, lease_plans)
+        for candidate in _UpdateCandidatePlan(admission).iter_tiles():
+            if not lease_plans:
+                yield candidate
+                continue
+            while True:
+                try:
+                    ownership["retain_tile"](candidate)
+                    break
+                except ResourceBudgetExceeded:
+                    if drain is None or not drain():
+                        raise
+            try:
+                yield candidate
+            finally:
+                ownership["release_tile"](candidate)
     elif schedule == "vabp":
         yield from iter_vabp_candidates(
             admission, ready_window=ready_window, drain=drain,

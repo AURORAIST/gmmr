@@ -34,6 +34,8 @@ class _TileOwners:
     def __init__(self, manager):
         self.manager = manager
         self.callbacks = []
+        self.planning_runtime = None
+        self.planning_entries = 0
 
     def add_lease(self, lease):
         self.callbacks.append(lambda: lease.close(wait=True))
@@ -46,6 +48,9 @@ class _TileOwners:
             self.callbacks[-1]()
             self.callbacks.pop()
         self.manager.reap(wait=True)
+        if self.planning_entries:
+            self.planning_runtime._release_planning_entries(self.planning_entries)
+            self.planning_entries = 0
 
 
 def _validate(tx, plan):
@@ -60,7 +65,8 @@ def _validate(tx, plan):
                 raise ValueError("In-place output must read its transaction base")
 
 
-def execute_page_tile(tx, plan, coordinate, kernel, *, stream=None):
+def execute_page_tile(tx, plan, coordinate, kernel, *, stream=None,
+                      _bound_tile=None, _planning_lease=None):
     """Stage one planned Page. Never commit. Caller serializes execution.
 
     kernel(inputs, output, workspace, tile, stream) writes every output
@@ -74,7 +80,12 @@ def execute_page_tile(tx, plan, coordinate, kernel, *, stream=None):
     manager = runtime.device_residency
     owners = _TileOwners(manager)
     try:
-        tile = plan.tile(coordinate)
+        tile = plan.tile(coordinate) if _bound_tile is None else _bound_tile
+        if tile.coordinate != tuple(coordinate):
+            raise ValueError("Bound Tile coordinate mismatch")
+        if _planning_lease is not None:
+            owners.planning_runtime = runtime
+            owners.planning_entries = _planning_lease.take(runtime)
         if runtime.device_pool.device.startswith("cuda"):
             import torch
             device = torch.device(runtime.device_pool.device)
@@ -122,7 +133,9 @@ def execute_page_tile(tx, plan, coordinate, kernel, *, stream=None):
             owners.close()
         except BaseException as cleanup:
             tx._device_tile_cleanup = owners
-            error.add_note(f"Tile cleanup remains owned: {cleanup}")
+            add_note = getattr(error, "add_note", None)
+            if add_note is not None:
+                add_note(f"Tile cleanup remains owned: {cleanup}")
         raise
 
 
