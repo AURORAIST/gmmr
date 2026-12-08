@@ -1,10 +1,12 @@
 """R7.4 atomic post-publication Candidate adoption tests."""
 import unittest
+import tempfile
+from pathlib import Path
 from dataclasses import replace
 
 import numpy as np
 
-from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime
+from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime, StorageConfig
 
 
 def descriptor():
@@ -109,6 +111,54 @@ class CandidateAdoptionTests(unittest.TestCase):
         self.assertEqual(manager.stats().retained_candidate_count, 0)
         self.assertEqual(self.runtime.device_pool.stats().allocated_bytes, 0)
         np.testing.assert_array_equal(self.handle.read(), self.initial)
+
+    def test_durable_recovery_is_independent_of_post_commit_candidate_adoption(self):
+        # R5 journal publication and R7 in-memory Candidate adoption must not
+        # become coupled: a restart must recover from durable Page payloads,
+        # never depend on the process-local adopted replica.
+        with tempfile.TemporaryDirectory() as directory:
+            storage = StorageConfig(
+                directory=Path(directory) / "store",
+                durable=True,
+                fsync=False,
+            )
+            runtime = Runtime.open(
+                device="cpu",
+                budget=ResourceBudget(device_bytes=64),
+                storage=storage,
+            )
+            runtime.retain_backed_outputs = True
+            initial = np.arange(4, dtype=np.float32)
+            handle = runtime.create_matrix(descriptor(), initial)
+            object_id = handle.object_id
+            expected = np.array([31, 32, 33, 34], dtype=np.float32)
+
+            with handle.begin_transaction() as tx:
+                with tx.device_candidate((0,)) as output:
+                    output[:] = expected
+                result = tx.commit()
+
+            self.assertTrue(result.committed)
+            self.assertEqual(runtime.device_residency.stats().adopted_candidate_count, 1)
+            # Preserve the journal as the recovery authority; do not write a
+            # close-time checkpoint, simulating process loss after publication.
+            runtime._durability.crashed = True
+            runtime.close(wait=True)
+
+            recovered = Runtime.open(
+                device="cpu",
+                budget=ResourceBudget(device_bytes=64),
+                storage=storage,
+            )
+            try:
+                self.assertGreater(recovered.recovery_report.replayed_records, 0)
+                restored = recovered.open_matrix(object_id)
+                np.testing.assert_array_equal(restored.read(), expected)
+                self.assertEqual(
+                    recovered.device_residency.stats().retained_candidate_count, 0
+                )
+            finally:
+                recovered.close(wait=True)
 
     def test_retention_is_disabled_by_default(self):
         self.runtime.retain_backed_outputs = False
