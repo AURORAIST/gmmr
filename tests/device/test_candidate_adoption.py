@@ -160,6 +160,63 @@ class CandidateAdoptionTests(unittest.TestCase):
             finally:
                 recovered.close(wait=True)
 
+    def test_journal_commit_crash_releases_candidate_and_recovers_published_data(self):
+        # A crash after the journal fsync is a committed decision even though
+        # the in-memory root switch and Candidate adoption have not run.
+        with tempfile.TemporaryDirectory() as directory:
+            fault = {"point": None}
+
+            def fault_hook(point):
+                if fault["point"] == point:
+                    fault["point"] = None
+                    raise RuntimeError("injected durable crash")
+
+            storage = StorageConfig(
+                directory=Path(directory) / "store",
+                durable=True,
+                fsync=False,
+                fault_hook=fault_hook,
+            )
+            runtime = Runtime.open(
+                device="cpu",
+                budget=ResourceBudget(device_bytes=64),
+                storage=storage,
+            )
+            runtime.retain_backed_outputs = True
+            initial = np.arange(4, dtype=np.float32)
+            handle = runtime.create_matrix(descriptor(), initial)
+            object_id = handle.object_id
+            expected = np.array([41, 42, 43, 44], dtype=np.float32)
+
+            tx = handle.begin_transaction()
+            with tx.device_candidate((0,)) as output:
+                output[:] = expected
+            self.assertEqual(runtime.device_residency.stats().retained_candidate_count, 1)
+            fault["point"] = "after_journal_fsync"
+            with self.assertRaisesRegex(RuntimeError, "injected durable crash"):
+                tx.commit()
+
+            # The transaction must release its process-local Candidate even
+            # though recovery will replay the already-journaled new root.
+            self.assertEqual(runtime.device_residency.stats().retained_candidate_count, 0)
+            runtime.close(wait=True)
+
+            recovered = Runtime.open(
+                device="cpu",
+                budget=ResourceBudget(device_bytes=64),
+                storage=storage,
+            )
+            try:
+                self.assertGreater(recovered.recovery_report.replayed_records, 0)
+                np.testing.assert_array_equal(
+                    recovered.open_matrix(object_id).read(), expected
+                )
+                self.assertEqual(
+                    recovered.device_residency.stats().retained_candidate_count, 0
+                )
+            finally:
+                recovered.close(wait=True)
+
     def test_retention_is_disabled_by_default(self):
         self.runtime.retain_backed_outputs = False
         manager = self.runtime.device_residency
