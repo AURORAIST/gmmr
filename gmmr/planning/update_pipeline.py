@@ -24,7 +24,7 @@ class _ChangedPagePlan(PageOutputPlan):
         return self.geometry.transition_at(coordinate, sparse_index=self.index)
 
     def tile(self, coordinate):
-        if self.admission.coordinates is not None and tuple(coordinate) not in self.admission.coordinates:
+        if self.admission.coordinate_set is not None and tuple(coordinate) not in self.admission.coordinate_set:
             raise ValueError("coordinate outside declared subset")
         transition = self.transition(coordinate)
         return self.admission.page_plan(transition).tile(coordinate)
