@@ -8,6 +8,8 @@ The checks assert the invariants this runtime actually guarantees:
   control session that was never evicted;
 * memory-only replay equals a stateless full-history run;
 * commit/publish succeeds and leaves memory readable;
+* a published memory snapshot restores after a worker restart and reproduces
+  the same continuation;
 * a KV skip marker written before a worker restart still downgrades the
   restored session to memory-only after that restart.
 
@@ -190,6 +192,61 @@ def check_commit(client, context):
     client.release(session, lease)
 
 
+def _memory_state(client, session, lease):
+    status, body = client.control("status", session, lease=lease)
+    if status != 200:
+        raise AssertionError(f"status failed: {status} {body}")
+    return body
+
+
+def check_memory_restart(server, context):
+    """A published memory snapshot survives a worker restart.
+
+    The snapshot is the durable form of a session, so a restarted worker must
+    rebuild the same latent state and reproduce the continuation of the session
+    that was restored just before the restart.
+    """
+    client = Client(server.port)
+    session = "verify-memory-restart"
+    prompt = token_ids(context, 61)
+    tail = token_ids(64, 62)
+
+    lease, created, first = _first_turn(client, session, prompt, retain_kv=False)
+    if created.get("restored"):
+        raise AssertionError(f"unexpected restore before eviction: {created}")
+    history = prompt + first
+    _commit(client, session, lease, history)
+    client.release(session, lease)
+    status, body = client.evict(session)
+    if status != 200:
+        raise AssertionError(f"evict failed: {status} {body}")
+    snapshot = server.state_dir.resolve() / f"{session}.safetensors"
+    if not snapshot.is_file():
+        raise AssertionError("evicted memory snapshot was not written")
+
+    # In-process restore first: its continuation is the reference the restarted
+    # worker has to reproduce from the same snapshot.
+    lease, created = _open(client, session, retain_kv=False)
+    if not created.get("restored"):
+        raise AssertionError(f"memory snapshot was not restored: {created}")
+    if not _memory_state(client, session, lease).get("has_memory"):
+        raise AssertionError("restored session reports no memory")
+    expected, _ = _tokens(client, session, lease, tail)
+    client.release(session, lease)
+
+    server.restart()
+    client = Client(server.port)
+    lease, created = _open(client, session, retain_kv=False)
+    if not created.get("restored"):
+        raise AssertionError(f"memory snapshot did not survive restart: {created}")
+    if not _memory_state(client, session, lease).get("has_memory"):
+        raise AssertionError("restarted session reports no memory")
+    continued, _ = _tokens(client, session, lease, tail)
+    client.release(session, lease)
+    if continued != expected:
+        raise AssertionError(f"restarted {continued} != restored {expected}")
+
+
 def check_restart(server, context):
     """A pre-restart KV skip still degrades the restored session.
 
@@ -256,6 +313,11 @@ CHECKS = (
     ("commit and publish", check_commit),
 )
 
+RESTART_CHECKS = (
+    ("restart recovery: memory snapshot", check_memory_restart),
+    ("restart recovery: KV skip marker", check_restart),
+)
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -302,14 +364,16 @@ def main(argv=None):
                 print(f"FAIL {name}: {error}")
             else:
                 print(f"PASS {name}")
-        # Runs last: it restarts the server twice and changes the KV cap.
-        try:
-            check_restart(server, args.context)
-        except AssertionError as error:
-            failures += 1
-            print(f"FAIL restart recovery: {error}")
-        else:
-            print("PASS restart recovery")
+        # These run last: each restarts the server, and the KV-skip check also
+        # pins the retention cap for the rest of the process.
+        for name, check in RESTART_CHECKS:
+            try:
+                check(server, args.context)
+            except AssertionError as error:
+                failures += 1
+                print(f"FAIL {name}: {error}")
+            else:
+                print(f"PASS {name}")
     finally:
         server.stop()
         if not args.keep:

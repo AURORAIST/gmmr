@@ -70,10 +70,11 @@ python -m tools.experiments.verify --context 2048 --no-lazy-prepare
 ```
 
 The second command exercises the explicit prepare/fence fallback
-(`MEMT_LAZY_PREPARE=0`). The last check restarts the server twice: a KV skip
-marker must survive in `<state>/kv/rank-<r>/<session>.dropped` and downgrade the
-restored session to a memory-only replay, because the in-process skip set does
-not survive the restart.
+(`MEMT_LAZY_PREPARE=0`). The restart checks run last: a published memory
+snapshot must restore after a worker restart and reproduce its continuation,
+and a KV skip marker must survive in `<state>/kv/rank-<r>/<session>.dropped`
+and downgrade the restored session to a memory-only replay, because the
+in-process skip set does not survive the restart.
 
 Run the matrix from `inference/`:
 
