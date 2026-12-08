@@ -99,6 +99,7 @@ def execute_update(runtime, handle, operator, *, sources=(), options=None,
         spec, policy, kernel = build_update_operator(
             operator, tx.base_descriptor, descriptors
         )
+        policy.bind_scratch(options.scratch, runtime.device_pool.alignment)
         bound = compile_snapshot_update(spec, handle, tx.base_snapshot)
         admission = UpdateAdmission(bound, policy, extra)
         hint = (None if successor_regions is None else
