@@ -169,13 +169,19 @@ class CuptiTrace:
             raise RuntimeError("; ".join(self._errors))
         events = []
         summaries = {}
+        if not self._windows:
+            raise RuntimeError("no CUPTI measurement windows")
         origin = self._windows[0][1]
         for label, start, end, expected_h2d_bytes, expected_d2h_bytes in self._windows:
             groups = {key: [] for key in ("h2d", "kernel", "d2h")}
             totals = {"h2d": 0, "d2h": 0}
             stream_ids = {key: set() for key in groups}
             for kind, begin, finish, stream, size in self._records:
-                if kind not in groups or not (start <= begin < finish <= end):
+                if finish <= start or begin >= end:
+                    continue
+                if not (start <= begin < finish <= end):
+                    raise RuntimeError(f"GPU activity crosses window boundary in {label}")
+                if kind not in groups:
                     continue
                 groups[kind].append((begin, finish))
                 stream_ids[kind].add(stream)
@@ -201,5 +207,6 @@ class CuptiTrace:
                 },
                 "bytes": totals,
             }
-        self._output.write_text(json.dumps({"traceEvents": events, "summary": summaries}), encoding="utf-8")
+        with self._output.open("x", encoding="utf-8") as stream:
+            json.dump({"traceEvents": events, "summary": summaries}, stream)
         print("CUPTI DEVICE TIMELINE SUMMARY:", json.dumps(summaries), flush=True)

@@ -10,7 +10,7 @@ def analyze(paths):
     groups = {}
     for path in paths:
         sample = json.loads(Path(path).read_text(encoding="utf-8"))
-        if sample.get("status") != "ok":
+        if sample.get("status") != "ok" or sample.get("profiled", False):
             continue
         if sample["schema_version"] != SCHEMA_VERSION or not sample["output_verified"]:
             raise ValueError("unverified or unsupported result")

@@ -1,5 +1,6 @@
 """Four-mode controlled execution, with identical transaction boundaries."""
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict
 import platform
 from pathlib import Path
@@ -28,12 +29,14 @@ def git_sha():
     ).strip()
 
 
-def run_sample(workload, mode, device="cpu", *, commit=None):
+def run_sample(workload, mode, device="cpu", *, commit=None, trace_window=None):
     if mode not in MODES:
         raise ValueError("unknown execution mode")
     if device != "cpu" and not device.startswith("cuda"):
         raise ValueError("device must be cpu or cuda")
     cuda = device.startswith("cuda")
+    if trace_window is not None and not cuda:
+        raise ValueError("physical trace requires CUDA")
     torch = None
     if cuda:
         import torch
@@ -67,26 +70,31 @@ def run_sample(workload, mode, device="cpu", *, commit=None):
                                       workload.descriptor(workload.tiles), TracePolicy(workload))
                 def kernel(inputs, output, workspace, tile, stream):
                     order.append(tile.coordinate[0])
-                    output[:] = inputs.pages[0]
+                    # Explicit elementwise kernel, not an ambiguous D2D copy.
+                    if cuda:
+                        torch.add(inputs.pages[0], 0, out=output)
+                    else:
+                        np.add(inputs.pages[0], 0, out=output)
 
                 sync()
                 preparation_seconds = perf_counter() - started
                 before = rt.device_residency.stats()
                 if before.resident_pages:
                     raise RuntimeError("sample must start with cold residency")
-                t0 = perf_counter()
-                if mode == "fifo-serial":
-                    report = execute_page_output_plan(tx, plan, kernel)
-                elif mode == "vabp-serial":
-                    report = execute_live_page_plan(tx, plan, kernel,
-                                                    ready_window=workload.ready_window)
-                elif mode == "fifo-pipe2":
-                    report = execute_page_output_pipeline(tx, plan, kernel)
-                else:
-                    report = execute_live_page_pipeline(tx, plan, kernel,
+                with (nullcontext() if trace_window is None else trace_window()):
+                    t0 = perf_counter()
+                    if mode == "fifo-serial":
+                        report = execute_page_output_plan(tx, plan, kernel)
+                    elif mode == "vabp-serial":
+                        report = execute_live_page_plan(tx, plan, kernel,
                                                         ready_window=workload.ready_window)
-                sync()
-                execution_seconds = perf_counter() - t0
+                    elif mode == "fifo-pipe2":
+                        report = execute_page_output_pipeline(tx, plan, kernel)
+                    else:
+                        report = execute_live_page_pipeline(tx, plan, kernel,
+                                                            ready_window=workload.ready_window)
+                    sync()
+                    execution_seconds = perf_counter() - t0
                 after_execution = rt.device_residency.stats()
                 t0 = perf_counter()
                 tx.commit()
@@ -110,6 +118,7 @@ def run_sample(workload, mode, device="cpu", *, commit=None):
                 raise RuntimeError("live report disagrees with residency counters")
             sample = {
                 "schema_version": SCHEMA_VERSION, "status": "ok",
+                "profiled": trace_window is not None,
                 "git_sha": commit or git_sha(), "mode": mode, "device": device,
                 "environment": {"python": platform.python_version(),
                                 "platform": platform.platform(), "numpy": np.__version__,
