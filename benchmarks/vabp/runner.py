@@ -1,0 +1,167 @@
+"""Four-mode controlled execution, with identical transaction boundaries."""
+import argparse
+from dataclasses import asdict
+import platform
+from pathlib import Path
+import subprocess
+from time import perf_counter
+
+import numpy as np
+
+from gmmr import ResourceBudget, Runtime
+from gmmr.device.device_pool import BytearrayDeviceBackend, DevicePool
+from gmmr.execution.page_output_executor import execute_page_output_plan
+from gmmr.execution.page_output_pipeline import execute_page_output_pipeline
+from gmmr.execution.page_output_plan import BoundSource, PageOutputPlan
+from gmmr.planning.live_pages import execute_live_page_plan, execute_live_page_pipeline
+from .metrics import check_clean, counter_delta, resource_report
+from .schema import SCHEMA_VERSION, save_sample
+from .workloads import PATTERNS, TracePolicy, Workload
+
+MODES = ("fifo-serial", "vabp-serial", "fifo-pipe2", "vabp-pipe2")
+
+
+def git_sha():
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True,
+        cwd=Path(__file__).resolve().parents[2],
+    ).strip()
+
+
+def run_sample(workload, mode, device="cpu", *, commit=None):
+    if mode not in MODES:
+        raise ValueError("unknown execution mode")
+    if device != "cpu" and not device.startswith("cuda"):
+        raise ValueError("device must be cpu or cuda")
+    cuda = device.startswith("cuda")
+    torch = None
+    if cuda:
+        import torch
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable; no CPU fallback")
+    def sync():
+        if cuda:
+            torch.cuda.synchronize(device)
+
+    n = workload.elements
+    budget = ResourceBudget(device_bytes=workload.pool_bytes,
+                            host_payload_bytes=max(64 << 20, 32 * workload.page_bytes),
+                            pinned_bytes=max(8 << 20, 4 * workload.page_bytes))
+    backend = None if cuda else BytearrayDeviceBackend()
+    order = []
+    started = perf_counter()
+    # Caller owns pool; Runtime closes its residency manager first.
+    with DevicePool(budget.device_bytes, backend=backend, device=device,
+                    alignment=256 if cuda else 1) as pool:
+        with Runtime((budget.host_payload_bytes - budget.pinned_bytes) // 2,
+                     budget=budget, device_pool=pool,
+                     device_cache_bytes=workload.residency_bytes) as rt:
+            source = rt.create_matrix(
+                workload.descriptor(workload.source_pages),
+                np.repeat(np.arange(workload.source_pages, dtype=np.float32), n),
+            )
+            dest = rt.create_matrix(workload.descriptor(workload.tiles),
+                                    np.zeros(workload.tiles * n, dtype=np.float32))
+            with source.snapshot() as snapshot, dest.begin_transaction() as tx:
+                plan = PageOutputPlan(rt, (BoundSource(source, snapshot),),
+                                      workload.descriptor(workload.tiles), TracePolicy(workload))
+                def kernel(inputs, output, workspace, tile, stream):
+                    order.append(tile.coordinate[0])
+                    output[:] = inputs.pages[0]
+
+                sync()
+                preparation_seconds = perf_counter() - started
+                before = rt.device_residency.stats()
+                if before.resident_pages:
+                    raise RuntimeError("sample must start with cold residency")
+                t0 = perf_counter()
+                if mode == "fifo-serial":
+                    report = execute_page_output_plan(tx, plan, kernel)
+                elif mode == "vabp-serial":
+                    report = execute_live_page_plan(tx, plan, kernel,
+                                                    ready_window=workload.ready_window)
+                elif mode == "fifo-pipe2":
+                    report = execute_page_output_pipeline(tx, plan, kernel)
+                else:
+                    report = execute_live_page_pipeline(tx, plan, kernel,
+                                                        ready_window=workload.ready_window)
+                sync()
+                execution_seconds = perf_counter() - t0
+                after_execution = rt.device_residency.stats()
+                t0 = perf_counter()
+                tx.commit()
+                sync()
+                commit_seconds = perf_counter() - t0
+                after_commit = rt.device_residency.stats()
+                resources = resource_report(rt)
+                check_clean(resources)
+            if sorted(order) != list(range(workload.tiles)):
+                raise RuntimeError("incomplete or duplicate output coordinates")
+            if mode.startswith("fifo") and order != list(range(workload.tiles)):
+                raise RuntimeError("FIFO order changed")
+            # Full validation, after all timed intervals and counter sampling.
+            expected = np.repeat(np.asarray(workload.trace, dtype=np.float32), n)
+            np.testing.assert_array_equal(dest.read(), expected)
+            execution_delta = counter_delta(before, after_execution)
+            commit_delta = counter_delta(after_execution, after_commit)
+            if mode.startswith("vabp") and (
+                    report.observed_upload_bytes != execution_delta["upload_bytes"]
+                    or report.observed_upload_count != execution_delta["upload_count"]):
+                raise RuntimeError("live report disagrees with residency counters")
+            sample = {
+                "schema_version": SCHEMA_VERSION, "status": "ok",
+                "git_sha": commit or git_sha(), "mode": mode, "device": device,
+                "environment": {"python": platform.python_version(),
+                                "platform": platform.platform(), "numpy": np.__version__,
+                                "torch": torch.__version__ if cuda else None,
+                                "cuda": torch.version.cuda if cuda else None,
+                                "gpu": torch.cuda.get_device_name(device) if cuda else None},
+                "workload": asdict(workload),
+                "pool_bytes": workload.pool_bytes,
+                "residency_bytes": workload.residency_bytes,
+                "pipeline_depth": 2 if mode.endswith("pipe2") else 1,
+                "trace": list(workload.trace), "dispatch_order": order,
+                "preparation_seconds": preparation_seconds,
+                "execution_seconds": execution_seconds, "commit_seconds": commit_seconds,
+                "execution_counters": execution_delta, "commit_counters": commit_delta,
+                "selection_seconds": getattr(report, "selection_seconds", None),
+                "deferred_queue_peak": getattr(report, "deferred_queue_peak", None),
+                "deferred_scan_candidates": getattr(report, "deferred_scan_candidates", None),
+                "physical_h2d_bytes": None, "physical_d2h_bytes": None,
+                "resources": resources, "output_verified": True,
+            }
+    return sample
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--pattern", choices=PATTERNS, default="cyclic")
+    parser.add_argument("--page-bytes", type=int, default=1 << 20)
+    parser.add_argument("--tiles", type=int, default=64)
+    parser.add_argument("--ready-window", type=int, default=8)
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
+    workload = Workload(args.pattern, args.page_bytes, args.tiles, args.ready_window)
+    commit = git_sha()
+    for index in range(args.repeats):
+        for mode in MODES[index % 4:] + MODES[:index % 4]:
+            path = args.out / commit / args.pattern / mode / f"{index:04d}.json"
+            if path.exists():
+                raise FileExistsError(path)
+            try:
+                sample = run_sample(workload, mode, args.device, commit=commit)
+            except Exception as error:
+                save_sample(path, {"schema_version": SCHEMA_VERSION, "status": "failed",
+                                   "git_sha": commit, "mode": mode, "device": args.device,
+                                   "workload": asdict(workload),
+                                   "error_type": type(error).__name__, "error": str(error)})
+                raise
+            save_sample(path, sample)
+
+
+if __name__ == "__main__":
+    main()

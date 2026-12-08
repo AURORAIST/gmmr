@@ -143,10 +143,19 @@ class CuptiTrace:
         return stamp.value
 
     @contextmanager
-    def window(self, label, expected_bytes):
+    def window(self, label, expected_bytes=None, *, expected_h2d_bytes=None,
+               expected_d2h_bytes=None):
+        if expected_bytes is not None:
+            if expected_h2d_bytes is not None or expected_d2h_bytes is not None:
+                raise ValueError("use either symmetric or independent byte counts")
+            expected_h2d_bytes = expected_d2h_bytes = expected_bytes
+        if any(type(value) is not int or value < 0
+               for value in (expected_h2d_bytes, expected_d2h_bytes)):
+            raise ValueError("both transfer byte counts must be non-negative integers")
         start = self._time_ns()
         yield
-        self._windows.append((label, start, self._time_ns(), expected_bytes))
+        self._windows.append((label, start, self._time_ns(),
+                              expected_h2d_bytes, expected_d2h_bytes))
 
     def __exit__(self, exc_type, exc, tb):
         self._check(self._flush(0))
@@ -161,7 +170,7 @@ class CuptiTrace:
         events = []
         summaries = {}
         origin = self._windows[0][1]
-        for label, start, end, expected_bytes in self._windows:
+        for label, start, end, expected_h2d_bytes, expected_d2h_bytes in self._windows:
             groups = {key: [] for key in ("h2d", "kernel", "d2h")}
             totals = {"h2d": 0, "d2h": 0}
             stream_ids = {key: set() for key in groups}
@@ -177,7 +186,7 @@ class CuptiTrace:
                     "ts": (begin - origin) / 1_000, "dur": (finish - begin) / 1_000,
                     "args": {"bytes": size},
                 })
-            if totals != {"h2d": expected_bytes, "d2h": expected_bytes} or not groups["kernel"]:
+            if totals != {"h2d": expected_h2d_bytes, "d2h": expected_d2h_bytes} or not groups["kernel"]:
                 raise RuntimeError(f"Incomplete GPU trace in {label}: {totals}, kernels={len(groups['kernel'])}")
             h2d, kernels, d2h = (_union(groups[key]) for key in ("h2d", "kernel", "d2h"))
             h2d_compute = list(_intersection(h2d, kernels))
