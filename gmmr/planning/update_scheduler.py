@@ -131,6 +131,8 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
     legal = admission.coordinate_set
     frontier = None
     rotation = 0
+    discovery_versions = ()
+    discovery_members = frozenset()
     dispatched = 0
 
     def canonical():
@@ -198,9 +200,14 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
             hint_coordinate = None
             hint_cost = None
             if not force_anchor and len(early) < ledger_limit:
-                # The observation already contains the resident set. Sorting it
-                # costs O(R log R); only a bounded slice is resolved to candidates.
-                versions = sorted(observation.valid_versions)
+                # Reuse the deterministic ordering while membership is unchanged.
+                # This cache is only a discovery aid: each selection is still
+                # validated against the current resource observation.
+                if observation.valid_versions != discovery_members:
+                    discovery_members = observation.valid_versions
+                    discovery_versions = tuple(sorted(discovery_members))
+                    rotation %= max(1, len(discovery_versions))
+                versions = discovery_versions
                 count = min(discovery_limit, len(versions))
                 remaining_probes = discovery_limit
                 for i in range(count):
