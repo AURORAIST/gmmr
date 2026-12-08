@@ -1,5 +1,7 @@
 """Public update orchestration, separate from the low-level stage executor."""
-from contextlib import ExitStack
+from contextlib import contextmanager
+from dataclasses import replace
+from uuid import uuid4
 from dataclasses import dataclass
 
 from ..adapters.contract import OperatorDescriptor
@@ -16,6 +18,50 @@ from .successor_hint import SuccessorHint
 class UpdateResult:
     commit: object
     execution: object
+
+
+class _UpdateOwners:
+    """Keep failed owners reachable; release input pins only after rollback."""
+    def __init__(self):
+        self.tx = None
+        self.snapshots = []
+
+    def close(self):
+        if self.tx is not None:
+            if not self.tx._closed:
+                self.tx.rollback()
+            self.tx = None
+        while self.snapshots:
+            self.snapshots[-1].close()
+            self.snapshots.pop()
+
+
+@contextmanager
+def _managed_owners(runtime):
+    key = uuid4().hex
+    owner = _UpdateOwners()
+    # Register before any resource acquisition. Runtime.close sees the
+    # blocker even during acquisition or an interrupted cleanup.
+    with runtime._metadata_lock:
+        runtime._ensure_open()
+        runtime._pending_update_cleanup[key] = owner
+    try:
+        yield owner
+    except BaseException as error:
+        try:
+            owner.close()
+        except BaseException as cleanup:
+            error.add_note(f"Update cleanup {key} remains pending: {cleanup}")
+        else:
+            with runtime._metadata_lock:
+                del runtime._pending_update_cleanup[key]
+        raise
+    else:
+        # Successful execution performs explicit cleanup before returning.
+        # A failure there leaves the registered owner for recovery.
+        if owner.tx is None and not owner.snapshots:
+            with runtime._metadata_lock:
+                del runtime._pending_update_cleanup[key]
 
 
 def execute_update(runtime, handle, operator, *, sources=(), options=None,
@@ -36,16 +82,18 @@ def execute_update(runtime, handle, operator, *, sources=(), options=None,
     for h in (handle,) + sources:
         if not isinstance(h, MemoryHandle) or h._runtime is not runtime:
             raise ValueError("all handles must belong to this Runtime")
-    with runtime._execution_lock, ExitStack() as owners:
+    with runtime._execution_lock, _managed_owners(runtime) as owners:
         with runtime._metadata_lock:
             runtime._ensure_open()
             for h in (handle,) + sources:
                 h._ensure_open()
-            tx = owners.enter_context(handle.begin_transaction())
+            tx = owners.tx = handle.begin_transaction()
             snapshots = {handle.object_id: tx.base_snapshot}
             for h in sources:
                 if h.object_id not in snapshots:
-                    snapshots[h.object_id] = owners.enter_context(h.snapshot())
+                    snap = h.snapshot()
+                    owners.snapshots.append(snap)
+                    snapshots[h.object_id] = snap
             extra = tuple(BoundSource(h, snapshots[h.object_id]) for h in sources)
             descriptors = tuple(b.handle.descriptor(b.snapshot) for b in extra)
         spec, policy, kernel = build_update_operator(
@@ -60,7 +108,16 @@ def execute_update(runtime, handle, operator, *, sources=(), options=None,
             ready_window=options.ready_window, pipeline_depth=options.pipeline_depth,
             scratch=options.scratch, successor_hint=hint,
         )
-        return UpdateResult(tx.commit(), report)
+        commit = tx.commit()
+        # Never report an already published update as an execution failure
+        # solely because cleanup failed. Keep the remaining owners registered.
+        try:
+            owners.close()
+        except Exception as cleanup:
+            commit = replace(commit, cleanup_errors=tuple(commit.cleanup_errors) + (
+                f"managed update cleanup pending: {type(cleanup).__name__}: {cleanup}",
+            ))
+        return UpdateResult(commit, report)
 
 
 def stage_bound_pages(tx, spec, policy, kernel, *, sources=(), options=None, stream=None):
