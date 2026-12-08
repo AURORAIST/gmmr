@@ -9,7 +9,7 @@ from gmmr import (
     GroupBoundObjectError, GroupConflict, LayoutDescriptor, MatrixDescriptor,
     ResourceBudget, Runtime, StorageConfig,
 )
-from gmmr.errors import ManifestNotFound
+from gmmr.errors import ManifestNotFound, StorageFailure
 from gmmr.storage.metadata_store import GroupRecord
 
 
@@ -438,6 +438,56 @@ class GroupedMatrixDurabilityTests(unittest.TestCase):
         finally:
             runtime.page_store.close()
             runtime._closed = True
+
+
+    def test_post_fsync_group_binding_failure_preserves_durable_commit(self):
+        runtime = self._open()
+        recovered = None
+        try:
+            original = runtime.object_store.bind_group
+            calls = 0
+
+            def fail_second_binding(object_id, group_id):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise InjectedCrash("in-memory group binding failure")
+                return original(object_id, group_id)
+
+            with mock.patch.object(
+                runtime.object_store, "bind_group",
+                side_effect=fail_second_binding,
+            ):
+                with self.assertRaisesRegex(
+                    StorageFailure, "durable commit was journaled"
+                ):
+                    runtime.create_grouped_matrices([
+                        (descriptor(), filled(2.0)),
+                        (descriptor(), filled(3.0)),
+                    ])
+
+            self.assertTrue(runtime._durability.crashed)
+            self.assertEqual(runtime.group_store.count(), 1)
+            self._simulate_process_crash(runtime)
+            runtime = None
+
+            recovered = self._open()
+            group_id = recovered.group_store.all()[0].group_id
+            group = recovered.open_group(group_id)
+            self.assertEqual(group.describe()["generation"], 0)
+            members = tuple(group.describe()["members"])
+            self.assertEqual(len(members), 2)
+            np.testing.assert_array_equal(
+                recovered.open_matrix(members[0]).read(), filled(2.0)
+            )
+            np.testing.assert_array_equal(
+                recovered.open_matrix(members[1]).read(), filled(3.0)
+            )
+        finally:
+            if runtime is not None:
+                self._simulate_process_crash(runtime)
+            if recovered is not None:
+                recovered.close()
 
     def test_crash_before_grouped_journal_write_recovers_no_partial_objects(self):
         crash = CrashOnce()

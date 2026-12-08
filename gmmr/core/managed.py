@@ -254,6 +254,7 @@ def create_grouped_matrices(runtime, items):
 
         # 4. One durable journal append covers every Page, root and the group.
         published = False
+        durable_committed = False
         try:
             if runtime._durability is not None:
                 runtime._durability.record(
@@ -270,6 +271,10 @@ def create_grouped_matrices(runtime, items):
                     roots=tuple(roots),
                     groups=(group_record,),
                 )
+                # record() returned only after the journal append and fsync.
+                # From this point onward the candidate set is committed and
+                # must never be reclaimed by an in-memory publication failure.
+                durable_committed = True
             # 5. Switch the in-memory visibility roots, then bind the group.
             for object_id, manifest_id in roots:
                 runtime.object_store.create(ObjectRecord(object_id, manifest_id))
@@ -277,7 +282,15 @@ def create_grouped_matrices(runtime, items):
             for object_id, _ in roots:
                 runtime.object_store.bind_group(object_id, group_id)
             published = True
-        except BaseException:
+        except BaseException as exc:
+            if durable_committed:
+                # The durable Group/Root records are authoritative. Fail closed
+                # and preserve every candidate so reopening can replay them.
+                for page_version_id in pending_page_ids:
+                    runtime.lifecycle.release_pending(page_version_id)
+                raise runtime._fail_closed_after_journal(
+                    "grouped matrix creation"
+                ) from exc
             if runtime._durability is not None and runtime._durability.crashed:
                 # The journal tail is unknown: keep the candidate data so a
                 # reopen can recover what is actually durable.
@@ -285,7 +298,7 @@ def create_grouped_matrices(runtime, items):
                     runtime.lifecycle.release_pending(page_version_id)
                 raise
             if published:
-                # Roots already switched: leave the committed state in place.
+                # Non-durable Runtime: roots already switched; do not undo them.
                 raise
             _rollback_metadata(
                 runtime, created_segments, created_manifests, group_id
