@@ -19,6 +19,7 @@ nav:
   - API: api.md
   - Specification: spec/v2.0/GMMR_Specification_v2.0.md
   - Acceptance matrix: spec/v2.0/Acceptance_Matrix.md
+  - Final delivery gap audit: FINAL_DELIVERY_GAP_AUDIT_CN.md
   - Migrating to 2.0: guides/migrating-to-2.0.md
   - Glossary: glossary.md
   - Runtime design: runtime-design.md
