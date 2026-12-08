@@ -1,12 +1,13 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from gmmr import (
     GroupBoundObjectError, GroupConflict, LayoutDescriptor, MatrixDescriptor,
-    Runtime, StorageConfig,
+    ResourceBudget, Runtime, StorageConfig,
 )
 from gmmr.errors import ManifestNotFound
 from gmmr.storage.metadata_store import GroupRecord
@@ -219,6 +220,73 @@ class GroupRecordImmutabilityTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             record.members["object-b"] = "manifest-b"
         self.assertEqual(record.members, {"object-a": "manifest-a"})
+
+
+
+class GroupedMatrixRollbackTests(unittest.TestCase):
+    def test_failed_pack_write_reclaims_all_unpublished_group_resources(self):
+        budget = ResourceBudget(
+            device_bytes=4096,
+            host_payload_bytes=16_384,
+            pinned_bytes=0,
+            storage_bytes=1 << 20,
+            cached_metadata_entries=1024,
+        )
+        runtime = Runtime.open(device="cpu", budget=budget)
+        try:
+            before = runtime.stats()
+            original_append = runtime.disk_store.append_to_pack
+            calls = 0
+
+            def fail_second_append(pack, payload):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise InjectedCrash("injected grouped pack append failure")
+                return original_append(pack, payload)
+
+            with mock.patch.object(
+                runtime.disk_store, "append_to_pack", side_effect=fail_second_append
+            ):
+                with self.assertRaisesRegex(
+                    InjectedCrash, "injected grouped pack append failure"
+                ):
+                    runtime.create_grouped_matrices(
+                        [
+                            (descriptor(), filled(2.0)),
+                            (descriptor(), filled(3.0)),
+                        ]
+                    )
+
+            after = runtime.stats()
+            self.assertEqual(after.object_count, before.object_count)
+            self.assertEqual(after.manifest_count, before.manifest_count)
+            self.assertEqual(after.page_version_count, before.page_version_count)
+            self.assertEqual(after.disk_bytes, before.disk_bytes)
+            self.assertEqual(runtime._metadata_entry_count(), 0)
+            self.assertEqual(runtime.group_store.count(), 0)
+            self.assertEqual(runtime.lifecycle.pending_page_count, 0)
+            self.assertEqual(runtime._unpublished_roots, {})
+            self.assertEqual(runtime.disk_store._packs, {})
+            self.assertEqual(list(runtime.disk_store.packs_directory.glob("*.pack")), [])
+
+            # A failed create must not poison the Runtime: the same instance can
+            # immediately publish a complete group after rollback.
+            handles, group_id = runtime.create_grouped_matrices(
+                [
+                    (descriptor(), filled(4.0)),
+                    (descriptor(), filled(5.0)),
+                ]
+            )
+            self.assertEqual(runtime.group_store.count(), 1)
+            self.assertEqual(len(handles), 2)
+            np.testing.assert_array_equal(handles[0].read(), filled(4.0))
+            np.testing.assert_array_equal(handles[1].read(), filled(5.0))
+            runtime.delete_group_and_objects(
+                group_id, [handle.object_id for handle in handles]
+            )
+        finally:
+            runtime.close()
 
 
 class GroupDurabilityTests(unittest.TestCase):

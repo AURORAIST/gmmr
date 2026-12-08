@@ -9,7 +9,7 @@ import numpy as np
 
 from .descriptor import MatrixDescriptor
 from ..errors import (
-    DataCorruption, GroupBoundObjectError, GroupNotFound, ObjectNotFound,
+    DataCorruption, GroupBoundObjectError, ObjectNotFound,
     PageVersionNotFound, RuntimeCloseError, RuntimeClosed, SnapshotClosed,
     SnapshotObjectMismatch, StorageFailure, TransactionConflict,
 )

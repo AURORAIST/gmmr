@@ -9,7 +9,7 @@ from .._internal import (
     executor_uses_cuda, host_window, staged_store,
 )
 from .descriptor import LayoutDescriptor, MatrixDescriptor
-from ..errors import ResourceBudgetExceeded, StreamingPlanError
+from ..errors import GroupNotFound, ManifestNotFound, ResourceBudgetExceeded, StreamingPlanError
 from ..execution.overlap import OverlappedStreamingExecutor
 from .page_resolver import PageResolver
 from .region import Region
@@ -282,10 +282,7 @@ def create_grouped_matrices(runtime, items):
                 # The journal tail is unknown: keep the candidate data so a
                 # reopen can recover what is actually durable.
                 for page_version_id in pending_page_ids:
-                    try:
-                        runtime.lifecycle.release_pending(page_version_id)
-                    except RuntimeError:
-                        pass
+                    runtime.lifecycle.release_pending(page_version_id)
                 raise
             if published:
                 # Roots already switched: leave the committed state in place.
@@ -313,7 +310,7 @@ def _discard_shell(runtime, handle) -> None:
     if manifest_id is not None:
         try:
             manifest = runtime.manifest_store.get_manifest(manifest_id)
-        except Exception:
+        except ManifestNotFound:
             manifest = None
         if manifest is not None:
             runtime.manifest_store.delete_manifest(manifest.manifest_id)
@@ -322,26 +319,19 @@ def _discard_shell(runtime, handle) -> None:
 
 
 def _rollback_candidates(runtime, pending_page_ids, shells, *, pack):
-    """Delete candidate Pages, extents and shells that never reached the journal."""
+    """Delete candidate Pages, extents and shells that never reached the journal.
+
+    Every operation below is idempotent for an unpublished candidate. Cleanup
+    failures are deliberately allowed to propagate: hiding one would make the
+    caller believe rollback completed while resources may still be retained.
+    """
     for page_version_id in reversed(pending_page_ids):
-        try:
-            runtime.page_store.discard_page_version(page_version_id)
-        except Exception:
-            pass
-        try:
-            runtime.page_version_store.delete(page_version_id)
-        except Exception:
-            pass
-        try:
-            runtime.lifecycle.forget_unpublished(page_version_id)
-        except Exception:
-            pass
+        runtime.page_store.discard_page_version(page_version_id)
+        runtime.page_version_store.delete(page_version_id)
+        runtime.lifecycle.forget_unpublished(page_version_id)
     if pack is not None:
-        try:
-            runtime.disk_store.release_pack(pack)
-        except Exception:
-            pass
-    for handle in shells:
+        runtime.disk_store.release_pack(pack)
+    for handle, _object_id, _segment_id, _descriptor, _array in shells:
         _discard_shell(runtime, handle)
 
 
@@ -354,7 +344,7 @@ def _rollback_metadata(runtime, segment_ids, manifest_ids, group_id):
     if group_id is not None:
         try:
             runtime.group_store.delete(group_id)
-        except Exception:
+        except GroupNotFound:
             pass
 
 
