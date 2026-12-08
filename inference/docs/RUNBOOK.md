@@ -2,6 +2,9 @@
 
 Rules for the server phase:
 
+- **Current phase: local.** Run the commands on the RTX 5090 node against the
+  adapted shells. Hand this runbook to the operator only after the local phase
+  passes; until then the author is the operator.
 - **The operator runs commands and returns the results directory. Nothing else.**
   No manual tables, no summarising, no editing JSON. Analysis is scripted and
   done by the author of the paper.

@@ -20,6 +20,7 @@ Usage:
 
 import argparse
 import random
+import tempfile
 import time
 from pathlib import Path
 
@@ -124,6 +125,9 @@ def main(argv=None):
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args(argv)
     contexts = [int(value) for value in args.contexts.split(",") if value]
+    # Measure KV bytes from an explicit directory: the deferred KV write lands
+    # there, while the helper's default temp path is not stable for stat().
+    state_dir = args.state_dir or tempfile.mkdtemp(prefix="memt-cost-")
     extra_args = [
         "--random-seed",
         "42",
@@ -134,7 +138,7 @@ def main(argv=None):
     server = Server(
         model=args.model,
         port=args.port,
-        state_dir=args.state_dir,
+        state_dir=state_dir,
         capacity=2,
         env={"MEMT_SNAPSHOT_RETENTION": "0", "MEMT_KV_RETAIN_MAX_TOKENS": "0"},
         extra_args=extra_args,

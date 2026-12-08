@@ -29,11 +29,13 @@ MODEL_ROOT = os.environ.get("MEMT_MODEL_ROOT", "models")
 DEFAULT_MODEL = str(Path(MODEL_ROOT) / "MemT-Qwen2-0.5B-Initial")
 SECOND_MODEL = str(Path(MODEL_ROOT) / "MemT-Qwen3.5-0.8B-Initial")
 BASE_MODEL = str(Path(MODEL_ROOT) / "Qwen3.5-0.8B")
-GM_MR_PATH = str(REPO_ROOT.parent / "gmmr") if (REPO_ROOT.parent / "gmmr").exists() else ""
+GM_MR_PATH = (
+    str(REPO_ROOT.parent / "gmmr") if (REPO_ROOT.parent / "gmmr").exists() else ""
+)
 
 
 def now_tag():
-    return time.strftime("%Y%m%d-%H%M%S")
+    return time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
 
 
 def free_port():
@@ -70,7 +72,9 @@ class Server:
     ):
         self.model = model
         self.port = port or free_port()
-        self.state_dir = Path(state_dir or (EXP_DIR / "runs" / f"server-{uuid.uuid4().hex[:8]}"))
+        self.state_dir = Path(
+            state_dir or (EXP_DIR / "runs" / f"server-{uuid.uuid4().hex[:8]}")
+        )
         self.capacity = capacity
         self.commits = commits
         self.backend = backend
@@ -131,11 +135,17 @@ class Server:
 
     def _environment(self):
         env = os.environ.copy()
-        paths = [str(INFERENCE_DIR), str(REPO_ROOT / "gmmr"), str(REPO_ROOT / "gmmr" / "gmmr_store")]
+        paths = [
+            str(INFERENCE_DIR),
+            str(REPO_ROOT / "gmmr"),
+            str(REPO_ROOT / "gmmr" / "gmmr_store"),
+        ]
         env["PYTHONPATH"] = ":".join(path for path in paths if path) + (
             ":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
         )
-        env["LD_LIBRARY_PATH"] = "/usr/lib/x86_64-linux-gnu:" + env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = "/usr/lib/x86_64-linux-gnu:" + env.get(
+            "LD_LIBRARY_PATH", ""
+        )
         env.setdefault("MEMT_PREFETCH_SESSIONS", "2")
         env.update(self.env)
         return env
@@ -164,7 +174,9 @@ class Server:
                 status, _ = http_get(self.port, "/health", timeout=1.0)
                 if status == 200:
                     if self.kind == "memt":
-                        status, _ = http_get(self.port, "/memt/capabilities", timeout=2.0)
+                        status, _ = http_get(
+                            self.port, "/memt/capabilities", timeout=2.0
+                        )
                         if status == 200:
                             return self
                     else:
@@ -173,7 +185,9 @@ class Server:
                 pass
             time.sleep(0.25)
         self.stop()
-        raise RuntimeError(f"server did not become healthy; log: {self.log_path}\n" + self.log_tail())
+        raise RuntimeError(
+            f"server did not become healthy; log: {self.log_path}\n" + self.log_tail()
+        )
 
     def stop(self, grace=8.0):
         if self.proc is None:
@@ -268,7 +282,9 @@ class Client:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
+            with urllib.request.urlopen(
+                request, timeout=timeout or self.timeout
+            ) as response:
                 return response.status, json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as error:
             try:
@@ -281,7 +297,8 @@ class Client:
 
     def control(self, action, session=None, **kwargs):
         return self._post(
-            "/memt/control", {"epoch": None, "action": action, "session": session, **kwargs}
+            "/memt/control",
+            {"epoch": None, "action": action, "session": session, **kwargs},
         )
 
     def create(self, session, retain_kv=True, **kwargs):
@@ -335,7 +352,12 @@ class Client:
 
         status, lease_body = acquire_with_retry(self, session)
         if status != 200:
-            return {"status": status, "body": lease_body, "latency_ms": 0.0, "commit_status": None}
+            return {
+                "status": status,
+                "body": lease_body,
+                "latency_ms": 0.0,
+                "commit_status": None,
+            }
         lease = lease_body["lease"]
         started = time.perf_counter()
         status, body = self.generate(
@@ -363,7 +385,9 @@ class Client:
                 tokens = list(input_ids) + output
                 commit_status, error = self.commit(session, lease, transaction, tokens)
                 if commit_status == 200:
-                    publish_status, publish_body = self.publish(session, lease, transaction)
+                    publish_status, publish_body = self.publish(
+                        session, lease, transaction
+                    )
                     if publish_status != 200:
                         commit_status = publish_status
                         error = publish_body
@@ -381,7 +405,11 @@ class Client:
         }
 
     def metrics(self, reset=False):
-        return http_get(self.port, f"/memt/metrics?reset={'true' if reset else 'false'}", timeout=120)
+        return http_get(
+            self.port,
+            f"/memt/metrics?reset={'true' if reset else 'false'}",
+            timeout=120,
+        )
 
     def metrics_aggregate(self, reset=False):
         status, body = self.metrics(reset=reset)
@@ -420,8 +448,9 @@ class Client:
             payload["memt_append"] = append
         return self._post("/generate", payload, timeout=timeout)
 
-    def generate_native(self, input_ids, max_new_tokens=8, timeout=None,
-                        ignore_eos=True):
+    def generate_native(
+        self, input_ids, max_new_tokens=8, timeout=None, ignore_eos=True
+    ):
         sampling = {
             "max_new_tokens": max_new_tokens,
             "n": 1,
@@ -531,8 +560,10 @@ def _model_tag(payload):
         models = [part for part in models.split(",") if part]
     names = [Path(model).name for model in models] or ["unknown"]
     return "-".join(
-        "".join(character if character.isalnum() or character in "._-" else "-"
-                for character in name)
+        "".join(
+            character if character.isalnum() or character in "._-" else "-"
+            for character in name
+        )
         for name in names
     )
 
@@ -557,4 +588,8 @@ def print_table(rows, columns):
     print(header)
     print("  ".join("-" * widths[column] for column in columns))
     for row in rows:
-        print("  ".join(str(row.get(column, "")).ljust(widths[column]) for column in columns))
+        print(
+            "  ".join(
+                str(row.get(column, "")).ljust(widths[column]) for column in columns
+            )
+        )
