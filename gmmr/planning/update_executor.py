@@ -1,4 +1,4 @@
-"""Serial managed update execution for independent output Pages.
+"""Managed update execution for independent output Pages.
 
 The caller owns the transaction and snapshots. No publication occurs here.
 Geometry is prepared privately; changed Pages must be staged before commit.
@@ -11,7 +11,7 @@ from .successor_hint import SuccessorHint
 
 
 def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_window=8,
-                 successor_hint=None):
+                 successor_hint=None, pipeline_depth=1, scratch=None):
     """Stage changed Pages; leave inherited Pages untouched.
 
     kernel(inputs, output, workspace, tile, stream, transition) must write
@@ -27,6 +27,12 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
         raise ValueError("schedule must be fifo, vabp or ve-vabp")
     if type(ready_window) is not int or ready_window <= 0:
         raise ValueError("ready_window must be a positive integer")
+    if type(pipeline_depth) is not int or pipeline_depth not in (1, 2):
+        raise ValueError("pipeline_depth must be 1 or 2")
+    if pipeline_depth == 2 and schedule == "ve-vabp":
+        raise NotImplementedError("VE-VABP resident discovery is not yet integrated with pipeline")
+    if scratch is not None and pipeline_depth != 2:
+        raise NotImplementedError("named scratch currently requires the update pipeline")
     with tx.runtime._execution_lock:
         admission.bound.validate_transaction(tx)
         if tx.descriptor != tx.base_descriptor or tx._staged_pages.keys():
@@ -46,6 +52,15 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
                                     or target.page_shape != tx.base_descriptor.page_shape)
             tx.descriptor = target
             tx._successor_hint = successor_hint
+            if pipeline_depth == 2:
+                from .update_pipeline import stage_update_pipeline
+                report = stage_update_pipeline(
+                    tx, admission, kernel, stream=stream, schedule=schedule,
+                    ready_window=ready_window, scratch=scratch,
+                )
+                if report.tile_count != summary.tile_count or len(tx._staged_pages.keys()) != summary.tile_count:
+                    raise RuntimeError("update pipeline staging coverage mismatch")
+                return report
             completed = 0
             if schedule == "ve-vabp":
                 from .update_scheduler import iter_evolution_candidates
