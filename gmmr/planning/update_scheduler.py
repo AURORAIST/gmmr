@@ -172,11 +172,13 @@ def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
             # costs O(R log R); only a bounded slice is resolved to candidates.
             versions = sorted(observation.valid_versions)
             count = min(discovery_limit, len(versions))
+            remaining_probes = discovery_limit
             for i in range(count):
                 version = versions[(rotation + i) % len(versions)]
                 try:
                     coordinates = locate(version)
-                    for raw in islice(coordinates, discovery_limit):
+                    for raw in islice(coordinates, remaining_probes):
+                        remaining_probes -= 1
                         q = tuple(raw)
                         if (len(q) != admission.output.rank
                                 or any(type(c) is not int or not 0 <= c < n
@@ -198,8 +200,10 @@ def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
                         del candidate
                 except KeyError:
                     # A resident observation may become stale before metadata lookup.
-                    continue
-            rotation += count
+                    pass
+                if remaining_probes == 0:
+                    break
+            rotation += i + 1 if count else 0
         if hint_coordinate is not None and (best is None or hint_cost < best[0]):
             candidate = plan.tile(hint_coordinate)
             early.add(hint_coordinate)
