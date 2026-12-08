@@ -41,6 +41,8 @@ nav:
       - R3.4 async VABP page pipeline: design/R3.4_Async_VABP_Page_Pipeline.md
       - R3.4b CUDA acceptance: design/R3.4b_CUDA_Acceptance.md
       - R3.4c pipeline acceptance hardening: design/R3.4c_Pipeline_Acceptance_Hardening.md
+  - R7 ownership continuity:
+      - R7.5 dual-slot Pipeline ownership: design/R7.5_Dual_Slot_Pipeline_Candidate_Ownership_CN.md
   - R2 design notes:
       - Device candidate: design/R2a_Device_Candidate.md
       - Semantic page planning: design/R2b_Semantic_Page_Planning.md
