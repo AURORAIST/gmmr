@@ -190,7 +190,7 @@ never imports an adapter module.
 
 ::: gmmr.adapters.UpdateExecutionOptions
 
-::: gmmr.adapters.UpdateResult
+::: gmmr.planning.update_runtime.UpdateResult
 
 ::: gmmr.adapters.build_update_operator
 
