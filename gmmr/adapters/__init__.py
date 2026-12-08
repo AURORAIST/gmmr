@@ -1,7 +1,7 @@
 """Adapter SPI (Experimental).
 
-``gmmr.adapters`` only depends on the public core API. Importing ``gmmr`` never
-imports this package.
+Adapter-facing contracts for managed matrix algorithms. Dynamic update
+contracts are experimental and share the internal planner's value types.
 """
 
 from .contract import (
@@ -14,6 +14,10 @@ from .conformance import (
 from .reference import ReferenceAdapter
 from .update import UpdateOperator, UpdateExecutionOptions, build_update_operator
 from .registry import ENTRY_POINT_GROUP, AdapterInfo, load, registry
+from ..planning.update_compiler import UpdateSpec, PageTransition
+from ..execution.page_output_plan import BoundSource, ReadRegion, PageOutputDecomposition, PageTilePlan
+from ..planning.tile_scratch import TileScratch
+
 
 __all__ = [
     "MemoryDescriptor", "NumericalPolicy", "ResourceProfile",
@@ -21,5 +25,6 @@ __all__ = [
     "MemoryAdapter", "AdapterInfo", "ENTRY_POINT_GROUP", "load", "registry",
     "ConformanceCheck", "ConformanceReport", "run_conformance",
     "ReferenceAdapter", "UpdateOperator", "UpdateExecutionOptions",
-    "build_update_operator",
+    "build_update_operator", "UpdateSpec", "PageTransition", "BoundSource",
+    "ReadRegion", "PageOutputDecomposition", "PageTilePlan", "TileScratch",
 ]
