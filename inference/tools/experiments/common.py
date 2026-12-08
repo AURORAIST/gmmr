@@ -67,6 +67,7 @@ class Server:
         env=None,
         extra_args=None,
         kind="memt",
+        hierarchical_cache=True,
         log_name="server.log",
         startup_timeout=240,
     ):
@@ -81,6 +82,7 @@ class Server:
         self.env = dict(env or {})
         self.extra_args = list(extra_args or [])
         self.kind = kind
+        self.hierarchical_cache = hierarchical_cache
         self.startup_timeout = startup_timeout
         self.log_path = self.state_dir / "logs" / log_name
         self.proc = None
@@ -123,14 +125,17 @@ class Server:
                 str(self.port),
                 "--tp-size",
                 "1",
-                "--enable-hierarchical-cache",
-                "--hicache-ratio",
-                "2",
-                "--hicache-write-policy",
-                "write_through",
                 "--context-length",
                 "32768",
             ]
+            if self.hierarchical_cache:
+                cmd += [
+                    "--enable-hierarchical-cache",
+                    "--hicache-ratio",
+                    "2",
+                    "--hicache-write-policy",
+                    "write_through",
+                ]
         return cmd + self.extra_args
 
     def _environment(self):

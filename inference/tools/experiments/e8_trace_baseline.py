@@ -15,6 +15,7 @@ that eager configuration for the appendix.
 
 import argparse
 import statistics
+from pathlib import Path
 
 from .common import (
     Client,
@@ -27,6 +28,7 @@ from .common import (
 from .workloads import load_trace
 
 MEMT_ARMS = ("memory+kv", "memory")
+BASELINES_DIR = Path(__file__).resolve().parent / "baselines"
 # The launcher's documented recommended execution: metadata cache, slot reads,
 # both CUDA-graph phases, and the memory decode graph with its companions.
 RECOMMENDED_EXECUTION = {
@@ -66,7 +68,11 @@ def _phases(rows):
         ("turn_ms", "turn"),
     )
     summary = []
-    for arm in ("memory+kv", "memory", "vanilla-hicache"):
+    arms = []
+    for row in rows:
+        if row["arm"] not in arms:
+            arms.append(row["arm"])
+    for arm in arms:
         for field, label in fields:
             values = [row[field] for row in rows if row["arm"] == arm and field in row]
             if values:
@@ -152,7 +158,7 @@ def run_memt(client, specs, *, retain_kv, max_new_tokens):
     return rows
 
 
-def run_vanilla(client, specs, *, max_new_tokens):
+def run_vanilla(client, specs, *, max_new_tokens, arm="vanilla-hicache"):
     rows = []
     import time
 
@@ -170,7 +176,7 @@ def run_vanilla(client, specs, *, max_new_tokens):
             meta = body.get("meta_info") or {}
             rows.append(
                 {
-                    "arm": "vanilla-hicache",
+                    "arm": arm,
                     "session": spec["source"],
                     "step": step_index,
                     "latency_ms": latency_ms,
@@ -188,11 +194,43 @@ def main(argv=None):
     parser.add_argument("--base-model", required=True, help="same-size base checkpoint")
     parser.add_argument("--trace", required=True, help="TraceLab JSONL or .jsonl.gz")
     parser.add_argument("--sessions", type=int, default=8)
-    parser.add_argument("--steps", type=int, default=4)
-    parser.add_argument("--max-total-tokens", type=int, default=8192)
+    parser.add_argument("--steps", type=int, default=6)
+    parser.add_argument(
+        "--max-total-tokens",
+        type=int,
+        default=32768,
+        help="drop trace sessions whose largest round exceeds this window",
+    )
+    parser.add_argument(
+        "--max-prefill-tokens",
+        type=int,
+        default=32768,
+        help="prefill window handed to both the MemT and the baseline servers",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=8)
     parser.add_argument("--capacity", type=int, default=2)
+    parser.add_argument(
+        "--mem-fraction-static",
+        type=float,
+        default=0.45,
+        help="static pool fraction for both the MemT and the baseline servers",
+    )
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument(
+        "--baselines",
+        default="hicache",
+        help="comma-separated external baselines: hicache,lmcache,mooncake",
+    )
+    parser.add_argument(
+        "--lmcache-config",
+        default=None,
+        help="LMCache YAML config; defaults to the bundled MP config",
+    )
+    parser.add_argument(
+        "--mooncake-config",
+        default=None,
+        help="Mooncake store YAML config, required for the mooncake baseline",
+    )
     parser.add_argument(
         "--execution",
         choices=("recommended", "legacy"),
@@ -227,18 +265,52 @@ def main(argv=None):
     memt_env = {"MEMT_SNAPSHOT_RETENTION": "0"}
     if args.execution == "recommended":
         memt_env.update(RECOMMENDED_EXECUTION)
+    base_extra = [
+        "--max-prefill-tokens",
+        str(args.max_prefill_tokens),
+        "--mem-fraction-static",
+        str(args.mem_fraction_static),
+    ]
     memt = Server(
         model=args.model,
         port=args.port,
         capacity=args.capacity,
         env=memt_env,
+        extra_args=list(base_extra),
     )
-    vanilla = Server(
-        model=args.base_model,
-        port=args.port,
-        state_dir=memt.state_dir.with_name(memt.state_dir.name + "-vanilla"),
-        kind="sglang",
-    )
+    baseline_servers = []
+    for name in [item.strip() for item in args.baselines.split(",") if item.strip()]:
+        if name not in {"hicache", "lmcache", "mooncake"}:
+            raise SystemExit(f"unknown baseline: {name}")
+        extra = list(base_extra)
+        env = {}
+        hierarchical = True
+        if name == "lmcache":
+            config = args.lmcache_config or str(BASELINES_DIR / "lmcache_mp.yaml")
+            extra += ["--enable-lmcache", "--lmcache-config-file", config]
+            hierarchical = False
+        elif name == "mooncake":
+            if not args.mooncake_config:
+                raise SystemExit(
+                    "--mooncake-config is required for the mooncake baseline"
+                )
+            extra += ["--hicache-storage-backend", "mooncake"]
+            env["SGLANG_HICACHE_MOONCAKE_CONFIG_PATH"] = args.mooncake_config
+        baseline_servers.append(
+            (
+                name,
+                Server(
+                    model=args.base_model,
+                    state_dir=memt.state_dir.with_name(
+                        memt.state_dir.name + f"-{name}"
+                    ),
+                    kind="sglang",
+                    hierarchical_cache=hierarchical,
+                    env=env,
+                    extra_args=extra,
+                ),
+            )
+        )
     common_rows = []
     try:
         memt.start()
@@ -249,22 +321,42 @@ def main(argv=None):
         common_rows += run_memt(
             client, specs, retain_kv=False, max_new_tokens=args.max_new_tokens
         )
-        vanilla.start()
-        client = Client(vanilla.port)
-        common_rows += run_vanilla(
-            client, specs, max_new_tokens=args.max_new_tokens
-        )
+        if not args.keep:
+            # Release MemT before a baseline starts: the vanilla server sizes
+            # its KV pool from the whole card, so two servers would not fit.
+            memt.stop()
+        for name, server in baseline_servers:
+            server.start()
+            try:
+                client = Client(server.port)
+                common_rows += run_vanilla(
+                    client,
+                    specs,
+                    max_new_tokens=args.max_new_tokens,
+                    arm=f"vanilla-{name}",
+                )
+            finally:
+                if not args.keep:
+                    server.stop()
     finally:
         if not args.keep:
             memt.stop()
             memt.cleanup()
-            vanilla.stop()
-            vanilla.cleanup()
+            for _, server in baseline_servers:
+                server.cleanup()
 
+    versions = {}
+    for module in ("sglang", "lmcache", "mooncake"):
+        try:
+            versions[module] = getattr(__import__(module), "__version__", None)
+        except ImportError:
+            versions[module] = None
+    results["versions"] = versions
     results["rounds"] = common_rows
+    arm_names = list(dict.fromkeys(row["arm"] for row in common_rows))
     results["arms"] = [
         summary
-        for arm in ("memory+kv", "memory", "vanilla-hicache")
+        for arm in arm_names
         if (summary := _summary(common_rows, arm)) is not None
     ]
     # A forced eviction every round means the turn cost is create + query +
