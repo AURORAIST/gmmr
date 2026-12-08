@@ -21,7 +21,7 @@ from ..storage.metadata_store import (
 from .lifecycle import PageLifecycleManager
 from .page_resolver import PageResolver
 from .region import Region
-from .snapshot import SnapshotManager
+from .snapshot import Snapshot, SnapshotManager
 from ..storage.storage import DiskStore, HostStore, PageStore, content_checksum
 from ..device.residency import (
     DeviceResidencyStats, PageDeviceLease, PageResidencyManager,
@@ -1214,6 +1214,8 @@ class MemoryHandle:
             raise RuntimeClosed("MemoryHandle is closed")
 
     def _validate_snapshot(self, snapshot):
+        if not isinstance(snapshot, Snapshot):
+            raise TypeError("snapshot must be a Snapshot created by this Runtime")
         if snapshot.closed:
             raise SnapshotClosed("Snapshot has been closed")
         if (snapshot.runtime_id != self._runtime.runtime_id
