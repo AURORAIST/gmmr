@@ -103,6 +103,17 @@ order. See the specification §6.7.
 
 ## Durability
 
+Storage schema 2 writes an explicit checksummed schema in each transaction body
+and in checkpoints. The reader accepts schema 1 checkpoints, legacy individual
+records and historical unversioned transaction frames. Unknown schemas are
+rejected before journal repair or orphan removal. A successful checkpoint
+rewrites the directory's checkpoint in the current schema. Older builds are
+not supported for opening or downgrading schema 2 directories; back up a closed
+store before upgrading. This is a logical format contract, not a claim of
+physical power-loss validation. On Windows, fsync-enabled checkpoint reset
+remains disabled.
+
+
 ::: gmmr.StorageConfig
 
 ::: gmmr.RecoveryReport

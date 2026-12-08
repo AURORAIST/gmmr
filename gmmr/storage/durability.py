@@ -19,7 +19,8 @@ from ..core.metadata import Manifest, PageKey, PageMap, PageVersion, SegmentVers
 from .metadata_store import GroupRecord, ObjectRecord
 from ..core.region import Region
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+READABLE_CHECKPOINT_SCHEMAS = frozenset({1, SCHEMA_VERSION})
 CHECKPOINT_NAME = "state.json"
 
 # Checkpoint classification. "missing" and "damaged" are different states: a
@@ -297,7 +298,7 @@ class Journal:
         payload = b""
         if entries:
             seq += 1
-            body = {"records": entries}
+            body = {"schema": SCHEMA_VERSION, "records": entries}
             frame = {"seq": seq, "type": "transaction", "body": body,
                      "crc": _record_crc(seq, "transaction", body)}
             payload = _canonical(frame) + b"\n"
@@ -451,7 +452,7 @@ def _read_checkpoint(root: Path) -> tuple[str, Optional[dict]]:
     if expected != sha256(_canonical(payload)).hexdigest():
         return CHECKPOINT_CORRUPTED, None
     payload["crc"] = expected
-    if schema != SCHEMA_VERSION:
+    if schema not in READABLE_CHECKPOINT_SCHEMAS:
         # Checksum-valid but written by an incompatible build.
         return CHECKPOINT_UNSUPPORTED_VERSION, payload
     return CHECKPOINT_VALID, payload
@@ -507,6 +508,11 @@ def _read_journal(path: Path, *, start_seq: int) -> _JournalScan:
                 if expected_seq is not None and seq != expected_seq:
                     raise ValueError("non-contiguous sequence")
                 if record_type == "transaction":
+                    # Historical transaction frames had no explicit version.
+                    # The schema is inside the checksummed body.
+                    schema = body.get("schema", 1)
+                    if type(schema) is not int or schema not in READABLE_CHECKPOINT_SCHEMAS:
+                        raise DataCorruption(f"unsupported journal schema {schema!r}")
                     entries = body["records"]
                     if not isinstance(entries, list) or not entries:
                         raise ValueError("empty or invalid transaction")
@@ -846,8 +852,6 @@ class DurabilityManager:
     # -- recovery --------------------------------------------------------- #
 
     def recover(self) -> tuple[RecoveredState, RecoveryReport]:
-        for stale in (self.root / (CHECKPOINT_NAME + ".tmp"),):
-            stale.unlink(missing_ok=True)
         builder = _StateBuilder()
         status, checkpoint = _read_checkpoint(self.root)
         if status == CHECKPOINT_CORRUPTED:
@@ -860,7 +864,7 @@ class DurabilityManager:
             self.crashed = True
             raise DataCorruption(
                 f"durable checkpoint schema {checkpoint.get('schema')} is not "
-                f"supported by this build (expected {SCHEMA_VERSION})"
+                f"supported by this build (readable: {sorted(READABLE_CHECKPOINT_SCHEMAS)})"
             )
         if status == CHECKPOINT_VALID:
             builder.load_checkpoint(checkpoint)
@@ -876,6 +880,8 @@ class DurabilityManager:
         else:
             builder.last_seq = max(builder.last_seq, records[-1][0])
         _validate_references(self.root, builder)
+        # Only modify stale files or the journal after successful validation.
+        (self.root / (CHECKPOINT_NAME + ".tmp")).unlink(missing_ok=True)
         if scan.valid_bytes < scan.total_bytes:
             self._repair_journal(scan.valid_bytes, scan.total_bytes)
         orphans = 0

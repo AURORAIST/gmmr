@@ -778,3 +778,60 @@ class JournalSequenceTests(DurabilityTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SchemaCompatibilityTests(DurabilityTestCase):
+    def test_schema_one_checkpoint_is_readable(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=3.0)
+        object_id = handle.object_id
+        runtime.close()
+        path = self.store / "state.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["schema"], SCHEMA_VERSION)
+        payload.pop("crc")
+        payload["schema"] = 1
+        payload["crc"] = sha256(_canonical(payload)).hexdigest()
+        path.write_bytes(_canonical(payload))
+        with self.open_runtime() as restored:
+            np.testing.assert_array_equal(
+                restored.open_matrix(object_id).read(), np.full((4, 4), 3, np.float32))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["schema"], SCHEMA_VERSION)
+
+    def test_future_journal_schema_is_rejected_without_mutation(self):
+        from gmmr.storage.durability import _record_crc
+        runtime = self.open_runtime()
+        self.matrix(runtime, fill=3.0)
+        crash_close(runtime)
+        path = self.store / "journal" / "log"
+        frames = path.read_bytes().splitlines()
+        frame = json.loads(frames[-1])
+        frame["body"]["schema"] = SCHEMA_VERSION + 1
+        frame["crc"] = _record_crc(frame["seq"], frame["type"], frame["body"])
+        frames[-1] = _canonical(frame)
+        original = b"\n".join(frames) + b"\n"
+        path.write_bytes(original)
+        stale = self.store / "state.json.tmp"
+        stale.write_bytes(b"preserve on incompatible open")
+        with self.assertRaisesRegex(DataCorruption, "unsupported journal schema"):
+            self.open_runtime()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(stale.read_bytes(), b"preserve on incompatible open")
+
+    def test_unversioned_transaction_frames_remain_readable(self):
+        from gmmr.storage.durability import _record_crc
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=7.0)
+        object_id = handle.object_id
+        crash_close(runtime)
+        path = self.store / "journal" / "log"
+        frames = []
+        for raw in path.read_bytes().splitlines():
+            frame = json.loads(raw)
+            frame["body"].pop("schema", None)
+            frame["crc"] = _record_crc(frame["seq"], frame["type"], frame["body"])
+            frames.append(_canonical(frame))
+        path.write_bytes(b"\n".join(frames) + b"\n")
+        with self.open_runtime() as restored:
+            np.testing.assert_array_equal(
+                restored.open_matrix(object_id).read(), np.full((4, 4), 7, np.float32))
