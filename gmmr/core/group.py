@@ -256,9 +256,9 @@ class GroupHandle:
                 transaction._published = True
                 transaction._prepared = None
             errors = []
-            runtime._maybe_durable_checkpoint()
-            if runtime._durability_crashed():
-                errors.append("post-publication checkpoint failed; reopen storage")
+            checkpoint_error = runtime._maybe_durable_checkpoint()
+            if checkpoint_error is not None:
+                errors.append(f"post-publication checkpoint: {checkpoint_error}")
             changed_pages = 0
             for transaction, prepared in prepared_items:
                 changed_pages += prepared.changed_pages
