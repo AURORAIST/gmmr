@@ -97,12 +97,20 @@ abstraction; the memory block is how it becomes cheap.
 | --- | --- | --- |
 | H1 capacity elasticity | at fixed GPU memory and a p95 SLO, how many more sessions fit when state is O(1) instead of KV-sized? | sweep sessions vs context, compare memory-only, KV offload, recompute |
 | H2 inversion | is KV retention for spilled sessions ever net-positive? | measured cost model plus end-to-end goodput |
-| H3 quality under a bounded state | what does the latent state cost in task quality, and how does that scale with state budget? | quality/capacity curve against full KV and re-prefill |
+| H3 quality under a bounded state | what does the latent state cost in task quality, and how does that scale with state budget? | **blocked:** bundled adaptations ship an untrained memory block; harness is `tools/experiments/e4b_recall.py` |
 | H4 safety | can eviction and restart change an answer silently? | `tools/experiments/verify.py` contract checks |
 
 H1/H2 have single-GPU evidence today; H3 is the open question that decides
 whether "bounded" is a feature or a limitation, and H4 is implemented and
 tested.
+
+H3 status: the two bundled adapted checkpoints initialize the memory block to
+(near) zero (`f_down` is exactly zero, `g_down` std is 1e-3), so a memory-only
+session behaves like a context-free model. The first run of `e4b_recall` shows
+KV and replay answering 3/3 while memory-only answers 0/3, with and without
+eviction. This is a checkpoint limitation, not an eviction bug: the state round
+trip is exact, but there is no trained state to round-trip. No memory-only
+quality claim can be made until a trained block exists.
 
 ## Operating envelope
 

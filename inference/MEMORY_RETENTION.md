@@ -188,6 +188,13 @@ p50 is parity at 24k and mixed at 8k, while throughput is 1.3-2.2x higher and
 p95 is at parity or better. That is the operating point where HiCache's
 batch-friendly stateless prefill is strongest.
 
+Both memory-only rows measure **cost, not answer quality**. The bundled adapted
+checkpoints ship an untrained (near-zero) memory block, so a memory-only session
+continues from a context-free model. Measured recall in
+`tools/experiments/e4b_recall.py`: KV and replay answer 3/3, memory-only 0/3,
+with and without eviction. The bounded-state quality claim stays unestablished
+until a trained memory block is used; see H3 in `docs/POSITIONING.md`.
+
 ### 6.1 Accepted trade-offs
 
 The short-context and high-concurrency rows are closed as accepted, not as open
