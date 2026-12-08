@@ -726,6 +726,7 @@ class Transaction:
             )
 
         prepared = None
+        journal_committed = False
         try:
             prepared = self._prepare_versions()
             # Durable commit protocol, in this order:
@@ -740,17 +741,27 @@ class Transaction:
                 self.object_id, self.base_manifest.manifest_id, new_object=new_object,
             )
             self.runtime._record_durable_commit(prepared, self.object_id)
+            journal_committed = self.runtime._durability is not None
             self.runtime._publish_prepared_root(
                 self.object_id, self.base_manifest.manifest_id,
                 prepared.manifest_id, new_object=new_object,
             )
-        except Exception:
-            if self.runtime._durability_crashed():
+        except BaseException as error:
+            if journal_committed or self.runtime._durability_crashed():
+                # Never discard backing data after the durable decision or an
+                # ambiguous append. A reopen is required before another write.
+                self._published = True
+                if journal_committed:
+                    self.runtime._durability.crashed = True
+                    error.add_note("Durable commit recorded; reopen before retrying")
                 # A simulated crash leaves on-disk state exactly as it was.
                 # Pending flags are process-local, so releasing them is safe.
                 if prepared is not None:
                     self._release_pending_best_effort(prepared.page_versions)
-                self._close()
+                try:
+                    self._close()
+                except BaseException as cleanup:
+                    error.add_note(f"Transaction cleanup remains incomplete: {cleanup}")
                 raise
             try:
                 self._discard_prepared(prepared)
