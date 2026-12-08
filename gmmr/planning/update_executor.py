@@ -9,7 +9,7 @@ from ..execution.page_output_executor import execute_page_tile
 from .update_admission import UpdateAdmission
 
 
-def stage_update(tx, admission, kernel, *, stream=None):
+def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_window=8):
     """Stage changed Pages; leave inherited Pages untouched.
 
     kernel(inputs, output, workspace, tile, stream, transition) must write
@@ -21,6 +21,10 @@ def stage_update(tx, admission, kernel, *, stream=None):
         raise TypeError("expected ordinary Transaction and UpdateAdmission")
     if not callable(kernel):
         raise TypeError("kernel must be callable")
+    if schedule not in ("fifo", "vabp"):
+        raise ValueError("schedule must be fifo or vabp")
+    if type(ready_window) is not int or ready_window <= 0:
+        raise ValueError("ready_window must be a positive integer")
     with tx.runtime._execution_lock:
         admission.bound.validate_transaction(tx)
         if tx.descriptor != tx.base_descriptor or tx._staged_pages.keys():
@@ -35,7 +39,13 @@ def stage_update(tx, admission, kernel, *, stream=None):
                                     or target.page_shape != tx.base_descriptor.page_shape)
             tx.descriptor = target
             completed = 0
-            for transition, plan in admission.iter_page_plans():
+            if schedule == "vabp":
+                from .update_scheduler import iter_vabp_candidates
+                candidates = ((c.transition, c.plan) for c in
+                              iter_vabp_candidates(admission, ready_window=ready_window))
+            else:
+                candidates = admission.iter_page_plans()
+            for transition, plan in candidates:
                 tile = plan.tile(transition.coordinate)
                 reason = admission.obstruction(tile)
                 if reason is not None:
