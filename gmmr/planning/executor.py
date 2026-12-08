@@ -143,8 +143,8 @@ class VABPExecutor:
     def _build_operation(self, task, source_snapshots):
         operation = task.build_operation()
         descriptor = task.operator_descriptor
-        if descriptor is None:
-            return operation
+        if descriptor is None or descriptor.kind == "update":
+            return descriptor if descriptor is not None else operation
 
         if not callable(getattr(descriptor.decomposition, "tile_shape", None)) or not callable(
             getattr(descriptor.decomposition, "dependencies", None)
@@ -264,6 +264,19 @@ class VABPExecutor:
                         handle.descriptor(snapshot)
                         for handle, snapshot in zip(task.sources, source_snapshots)
                     )
+
+                    if task.kind == "update":
+                        if task.destination is None or task.operator_descriptor is None:
+                            raise ValueError("update task requires an adapter update descriptor and destination")
+                        if task.read_mode != "after_dependencies":
+                            raise ValueError("dynamic update requires after_dependencies binding")
+                        admissions[task.task_id] = TaskAdmission(
+                            operation=task.operator_descriptor,
+                            source_descriptors=(),
+                            output_descriptor=None,
+                            access_plan=None,
+                        )
+                        continue
 
                     scratch_admission = None
                     if task.kind == "page":
@@ -470,12 +483,21 @@ class VABPExecutor:
                                 handle.descriptor(snapshot)
                                 for handle, snapshot in zip(task.sources, source_snapshots)
                             )
-                            if actual_source_descriptors != admission.source_descriptors:
+                            if task.kind != "update" and actual_source_descriptors != admission.source_descriptors:
                                 raise ValueError(
                                     f"task {task_id!r} descriptors changed after batch preflight"
                                 )
                             operation = admission.operation
-                            if task.kind == "page":
+                            if task.kind == "update":
+                                # Runtime captures the destination base and all
+                                # additional source Snapshots atomically at dispatch.
+                                # The task is explicitly after_dependencies, so it
+                                # must not reuse batch-admission Snapshots.
+                                result = self.runtime.execute_update(
+                                    task.destination, task.operator_descriptor,
+                                    sources=task.sources,
+                                )
+                            elif task.kind == "page":
                                 destination_snapshot = self._destination_snapshot(task, source_snapshots, stack)
                                 if task.destination.descriptor(destination_snapshot) != admission.output_descriptor:
                                     raise ValueError(f"task {task_id!r} output descriptor changed after preflight")
@@ -541,7 +563,7 @@ class VABPExecutor:
                                 )
                         results[task_id] = result
                         completed.append(task_id)
-                        report = result.commit if task.kind == "page" else getattr(result, "report", None)
+                        report = result.commit if task.kind in ("page", "update") else getattr(result, "report", None)
                         if report is not None and bool(getattr(report, "committed", False)):
                             committed.append(task_id)
                         bindings.release_task(task_id)
