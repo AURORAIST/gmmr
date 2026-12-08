@@ -428,6 +428,17 @@ class GroupedMatrixDurabilityTests(unittest.TestCase):
             ),
         )
 
+    @staticmethod
+    def _simulate_process_crash(runtime):
+        # A crash is not a graceful Runtime.close(): close only OS handles,
+        # without checkpointing, reclaiming unpublished candidates, or
+        # requiring the unfinished matrix-creation blockers to disappear.
+        try:
+            runtime._durability.close()
+        finally:
+            runtime.page_store.close()
+            runtime._closed = True
+
     def test_crash_before_grouped_journal_write_recovers_no_partial_objects(self):
         crash = CrashOnce()
         crash.point = "before_journal_write"
@@ -437,7 +448,7 @@ class GroupedMatrixDurabilityTests(unittest.TestCase):
                 (descriptor(), filled(2.0)),
                 (descriptor(), filled(3.0)),
             ])
-        runtime.close()
+        self._simulate_process_crash(runtime)
 
         recovered = self._open()
         try:
