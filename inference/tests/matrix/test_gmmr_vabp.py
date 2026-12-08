@@ -23,6 +23,8 @@ from memt_sglang.runtime.matrix.contract import MemoryContract
 from memt_sglang.runtime.matrix.descriptor import MatrixDescriptor
 from memt_sglang.runtime.matrix.gmmr_backend import GMMRMemoryStatePool
 from memt_sglang.runtime.matrix.plans import AccessPlan, UpdatePlan
+from memt_sglang.runtime.execution.executor import MemoryRuntime
+from memt_sglang.runtime.state.paged import PagedStatePool
 
 
 @unittest.skipIf(gmmr is None, "GMMR optional dependency not installed")
@@ -162,6 +164,28 @@ class GMMRVABPTests(unittest.TestCase):
             torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2),
             rtol=0, atol=0,
         )
+
+    def test_backed_output_retention_requires_vabp_live_page_execution(self):
+        pool = PagedStatePool(
+            {0: (1, 1, 2, 2)},
+            max_sessions_per_rank=1,
+            max_inflight_commits_per_rank=1,
+            device="cpu",
+            external_storage=True,
+        )
+        try:
+            with self.assertRaisesRegex(
+                ValueError, "requires VABP live Page execution"
+            ):
+                MemoryRuntime(
+                    pool,
+                    gmmr_native=True,
+                    gmmr_pipeline=True,
+                    gmmr_retain_backed_outputs=True,
+                    gmmr_vabp=False,
+                )
+        finally:
+            pool.close()
 
     def test_memt_native_vabp_pipeline_adopts_head_allocations(self):
         observed = {}

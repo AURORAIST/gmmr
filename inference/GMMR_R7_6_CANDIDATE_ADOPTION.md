@@ -59,7 +59,7 @@ The direct R7.6 comparison is `gmmr-vabp` versus `gmmr-vabp-adopt`. Resident vs 
 
 | Gate | Status |
 |---|---|
-| MemoryRuntime opt-in and validation | Implemented |
+| MemoryRuntime opt-in and validation, including VABP dependency | Implemented |
 | MemT native pipeline option wiring | Implemented |
 | CPU Head-level Candidate adoption regression | Added; not run in this editing session |
 | Paired real-checkpoint adoption arm | Implemented |

@@ -74,6 +74,10 @@ class MemoryRuntime:
             raise ValueError("gmmr_ready_window must be a positive integer")
         if gmmr_vabp and not (gmmr_native and gmmr_pipeline):
             raise ValueError("GMMR VABP requires native GMMR execution and the two-slot pipeline")
+        if gmmr_retain_backed_outputs and not gmmr_vabp:
+            raise ValueError(
+                "GMMR backed-output retention requires VABP live Page execution"
+            )
         if gmmr_vabp:
             try:
                 from gmmr.planning.live_pages import execute_live_page_pipeline
