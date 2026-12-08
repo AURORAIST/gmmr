@@ -70,7 +70,7 @@ class TaskSpec:
         after=(),
         read_mode="batch_snapshot",
     ) -> "TaskSpec":
-        """Create a task from an opened adapter MemoryContract."""
+        """Create a task from an opened contract; update sources exclude input zero."""
         if not callable(getattr(contract, "describe", None)) or not callable(
             getattr(contract, "operators", None)
         ):
