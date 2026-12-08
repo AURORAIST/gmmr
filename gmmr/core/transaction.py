@@ -174,7 +174,12 @@ class Transaction:
         # If the move succeeds, later rollback can always find the candidate.
         self._retained_candidate_keys[coordinate] = key
         try:
-            retained = manager._try_retain_backed(key, buffer, receipt=receipt)
+            hint = getattr(self, "_successor_hint", None)
+            preferred = (hint is not None and hint.matches(self, self.descriptor)
+                         and hint.prefers(coordinate))
+            retained = manager._try_retain_backed(
+                key, buffer, receipt=receipt, successor_preferred=preferred,
+            )
         except BaseException:
             self._retained_candidate_keys.pop(coordinate, None)
             raise
