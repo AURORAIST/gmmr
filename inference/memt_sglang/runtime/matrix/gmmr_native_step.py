@@ -158,11 +158,47 @@ def stage_prepared_heads(
             launch_fn(operands, src, out.reshape(shape))
 
         if live_schedule:
-            from gmmr.planning.live_pages import execute_live_page_pipeline
+            # Preserve the existing MemoryStep transaction and layer barrier.
+            # Source zero is the target transaction base; source one is the
+            # pinned MemT recurrent source (possibly a different slot).
+            from gmmr.adapters import UpdateExecutionOptions
+            from gmmr.execution.page_output_plan import BoundSource, ReadRegion
+            from gmmr.planning.update_compiler import UpdateSpec
+            from gmmr.planning.update_runtime import stage_bound_pages
 
-            report = execute_live_page_pipeline(
-                writer.transaction, plan, kernel, coordinates=coordinates,
-                ready_window=ready_window, scratch=scratch,
+            class RecurrentHeadPolicy:
+                def validate_output(self, descriptor):
+                    plan.policy.validate_output(descriptor)
+
+                def read_regions(self, output):
+                    plan.policy.head_for(output)
+                    return (ReadRegion(1, output),)
+
+                def workspace_bytes(self, output):
+                    return plan.policy.workspace_bytes(output)
+
+                def consumers_of(self, version, bound):
+                    if version.page_key.object_id == plan.sources[0].handle.object_id:
+                        return (version.page_key.coordinate,)
+                    return ()
+
+            spec = UpdateSpec(
+                writer.transaction.descriptor,
+                tuple(writer.transaction.descriptor.page_valid_region(q)
+                      for q in coordinates),
+            )
+
+            def update_kernel(inputs, out, workspace, tile, active_stream, transition, *scope):
+                return kernel(inputs, out, workspace, tile, active_stream, *scope)
+
+            report = stage_bound_pages(
+                writer.transaction, spec, RecurrentHeadPolicy(), update_kernel,
+                sources=(BoundSource(plan.sources[0].handle, snapshot),),
+                options=UpdateExecutionOptions(
+                    schedule="ve-vabp", pipeline_depth=2,
+                    ready_window=ready_window, scratch=scratch,
+                ),
+                stream=stream,
             )
         else:
             report = execute_page_output_pipeline(
