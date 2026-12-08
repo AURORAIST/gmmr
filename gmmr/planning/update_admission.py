@@ -28,6 +28,11 @@ class _UpdateReadPolicy:
     def workspace_bytes(self, output):
         return self.policy.workspace_bytes(output)
 
+    def validate_tile(self, tile):
+        validator = getattr(self.policy, 'validate_tile', None)
+        if validator is not None:
+            validator(tile)
+
 
 @dataclass(frozen=True)
 class UpdateAdmission:
