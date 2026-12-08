@@ -133,7 +133,35 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
     rotation = 0
     discovery_versions = ()
     discovery_members = frozenset()
+    discovery_charge = 0
     dispatched = 0
+
+    def clear_discovery():
+        nonlocal discovery_versions, discovery_members, discovery_charge
+        discovery_versions = ()
+        discovery_members = frozenset()
+        if discovery_charge:
+            runtime._release_planning_entries(discovery_charge)
+            discovery_charge = 0
+
+    def refresh_discovery(members):
+        nonlocal discovery_versions, discovery_members, discovery_charge, rotation
+        if members == discovery_members:
+            return discovery_versions
+        clear_discovery()
+        # Retained membership and sorted index each contain R identities.
+        charge = 2 * len(members)
+        if not runtime._try_reserve_planning_entries(charge):
+            return ()
+        discovery_charge = charge
+        try:
+            discovery_versions = tuple(sorted(members))
+            discovery_members = members
+            rotation %= max(1, len(discovery_versions))
+        except BaseException:
+            clear_discovery()
+            raise
+        return discovery_versions
 
     def canonical():
         nonlocal frontier
@@ -203,11 +231,7 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
                 # Reuse the deterministic ordering while membership is unchanged.
                 # This cache is only a discovery aid: each selection is still
                 # validated against the current resource observation.
-                if observation.valid_versions != discovery_members:
-                    discovery_members = observation.valid_versions
-                    discovery_versions = tuple(sorted(discovery_members))
-                    rotation %= max(1, len(discovery_versions))
-                versions = discovery_versions
+                versions = refresh_discovery(observation.valid_versions)
                 count = min(discovery_limit, len(versions))
                 remaining_probes = discovery_limit
                 for i in range(count):
@@ -253,16 +277,22 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
             elif best is not None:
                 candidate = cursor.pop_selected(cursor.ready[best[1]].coordinate)
             else:
+                clear_discovery()
                 if drain is not None and drain():
                     continue
                 candidate, _ = cursor.scan_after_blocked(
                     select, ResourceBudgetExceeded("All ready update Pages are blocked"))
+            # Discovery is optional. Never retain its budget across dispatch
+            # when canonical progress or a deferred scan is needed.
             dispatched += 1
             yield candidate
             del candidate
             cursor.refill()
     finally:
-        cursor.close()
+        try:
+            cursor.close()
+        finally:
+            clear_discovery()
 
 
 def iter_update_candidates(admission, *, schedule="fifo", ready_window=8,
