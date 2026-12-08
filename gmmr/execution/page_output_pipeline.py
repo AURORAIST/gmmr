@@ -127,6 +127,7 @@ class _Flight:
     staging: object = None
     event: object = None
     scratch_scope: object = None
+    metadata_entries: int = 0
 
 
 class _PipelineScratchScope:
@@ -221,7 +222,19 @@ class _Pipeline:
         # Install ownership before the first allocation. Even a partially
         # submitted tile stays reachable if exception cleanup cannot fence it.
         item = _Flight(tile)
-        self.pending.append(item)
+        charge = len(tile.reads) + 2 * len(tile.input_pages) + len(tile.fragments)
+        # The Flight owns its metadata until all device uses are fenced.
+        # Drain older work if the optional overlap cannot fit this budget.
+        while not self.runtime._try_reserve_planning_entries(charge):
+            if not self.pending:
+                raise ResourceBudgetExceeded("Pipeline Flight metadata budget exhausted")
+            self.finalize_oldest()
+        item.metadata_entries = charge
+        try:
+            self.pending.append(item)
+        except BaseException:
+            self.runtime._release_planning_entries(charge)
+            raise
         for page in tile.input_pages:
             binding = self.plan.sources[page.source]
             lease = binding.handle.lease_device_page_async(
@@ -297,6 +310,10 @@ class _Pipeline:
         self.manager.reap(wait=False)
         if item.staging is not None:
             item.staging.close()
+        # On a cleanup failure keep the charge on this reachable Flight.
+        if item.metadata_entries:
+            self.runtime._release_planning_entries(item.metadata_entries)
+            item.metadata_entries = 0
 
     def finalize_oldest(self):
         item = self.pending[0]
@@ -480,7 +497,9 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
                 try:
                     pipeline.close()
                 except BaseException as cleanup:
-                    error.add_note(f"Page pipeline cleanup remains owned: {cleanup}")
+                    add_note = getattr(error, "add_note", None)
+                    if add_note is not None:
+                        add_note(f"Page pipeline cleanup remains owned: {cleanup}")
                 else:
                     tx._device_pipeline = None
             raise
