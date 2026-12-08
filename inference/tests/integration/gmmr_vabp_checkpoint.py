@@ -429,8 +429,10 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.require_adoption_win and not args.candidate_adoption:
+        raise ValueError("--require-adoption-win requires --candidate-adoption")
     if not torch.cuda.is_available():
-        raise RuntimeError("R4 checkpoint regression requires a CUDA device")
+        raise RuntimeError("R7.6 checkpoint regression requires a CUDA device")
     if args.device_pool_pages < 8 and not args.device_pool_bytes:
         raise ValueError("Two-slot pipeline stress mode requires at least 8 Head Pages")
     if args.warm_pages < 0 or args.atol < 0:
