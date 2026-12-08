@@ -39,7 +39,7 @@ class _UpdateCandidatePlan:
                 yield UpdateCandidate(transition, plan, plan.tile(coordinate))
 
 
-def iter_vabp_candidates(admission, *, ready_window=8):
+def iter_vabp_candidates(admission, *, ready_window=8, drain=None, scratch_layout=None):
     """Choose one candidate per completed serial dispatch, with bounded scans.
 
     No residency discovery outside the canonical window except when the
@@ -53,11 +53,11 @@ def iter_vabp_candidates(admission, *, ready_window=8):
     manager = admission.runtime.device_residency
 
     def select(candidates):
-        manager.reap()
+        manager.reap(wait=False)
         observation = observe_resources(manager)
         eligible = []
         for i, candidate in enumerate(candidates):
-            reason = observation.obstruction(candidate.physical, admission.output.dtype)
+            reason = observation.obstruction(candidate.physical, admission.output.dtype, scratch_layout)
             if reason is None:
                 eligible.append((i, candidate))
         if not eligible:
@@ -76,6 +76,8 @@ def iter_vabp_candidates(admission, *, ready_window=8):
                 coordinate = select(tuple(cursor.ready))
                 candidate = cursor.pop_selected(coordinate)
             except ResourceBudgetExceeded as error:
+                if drain is not None and drain():
+                    continue
                 candidate, _ = cursor.scan_after_blocked(select, error)
             yield candidate
             del candidate
@@ -95,17 +97,17 @@ def _reserved_ledger(runtime):
 
 
 def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
-                              ledger_limit=256, anchor_period=8):
+                              ledger_limit=256, anchor_period=8, drain=None, scratch_layout=None):
     with _reserved_ledger(admission.runtime) as early:
         yield from _iter_evolution_candidates(
             admission, early, ready_window=ready_window,
             discovery_limit=discovery_limit, ledger_limit=ledger_limit,
-            anchor_period=anchor_period,
+            anchor_period=anchor_period, drain=drain, scratch_layout=scratch_layout,
         )
 
 
 def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limit,
-                               ledger_limit, anchor_period):
+                               ledger_limit, anchor_period, drain, scratch_layout):
     """Discover resident consumers beyond the declaration-order window.
 
     Only independent changed Pages are eligible. The bounded early-dispatch
@@ -119,7 +121,8 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
         if type(value) is not int or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
     if ready_window == 1:
-        yield from iter_vabp_candidates(admission, ready_window=1)
+        yield from iter_vabp_candidates(admission, ready_window=1, drain=drain,
+                                        scratch_layout=scratch_layout)
         return
 
     plan = _UpdateCandidatePlan(admission)
@@ -148,13 +151,13 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
                                  release=runtime._release_planning_entries)
 
     def score(candidate, observation):
-        if observation.obstruction(candidate.physical, admission.output.dtype) is not None:
+        if observation.obstruction(candidate.physical, admission.output.dtype, scratch_layout) is not None:
             return None
         return sum(p.byte_length for p in candidate.physical.input_pages
                    if p.page_version_id not in observation.available_versions)
 
     def select(candidates):
-        manager.reap()
+        manager.reap(wait=False)
         observation = observe_resources(manager)
         eligible = [(i, c, cost) for i, c in enumerate(candidates)
                     if (cost := score(c, observation)) is not None]
@@ -183,7 +186,7 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
 
     try:
         while cursor.ready:
-            manager.reap()
+            manager.reap(wait=False)
             observation = observe_resources(manager)
             ranked = [(cost, i) for i, c in enumerate(cursor.ready)
                       if (cost := score(c, observation)) is not None]
@@ -241,10 +244,13 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
             elif best is not None:
                 candidate = cursor.pop_selected(cursor.ready[best[1]].coordinate)
             else:
+                if drain is not None and drain():
+                    continue
                 candidate, _ = cursor.scan_after_blocked(
                     select, ResourceBudgetExceeded("All ready update Pages are blocked"))
             dispatched += 1
             yield candidate
+            del candidate
             cursor.refill()
     finally:
         cursor.close()
