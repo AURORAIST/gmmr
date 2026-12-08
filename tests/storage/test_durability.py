@@ -10,7 +10,7 @@ from unittest import mock
 import numpy as np
 
 from gmmr import (
-    LayoutDescriptor, MatrixDescriptor, Runtime, StorageConfig, StorageInUse,
+    LayoutDescriptor, MatrixDescriptor, Runtime, StorageConfig, StorageInUse, Region,
 )
 from gmmr.errors import DataCorruption, StorageFailure, TransactionConflict
 from gmmr.storage.durability import (
@@ -699,6 +699,62 @@ class CheckpointFailureTests(DurabilityTestCase):
             b.read(), np.full((4, 4), 1.0, np.float32)
         )
         runtime.close()
+
+
+class DeltaRecoveryTests(DurabilityTestCase):
+    def test_delta_chain_gc_checkpoint_and_continuation(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime)
+        object_id = handle.object_id
+        expected = np.zeros((4, 4), dtype=np.float32)
+        for value in (1, 2, 3):
+            with handle.begin_transaction() as tx:
+                tx.write(Region((0, 0), (2, 2)),
+                         np.full((2, 2), value, dtype=np.float32))
+                tx.commit()
+            expected[:2, :2] = value
+            runtime.collect_garbage()
+        scan = _read_journal(runtime._durability.journal.path, start_seq=0)
+        deltas = [entry["body"] for _, kind, body in scan.records
+                  if kind == "transaction" for entry in body["records"]
+                  if entry["type"] == "segment_delta"]
+        self.assertEqual(len(deltas), 3)
+        self.assertTrue(all(len(delta["updates"]) == 1 for delta in deltas))
+        crash_close(runtime)
+
+        with self.open_runtime() as recovered:
+            np.testing.assert_array_equal(recovered.open_matrix(object_id).read(), expected)
+            recovered.collect_garbage()
+        with self.open_runtime() as recovered:
+            self.assertTrue(recovered.recovery_report.checkpoint_loaded)
+            handle = recovered.open_matrix(object_id)
+            with handle.begin_transaction() as tx:
+                tx.write(Region((2, 2), (4, 4)),
+                         np.full((2, 2), 9, dtype=np.float32))
+                tx.commit()
+            expected[2:, 2:] = 9
+            recovered.collect_garbage()
+            recovered._durability.crashed = True
+        with self.open_runtime() as recovered:
+            np.testing.assert_array_equal(recovered.open_matrix(object_id).read(), expected)
+
+    def test_missing_delta_base_fails_closed(self):
+        runtime = self.open_runtime()
+        self.matrix(runtime)
+        crash_close(runtime)
+        journal = Journal(self.store / "journal" / "log", fsync=False)
+        try:
+            scan = _read_journal(journal.path, start_seq=0)
+            journal.last_seq = scan.records[-1][0]
+            journal.append([("segment_delta", {
+                "segment_version_id": "invalid-new",
+                "base_segment_version_id": "missing-base",
+                "updates": [],
+            })])
+        finally:
+            journal.close()
+        with self.assertRaisesRegex(DataCorruption, "invalid segment delta"):
+            self.open_runtime()
 
 
 class JournalSequenceTests(DurabilityTestCase):
