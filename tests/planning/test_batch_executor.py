@@ -11,6 +11,10 @@ from gmmr import (
     SumReducer,
 )
 from gmmr.adapters.reference import ReferenceAdapter
+from gmmr.adapters.contract import MemoryDescriptor, NumericalPolicy, OperatorDescriptor, ResourceProfile
+from gmmr.core.region import Region
+from gmmr.execution.page_output_plan import ReadRegion
+from gmmr.planning.update_compiler import UpdateSpec
 from gmmr.errors import StreamingPlanError
 from gmmr.planning import (
     BatchExecutionError,
@@ -49,7 +53,78 @@ class BrokenReducer:
         raise RuntimeError("injected reducer failure")
 
 
+class _UpdatePolicy:
+    def validate_output(self, descriptor):
+        return None
+
+    def read_regions(self, output):
+        return (ReadRegion(0, output),)
+
+    def workspace_bytes(self, output):
+        return 0
+
+
+class _IncrementUpdate:
+    policy = _UpdatePolicy()
+
+    def describe_update(self, base, sources):
+        if sources:
+            raise ValueError("this test update accepts destination base only")
+        return UpdateSpec(base, writes=(Region.full(base.shape),))
+
+    def kernel(self, inputs, output, workspace, tile, stream, transition, *scope):
+        output[...] = inputs.pages[0] + 1
+
+
+class _UpdateContract:
+    def describe(self, handle):
+        d = handle.descriptor()
+        return MemoryDescriptor(
+            name="test.update", dtype=d.dtype, shape=d.shape,
+            page_shape_candidates=(d.page_shape,),
+            update_modes=frozenset({"overwrite"}),
+        )
+
+    def operators(self):
+        return (OperatorDescriptor(
+            name="test.increment", kind="update", input_count=1,
+            factory=_IncrementUpdate,
+            decomposition=object(), numerical=NumericalPolicy(),
+            resource=ResourceProfile(lambda shape: 0, 1 << 20),
+            reference=lambda inputs: inputs[0] + 1,
+        ),)
+
+
 class VABPBatchExecutorTests(unittest.TestCase):
+    def test_dynamic_update_task_binds_destination_after_predecessor_commit(self):
+        data = np.arange(16, dtype=np.float32).reshape(4, 4)
+        with open_cpu() as runtime:
+            handle = runtime.create_matrix(descriptor(), data)
+            contract = _UpdateContract()
+            batch = BatchSpec((
+                TaskSpec(
+                    "pre-update", "map", (handle,), AffineOperation(1, 5),
+                    destination=handle,
+                ),
+                TaskSpec.from_adapter(
+                    "dynamic-increment", contract, "test.increment", (),
+                    destination=handle, after=("pre-update",),
+                    read_mode="after_dependencies",
+                ),
+                TaskSpec(
+                    "verify", "reduce", (handle,), SumReducer(),
+                    after=("dynamic-increment",),
+                    read_mode="after_dependencies",
+                ),
+            ))
+            result = execute_batch(runtime, batch)
+            expected = data + 6
+            np.testing.assert_array_equal(handle.read(), expected)
+            self.assertEqual(result.results["verify"].value, float(expected.sum()))
+            self.assertEqual(result.committed_task_ids,
+                             ("pre-update", "dynamic-increment"))
+            self.assertEqual(runtime.stats().active_snapshot_count, 0)
+
     def test_read_only_batch_uses_shared_snapshot_and_releases_it(self):
         data = np.arange(16, dtype=np.float32).reshape(4, 4)
         with open_cpu() as runtime:
