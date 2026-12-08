@@ -1,5 +1,6 @@
 """M8: the public API surface is frozen and every frozen name is documented."""
 
+import inspect
 import re
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ API_REFERENCE = ROOT / "docs" / "api.md"
 SPEC_V2 = ROOT / "docs" / "spec" / "v2.0" / "GMMR_Specification_v2.0.md"
 
 VALID_LEVELS = frozenset({"stable", "experimental"})
-PRIVATE_NAMES = ("PageInfo", "PageFragment", "PageResolver", "ObjectRecord")
+PRIVATE_NAMES = ("PageInfo", "PageFragment", "PageResolver", "ObjectRecord", "PlanningLease", "DeferredReadyWindow")
 REQUIRED_SPEC_SECTIONS = (
     "### 8.4",
     "### 8.6",
@@ -141,6 +142,32 @@ class FreezeListTests(unittest.TestCase):
         for name in stable:
             with self.subTest(name=name):
                 self.assertEqual(frozen[f"gmmr.adapters.{name}"], "stable")
+
+    def test_managed_runtime_keyword_contract(self):
+        cases = {
+            "open": ("device", "budget", "storage"),
+            "create_matrix": ("chunks",),
+            "execute_update": ("sources", "options", "successor_regions", "stream"),
+            "close": ("wait",),
+        }
+        for method, keywords in cases.items():
+            signature = inspect.signature(getattr(gmmr.Runtime, method))
+            for keyword in keywords:
+                with self.subTest(method=method, keyword=keyword):
+                    self.assertEqual(signature.parameters[keyword].kind,
+                                     inspect.Parameter.KEYWORD_ONLY)
+
+    def test_update_spi_remains_explicitly_experimental(self):
+        frozen = load_freeze_list()
+        for name in ("UpdateOperator", "UpdateExecutionOptions", "UpdateSpec", "UpdateResult"):
+            self.assertEqual(frozen[f"gmmr.adapters.{name}"], "experimental")
+        options = adapters.UpdateExecutionOptions()
+        self.assertEqual((options.schedule, options.ready_window, options.pipeline_depth),
+                         ("fifo", 8, 1))
+        for schedule in ("fifo", "vabp", "ve-vabp"):
+            for depth in (1, 2):
+                self.assertEqual(adapters.UpdateExecutionOptions(
+                    schedule=schedule, pipeline_depth=depth).schedule, schedule)
 
     def test_frozen_counts(self):
         frozen = load_freeze_list()

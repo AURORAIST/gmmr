@@ -12,6 +12,25 @@ the CHANGELOG records every change.
 
 ## Runtime
 
+The installed package is an embedded Python runtime, not an HTTP inference server.
+`python -m gmmr --device cpu` runs its standalone smoke example; use
+`Runtime.open(device=..., budget=..., storage=...)` to embed it in a model.
+
+The existing Stable export list is unchanged. `Runtime.execute_update` and the
+experimental update SPI are the supported research integration entry points,
+not a promise of minor-release compatibility. Source zero is the frozen
+transaction base; extra sources are explicitly ordered. Use
+`UpdateExecutionOptions` to select FIFO, VABP or VE-VABP and depth one or two.
+A kernel writes the entire candidate output, respects the declared dependency
+and workspace contracts, and returns None. It must not mutate input views,
+retain borrowed views, or submit work on an unrelated stream.
+
+PlanningLease, ready queues, candidate registries and journal encoders are
+private implementation details. Entry budgets cover accounted runtime metadata,
+not arbitrary Python heap allocation inside adapter callbacks. A successful
+CPU conformance run does not certify CUDA overlap or physical crash durability.
+
+
 ::: gmmr.Runtime
 
 ::: gmmr.MemoryHandle

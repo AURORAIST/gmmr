@@ -19,7 +19,7 @@ opt-in crash-durable storage and recovery, multi-object group commits,
 dependency operators. v1.5 adds bounded gather/sparse/append stream helpers and
 the `gmmr.adapters` SPI with a conformance suite. **v2.0 freezes the public API**:
 `docs/api_surface_v2.0.txt` is the single source of truth (54 Stable `gmmr`
-names + 15 Stable adapter names + 25 Experimental), enforced by a contract test,
+names + 15 Stable adapter names + 36 Experimental), enforced by a contract test,
 and the specification is merged to
 [v2.0](docs/spec/v2.0/GMMR_Specification_v2.0.md). Breaking changes are listed in
 [the migration guide](docs/guides/migrating-to-2.0.md).
@@ -66,13 +66,13 @@ and [the glossary](docs/glossary.md).
 | Page residency | PageVersion-to-DeviceBuffer mapping, bounded device LRU, sync/async upload and readback | CPU and CUDA validated |
 | Sequential streaming | Single-Stream page-wise map/reduce and atomic transaction publication | CPU and CUDA validated |
 | Overlapped streaming | Pinned staging, H2D/compute/D2H streams and bounded two-slot map pipeline | CPU and CUDA validated with workload-dependent overlap |
-| Algorithm adapter | MemT and other matrix-memory adapters | Not yet implemented |
+| Algorithm adapter | Reference adapter and experimental dynamic update SPI | Implemented; MemT integration is maintained separately and requires its own CUDA acceptance |
 
 ## 2. Install and run CPU reference tests
 
 ```bash
-python -m pip install -e .
-python -m unittest discover -s tests -v
+python -m pip install -e '.[dev]'
+python -m pytest -q tests
 ```
 
 Examples (runnable scripts live next to the tests of the same layer):
