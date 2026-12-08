@@ -85,7 +85,7 @@ class TaskSpec:
         operator = matches[0]
         if operator.kind not in ("map", "reduce", "update"):
             raise ValueError(
-                f"VABP currently supports adapter map/reduce operators, not {operator.kind!r}"
+                f"VABP does not support adapter operator kind {operator.kind!r}"
             )
         return cls(
             task_id=task_id,
