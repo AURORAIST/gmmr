@@ -352,7 +352,7 @@ class _Pipeline:
 
 
 def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=None,
-                                  selector=None, ready_window=8, scratch=None):
+                                  selector=None, ready_window=8, scratch=None, candidate_source=None):
     """Stage a full plan or selected Pages with at most two in flight.
 
     ``selector`` optionally chooses one Page coordinate from a bounded tuple
@@ -373,6 +373,8 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
         raise TypeError("kernel must be callable")
     # Coordinates define the legal output set; the selector may reorder
     # only within that declared subset.
+    if candidate_source is not None and (not callable(candidate_source) or selector is not None or coordinates is not None):
+        raise ValueError("candidate_source requires a full plan without selector or coordinate subset")
     if selector is not None and not callable(selector):
         raise TypeError("selector must be callable")
     if type(ready_window) is not int or ready_window <= 0:
@@ -391,7 +393,33 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
             tx._device_pipeline = pipeline
             pipeline.active = True
             pipeline.open()
-            if selector is None:
+            if candidate_source is not None:
+                from contextlib import closing
+
+                backpressure_drains = 0
+
+                def drain():
+                    nonlocal backpressure_drains
+                    if not pipeline.pending:
+                        return False
+                    pipeline.finalize_oldest()
+                    backpressure_drains += 1
+                    return True
+
+                launched = 0
+                with closing(candidate_source(drain)) as candidates:
+                    for coordinate in candidates:
+                        # Reconstruct from the same admitted plan. The internal
+                        # candidate source owns legality and exactly-once order.
+                        tile = plan.tile(coordinate)
+                        pipeline.launch(tile, kernel)
+                        launched += 1
+                        if len(pipeline.pending) >= admission.depth:
+                            pipeline.finalize_oldest()
+                if launched != admission.tile_count:
+                    raise RuntimeError("Pipeline candidate count mismatch")
+                admission = replace(admission, backpressure_drains=backpressure_drains)
+            elif selector is None:
                 for tile in _tiles(plan, coords):
                     pipeline.launch(tile, kernel)
                     if len(pipeline.pending) >= admission.depth:
