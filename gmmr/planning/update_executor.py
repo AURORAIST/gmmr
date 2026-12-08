@@ -3,6 +3,7 @@
 The caller owns the transaction and snapshots. No publication occurs here.
 Geometry is prepared privately; changed Pages must be staged before commit.
 """
+from contextlib import closing
 from ..core.transaction import Transaction
 from ..errors import ResourceBudgetExceeded
 from ..execution.page_output_executor import execute_page_tile
@@ -62,27 +63,27 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
             completed = 0
             if schedule == "ve-vabp":
                 from .update_scheduler import iter_evolution_candidates
-                candidates = ((c.transition, c.plan) for c in
-                              iter_evolution_candidates(admission, ready_window=ready_window))
+                source = iter_evolution_candidates(admission, ready_window=ready_window)
             elif schedule == "vabp":
                 from .update_scheduler import iter_vabp_candidates
-                candidates = ((c.transition, c.plan) for c in
-                              iter_vabp_candidates(admission, ready_window=ready_window))
+                source = iter_vabp_candidates(admission, ready_window=ready_window)
             else:
-                candidates = admission.iter_page_plans()
-            for transition, plan in candidates:
-                tile = plan.tile(transition.coordinate)
-                reason = admission.obstruction(tile)
-                if reason is not None:
-                    raise ResourceBudgetExceeded(
-                        f"Update Page {tile.coordinate} blocked: {reason}"
-                    )
+                source = admission.iter_page_plans()
+            with closing(source):
+                for item in source:
+                    transition, plan = item if schedule == "fifo" else (item.transition, item.plan)
+                    tile = plan.tile(transition.coordinate)
+                    reason = admission.obstruction(tile)
+                    if reason is not None:
+                        raise ResourceBudgetExceeded(
+                            f"Update Page {tile.coordinate} blocked: {reason}"
+                        )
 
-                def invoke(inputs, output, workspace, tile, stream):
-                    return kernel(inputs, output, workspace, tile, stream, transition)
+                    def invoke(inputs, output, workspace, tile, stream):
+                        return kernel(inputs, output, workspace, tile, stream, transition)
 
-                execute_page_tile(tx, plan, transition.coordinate, invoke, stream=stream)
-                completed += 1
+                    execute_page_tile(tx, plan, transition.coordinate, invoke, stream=stream)
+                    completed += 1
             if completed != summary.tile_count or len(tx._staged_pages.keys()) != completed:
                 raise RuntimeError("update staging coverage mismatch")
             return summary
