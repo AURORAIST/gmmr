@@ -672,7 +672,7 @@ class CheckpointFailureTests(DurabilityTestCase):
     def test_group_commit_cannot_be_rolled_back_after_publish(self):
         runtime = self.open_runtime(
             storage=StorageConfig(
-                directory=self.store, durable=True, checkpoint_bytes=0
+                directory=self.store, durable=True, fsync=False, checkpoint_bytes=0
             )
         )
         a = self.matrix(runtime, fill=0.0)
