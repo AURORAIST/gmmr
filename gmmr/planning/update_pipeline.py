@@ -40,11 +40,10 @@ def stage_update_pipeline(tx, admission, kernel, *, stream=None,
     """Stage only changed pages, with optional live VABP and tile-local scratch.
 
     Transaction geometry must already be prepared. The original pipeline
-    owns all in-flight resources. VE-VABP discovery is deliberately not
-    silently substituted with ordinary VABP.
+    owns all in-flight resources, including backpressure retirement.
     """
-    if schedule not in ("fifo", "vabp"):
-        raise ValueError("pipeline currently supports fifo and vabp only")
+    if schedule not in ("fifo", "vabp", "ve-vabp"):
+        raise ValueError("invalid update pipeline schedule")
     plan = _ChangedPagePlan(admission)
     runtime = admission.runtime
     manager = runtime.device_residency
@@ -70,8 +69,20 @@ def stage_update_pipeline(tx, admission, kernel, *, stream=None,
         transition = plan.transition(tile.coordinate)
         return kernel(inputs, output, workspace, tile, stream, transition, *scope)
 
+    def evolution_source(drain):
+        from .update_scheduler import iter_evolution_candidates
+        from contextlib import closing
+
+        with closing(iter_evolution_candidates(
+            admission, ready_window=ready_window, drain=drain,
+            scratch_layout=layout,
+        )) as candidates:
+            for candidate in candidates:
+                yield candidate.coordinate
+
     return execute_page_output_pipeline(
         tx, plan, invoke, stream=stream,
-        selector=None if schedule == "fifo" else select,
+        selector=select if schedule == "vabp" else None,
+        candidate_source=evolution_source if schedule == "ve-vabp" else None,
         ready_window=ready_window, scratch=scratch,
     )
