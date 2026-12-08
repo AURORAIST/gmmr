@@ -6,7 +6,7 @@ validate the base snapshot and execute declared transitions transactionally.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import product
+from ..core.page_resolver import iter_coordinates
 from typing import Iterator, Literal
 
 from ..core.descriptor import MatrixDescriptor
@@ -41,11 +41,11 @@ def _subtract(a: Region, b: Region) -> tuple[Region, ...]:
 
 
 def _coordinates(grid):
-    return product(*(range(n) for n in grid))
+    return iter_coordinates(*(range(n) for n in grid))
 
 
 def _inside(coordinate, grid):
-    return all(c < n for c, n in zip(coordinate, grid))
+    return len(coordinate) == len(grid) and all(0 <= c < n for c, n in zip(coordinate, grid))
 
 
 @dataclass(frozen=True)
