@@ -83,6 +83,7 @@ class _BackedCandidate:
     buffer: DeviceBuffer
     receipt: StageReceipt | None = None
     cleanup_pending: bool = False
+    successor_preferred: bool = False
 
 
 @dataclass
@@ -309,6 +310,7 @@ class PageResidencyManager:
     def _try_retain_backed(
         self, key: _BackedCandidateKey, buffer: DeviceBuffer, *,
         receipt: StageReceipt | None = None,
+        successor_preferred: bool = False,
     ) -> bool:
         """Internal producer handoff, not a public staging/commit API.
 
@@ -346,7 +348,8 @@ class PageResidencyManager:
                 return False
             # Reserve metadata before moving. Registry is inaccessible while
             # the lock is held. Failed physical validation leaves the caller owner.
-            record = _BackedCandidate(key, buffer, receipt=receipt)
+            record = _BackedCandidate(key, buffer, receipt=receipt,
+                                      successor_preferred=bool(successor_preferred))
             self._backed_candidates[key] = record
             try:
                 record.buffer = self.pool._move_unleased_buffer(buffer)
@@ -437,7 +440,12 @@ class PageResidencyManager:
             by_coordinate = {
                 tuple(page.page_key.coordinate): page for page in page_versions
             }
-            for key in tuple(self._backed_candidates):
+            # Stable priority order; no-hint candidates keep insertion order.
+            keys = sorted(
+                (key for key in self._backed_candidates if key.transaction_id == transaction_id),
+                key=lambda key: not self._backed_candidates[key].successor_preferred,
+            )
+            for key in keys:
                 if key.transaction_id != transaction_id:
                     continue
                 record = self._backed_candidates.get(key)
@@ -527,13 +535,20 @@ class PageResidencyManager:
         return tuple(errors)
 
     def _reclaim_one_backed_locked(self):
+        # Preference changes order only. Even a preferred candidate is
+        # reclaimable, and published replicas retain the original policy.
+        fallback = None
         for key, record in self._backed_candidates.items():
             with self.pool._lock:
                 eligible = self._candidate_reclaimable_locked(record)
-            if eligible:
-                # No consumer can obtain a candidate view through the manager.
-                # This private handle is exclusively owned by the registry.
+            if not eligible:
+                continue
+            if not record.successor_preferred:
                 return self._release_candidate_locked(key, reclaimed=True)
+            if fallback is None:
+                fallback = key
+        if fallback is not None:
+            return self._release_candidate_locked(fallback, reclaimed=True)
         return False
 
     def _allocate_physical_locked(self, size, *, owner, alignment=None):
