@@ -426,7 +426,7 @@ class VABPExecutor:
                 # The offline AccessPlan cost model cannot describe semantic
                 # PageOutputPlan reads or future PageVersions. For mixed/page
                 # batches use dependency-only task order and live tile costs.
-                has_page = any(task.kind == "page" for task in batch.tasks)
+                has_page = any(task.kind in ("page", "update") for task in batch.tasks)
                 planner = self.planner or (VABPPlanner() if has_page else VABPPlanner(
                     cost=VersionAwareCostModel(bindings, admissions=admissions)
                 ))
