@@ -298,6 +298,11 @@ class Runtime:
             self.disk_store,
             pages=prepared.page_versions,
             segments=(prepared.segment,),
+            segment_delta_bases=(
+                {prepared.segment.segment_version_id: prepared.base_segment_version_id}
+                if prepared.base_segment_version_id is not None
+                and object_id not in self._unpublished_roots else None
+            ),
             manifests=(prepared.manifest,),
             roots=((object_id, prepared.manifest_id),),
         )
