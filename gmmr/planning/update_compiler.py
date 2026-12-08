@@ -5,7 +5,8 @@ validate the base snapshot and execute declared transitions transactionally.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from bisect import bisect_left
 from ..core.page_resolver import iter_coordinates
 from typing import Iterator, Literal
 
@@ -60,6 +61,7 @@ class UpdateSpec:
     writes: tuple[Region, ...] = ()
     fill_new: bool = False
     sparse: tuple[tuple[int, ...], ...] = ()
+    _full_page_writes: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.target, MatrixDescriptor):
@@ -67,12 +69,28 @@ class UpdateSpec:
         if type(self.fill_new) is not bool:
             raise TypeError("fill_new must be bool")
         writes = tuple(Region(tuple(r.starts), tuple(r.stops)) for r in self.writes)
-        for i, region in enumerate(writes):
+        full_pages = set()
+        all_full = True
+        for region in writes:
             region.validate_within(self.target.shape)
             if region.is_empty:
                 raise ValueError("empty write region")
-            if any(not _intersection(region, other).is_empty for other in writes[:i]):
+            q = tuple(a // p for a, p in zip(region.starts, self.target.page_shape))
+            if region != self.target.page_valid_region(q):
+                all_full = False
+            elif q in full_pages:
                 raise ValueError("overlapping write regions")
+            else:
+                full_pages.add(q)
+        if not all_full:
+            # Sweep first axis; only intersecting intervals need rank-N checks.
+            active = []
+            for region in sorted(writes, key=lambda r: r.starts[0]):
+                active = [r for r in active if r.stops[0] > region.starts[0]]
+                if any(not _intersection(region, r).is_empty for r in active):
+                    raise ValueError("overlapping write regions")
+                active.append(region)
+        object.__setattr__(self, "_full_page_writes", all_full)
         sparse = tuple(tuple(q) for q in self.sparse)
         seen = set()
         for q in sparse:
@@ -83,12 +101,34 @@ class UpdateSpec:
                 raise ValueError("sparse coordinate outside target")
             if q in seen:
                 raise ValueError("duplicate sparse coordinate")
-            if any(all(a <= c < b for a, c, b in zip(w.starts, q, w.stops))
-                   for w in writes):
+            if (tuple(c // p for c, p in zip(q, self.target.page_shape)) in full_pages
+                    if all_full else any(all(a <= c < b for a, c, b in zip(w.starts, q, w.stops))
+                                         for w in writes)):
                 raise ValueError("sparse coordinate overlaps dense write")
             seen.add(q)
-        object.__setattr__(self, "sparse", sparse)
-        object.__setattr__(self, "writes", writes)
+        object.__setattr__(self, "sparse", tuple(sorted(sparse, key=lambda q: (
+            tuple(c // p for c, p in zip(q, self.target.page_shape)), q))))
+        object.__setattr__(self, "writes", tuple(sorted(writes, key=lambda r: r.starts)) if all_full else writes)
+
+
+class _SparseLookup:
+    def __init__(self, spec):
+        self.spec = spec
+
+    def get(self, coordinate, default=()):
+        points = self.spec.sparse
+        shape = self.spec.target.page_shape
+        key = lambda point: tuple(c // p for c, p in zip(point, shape))
+        start = bisect_left(points, coordinate, key=key)
+        if start == len(points) or key(points[start]) != coordinate:
+            return default
+        def regions():
+            for i in range(start, len(points)):
+                point = points[i]
+                if key(point) != coordinate:
+                    break
+                yield Region(point, tuple(c + 1 for c in point))
+        return regions()
 
 
 @dataclass(frozen=True)
@@ -111,13 +151,11 @@ class UpdatePlan:
     spec: UpdateSpec
 
     def sparse_index(self):
-        """One host-side index per traversal; cost is O(nnz)."""
-        index = {}
-        for point in self.spec.sparse:
-            page = tuple(c // n for c, n in zip(point, self.spec.target.page_shape))
-            index.setdefault(page, []).append(
-                Region(point, tuple(c + 1 for c in point)))
-        return index
+        """Compatibility view: binary search the normalized declaration.
+
+        No duplicated per-point dictionary or singleton Region list is retained.
+        """
+        return _SparseLookup(self.spec)
 
     def transition_at(self, coordinate, *, sparse_index=None) -> PageTransition:
         """Reconstruct one target transition without scanning the matrix."""
@@ -128,8 +166,14 @@ class UpdatePlan:
         old = self.base.page_valid_region(q) if same_layout and _inside(q, self.base.page_grid) else None
         old_extent = Region.full(self.base.shape)
         index = self.sparse_index() if sparse_index is None else sparse_index
-        writes = tuple(r for w in self.spec.writes
-                       if not (r := _intersection(new, w)).is_empty) + tuple(index.get(q, ()))
+        if self.spec._full_page_writes:
+            declared = self.spec.writes
+            pos = bisect_left(declared, new.starts, key=lambda r: r.starts)
+            writes = (new,) if pos < len(declared) and declared[pos] == new else ()
+        else:
+            writes = tuple(r for w in self.spec.writes
+                           if not (r := _intersection(new, w)).is_empty)
+        writes += tuple(index.get(q, ()))
         remaining = (new,)
         for w in writes:
             remaining = tuple(piece for r in remaining for piece in _subtract(r, w))
