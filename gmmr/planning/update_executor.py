@@ -1,7 +1,7 @@
-"""Serial managed update execution for independent fixed-geometry Pages.
+"""Serial managed update execution for independent output Pages.
 
 The caller owns the transaction and snapshots. No publication occurs here.
-Geometry changes require a separate transaction preparation protocol.
+Geometry is prepared privately; changed Pages must be staged before commit.
 """
 from ..core.transaction import Transaction
 from ..errors import ResourceBudgetExceeded
@@ -25,10 +25,16 @@ def stage_update(tx, admission, kernel, *, stream=None):
         admission.bound.validate_transaction(tx)
         if tx.descriptor != tx.base_descriptor or tx._staged_pages.keys():
             raise ValueError("update execution requires a pristine transaction")
-        if admission.output != tx.base_descriptor:
-            raise NotImplementedError("geometry-changing execution is not yet supported")
         try:
             summary = admission.preflight()
+            target = admission.output
+            tx._check_shape_budget(target)
+            # No CPU payload assembly: every changed target Page is produced
+            # by the same managed candidate path. Old snapshots stay pinned.
+            tx._relayout_applied = (target.layout != tx.base_descriptor.layout
+                                    or target.page_shape != tx.base_descriptor.page_shape)
+            tx.descriptor = target
+            completed = 0
             for transition, plan in admission.iter_page_plans():
                 tile = plan.tile(transition.coordinate)
                 reason = admission.obstruction(tile)
@@ -41,6 +47,9 @@ def stage_update(tx, admission, kernel, *, stream=None):
                     return kernel(inputs, output, workspace, tile, stream, transition)
 
                 execute_page_tile(tx, plan, transition.coordinate, invoke, stream=stream)
+                completed += 1
+            if completed != summary.tile_count or len(tx._staged_pages.keys()) != completed:
+                raise RuntimeError("update staging coverage mismatch")
             return summary
         except BaseException:
             tx._device_candidate_failed = True
