@@ -605,11 +605,12 @@ class Runtime:
             return len(self._pending_update_cleanup)
 
     def _metadata_entry_count(self) -> int:
-        """Count each metadata identity once; PageMap entries are references."""
+        """Count registered metadata identities and unique physical map nodes."""
         return (
             self.page_version_store.count()
             + self.manifest_store.manifest_count()
-            + len(self.manifest_store.all_segments())
+            + self.manifest_store.segment_count()
+            + self.manifest_store.page_map_node_count()
             + self.object_store.count()
             + self._planning_metadata_entries
             + (self.device_residency._candidate_metadata_count
@@ -639,8 +640,7 @@ class Runtime:
             from ..errors import ResourceBudgetExceeded
 
             def fits():
-                # Count each identity once. PageMap entries are references to
-                # PageVersions and must not be counted a second time.
+                # Physical map nodes and PageVersion records are distinct.
                 return (
                     self._metadata_entry_count() + requested
                     <= self.budget.cached_metadata_entries
@@ -1062,7 +1062,7 @@ class Runtime:
                     manifest.segment_version_id
                 )
                 reachable_segment_ids.add(segment.segment_version_id)
-                for _, page_version_id in segment.page_map.entries:
+                for _, page_version_id in segment.page_map.iter_entries():
                     # Fail closed: a reachable manifest must never silently lose a Page.
                     self.page_version_store.get(page_version_id)
                     reachable_page_version_ids.add(page_version_id)
