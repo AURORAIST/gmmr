@@ -188,7 +188,11 @@ class BatchBindings:
 
                 object_cache: dict[tuple[str, str], ObjectReadFootprint] = {}
                 for task in batch.tasks:
-                    if task.adapter_contract is not None:
+                    if task.adapter_contract is not None and task.kind != "update":
+                        # Update operators bind against the post-dependency
+                        # destination/source descriptors at Runtime dispatch.
+                        # Static adapter shape checks here would reject a valid
+                        # predecessor resize or relayout before it can publish.
                         for handle in task.sources:
                             snapshot = (
                                 None if task.read_mode == "after_dependencies"
