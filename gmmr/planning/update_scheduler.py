@@ -128,7 +128,7 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
     plan = _UpdateCandidatePlan(admission)
     manager = admission.runtime.device_residency
     runtime = admission.runtime
-    legal = None if admission.coordinates is None else frozenset(admission.coordinates)
+    legal = admission.coordinate_set
     frontier = None
     rotation = 0
     dispatched = 0
