@@ -111,6 +111,25 @@ class Transaction:
             if self._device_candidate_failed:
                 raise RuntimeError("Device candidate failed; transaction must roll back")
 
+    def stage_update(self, spec, policy, kernel, *, sources=(), options=None,
+                     coordinates=None, stream=None):
+        """Stage a fixed-geometry, independent full-Page update subset.
+
+        Experimental Adapter SPI. No publication occurs here. The caller
+        owns this transaction and every additional BoundSource Snapshot
+        until execution and any failure cleanup have completed. Repeated
+        calls may stage different subsets before one explicit commit.
+
+        Source zero is the immutable transaction base; sources supplied
+        here start at index one. Reading earlier private staged output is
+        not supported. The kernel must initialize every output element.
+        """
+        from ..planning.update_runtime import stage_bound_pages
+        return stage_bound_pages(
+            self, spec, policy, kernel, sources=sources, options=options,
+            coordinates=coordinates, stream=stream,
+        )
+
     def device_candidate(self, coordinate, *, stream=None):
         """Experimental R2a: write one entire logical Page on the device.
 
