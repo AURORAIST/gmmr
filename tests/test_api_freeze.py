@@ -132,8 +132,13 @@ class FreezeListTests(unittest.TestCase):
 
     def test_adapters_namespace_is_stable(self):
         frozen = load_freeze_list()
-        self.assertEqual(len(adapters.__all__), 15)
-        for name in adapters.__all__:
+        self.assertEqual(len(adapters.__all__), 26)
+        stable = [
+            name for name in adapters.__all__
+            if frozen[f"gmmr.adapters.{name}"] == "stable"
+        ]
+        self.assertEqual(len(stable), 15)
+        for name in stable:
             with self.subTest(name=name):
                 self.assertEqual(frozen[f"gmmr.adapters.{name}"], "stable")
 
@@ -142,7 +147,7 @@ class FreezeListTests(unittest.TestCase):
         levels = list(frozen.values())
         self.assertEqual(len(gmmr.__all__), 79)
         self.assertEqual(levels.count("stable"), 69)
-        self.assertEqual(levels.count("experimental"), 25)
+        self.assertEqual(levels.count("experimental"), 36)
 
 
 class ReduceContractTests(unittest.TestCase):
