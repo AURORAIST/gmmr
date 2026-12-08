@@ -177,3 +177,61 @@ def compile_update(spec: UpdateSpec, base: MatrixDescriptor, *,
             if covered != new_region.size:
                 raise ValueError("new cells require explicit writes or initialization")
     return UpdatePlan(base_manifest_id, base, spec)
+
+
+@dataclass(frozen=True)
+class BoundUpdatePlan:
+    """Plan bound to a caller-owned live Snapshot; does not own its lifetime."""
+    geometry: UpdatePlan
+    handle: object
+    snapshot: object
+    identity: tuple[str, str, str, int]
+
+    def _validate(self):
+        snap = self.snapshot
+        actual = (snap.runtime_id, snap.object_id, snap.manifest_id, snap.generation)
+        if snap.closed or actual != self.identity:
+            raise ValueError("update snapshot is closed or changed")
+        if self.handle.descriptor(snap) != self.geometry.base:
+            raise ValueError("update base descriptor changed")
+
+    def transitions(self):
+        """Resolve preservation dependencies lazily to immutable PageVersion IDs."""
+        for transition in self.geometry.transitions():
+            with self.handle._runtime._metadata_lock:
+                self._validate()
+                coordinates = dict.fromkeys(q for q, _ in transition.source_fragments)
+                if transition.kind == "INHERIT":
+                    coordinates[transition.coordinate] = None
+                versions = tuple(
+                    (q, self.handle._resolve_page_version(q, self.snapshot).page_version_id)
+                    for q in coordinates
+                )
+            yield transition, versions
+
+    def validate_transaction(self, transaction):
+        """Check the transaction's captured base, not a racy current-root read."""
+        with self.handle._runtime._metadata_lock:
+            self._validate()
+            transaction._ensure_open()
+            snap = transaction.base_snapshot
+            actual = (snap.runtime_id, snap.object_id, snap.manifest_id, snap.generation)
+            if transaction.runtime is not self.handle._runtime or actual != self.identity:
+                raise ValueError("transaction does not match update plan base")
+            if transaction.base_descriptor != self.geometry.base:
+                raise ValueError("transaction base descriptor mismatch")
+
+
+def compile_snapshot_update(spec: UpdateSpec, handle, snapshot) -> BoundUpdatePlan:
+    """Bind geometry to an existing Snapshot. Caller must keep it open."""
+    from ..core.runtime import MemoryHandle
+    from ..core.snapshot import Snapshot
+
+    if not isinstance(handle, MemoryHandle) or not isinstance(snapshot, Snapshot):
+        raise TypeError("expected MemoryHandle and Snapshot")
+    with handle._runtime._metadata_lock:
+        base = handle.descriptor(snapshot)
+        identity = (snapshot.runtime_id, snapshot.object_id,
+                    snapshot.manifest_id, snapshot.generation)
+        geometry = compile_update(spec, base, base_manifest_id=snapshot.manifest_id)
+        return BoundUpdatePlan(geometry, handle, snapshot, identity)
