@@ -246,7 +246,7 @@ def _group_from_json(payload: dict) -> GroupRecord:
 
 
 class Journal:
-    """Append-only JSON Lines log; one record per line with a CRC."""
+    """Append-only JSON Lines log; one checksummed transaction per new line."""
 
     def __init__(self, path: Path, *, fsync: bool = True):
         self.path = Path(path)
@@ -256,19 +256,15 @@ class Journal:
         self._stream = open(self.path, "ab", buffering=0)
 
     def append(self, records: Iterable[tuple[str, dict]]) -> int:
-        lines = []
+        entries = [{"type": kind, "body": body} for kind, body in records]
         seq = self.last_seq
-        for record_type, body in records:
+        payload = b""
+        if entries:
             seq += 1
-            lines.append(
-                {
-                    "seq": seq,
-                    "type": record_type,
-                    "crc": _record_crc(seq, record_type, body),
-                    "body": body,
-                }
-            )
-        payload = b"".join(_canonical(line) + b"\n" for line in lines)
+            body = {"records": entries}
+            frame = {"seq": seq, "type": "transaction", "body": body,
+                     "crc": _record_crc(seq, "transaction", body)}
+            payload = _canonical(frame) + b"\n"
         if payload:
             written = self._stream.write(payload)
             if written != len(payload):
@@ -458,40 +454,42 @@ def _read_journal(path: Path, *, start_seq: int) -> _JournalScan:
         for raw in stream:
             offset += len(raw)
             if not raw.endswith(b"\n"):
+                # Only an unterminated final frame is a recoverable torn write.
                 discarded += 1
                 break
             try:
                 payload = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                discarded += 1
-                break
-            if not isinstance(payload, dict):
-                discarded += 1
-                break
-            seq = payload.get("seq")
-            record_type = payload.get("type")
-            body = payload.get("body")
-            crc = payload.get("crc")
-            if (
-                not isinstance(seq, int)
-                or not isinstance(record_type, str)
-                or not isinstance(body, dict)
-            ):
-                discarded += 1
-                break
-            if crc != _record_crc(seq, record_type, body):
-                discarded += 1
-                break
-            if expected_seq is not None and seq != expected_seq:
-                discarded += 1
-                break
+                seq = payload["seq"]
+                record_type = payload["type"]
+                body = payload["body"]
+                crc = payload["crc"]
+                if (type(seq) is not int or seq <= 0
+                        or not isinstance(record_type, str)
+                        or not isinstance(body, dict)
+                        or crc != _record_crc(seq, record_type, body)):
+                    raise ValueError("invalid frame")
+                if expected_seq is not None and seq != expected_seq:
+                    raise ValueError("non-contiguous sequence")
+                if record_type == "transaction":
+                    entries = body["records"]
+                    if not isinstance(entries, list) or not entries:
+                        raise ValueError("empty or invalid transaction")
+                    for entry in entries:
+                        if (not isinstance(entry, dict)
+                                or entry.get("type") not in
+                                ("page", "segment", "manifest", "root", "group", "drop")
+                                or not isinstance(entry.get("body"), dict)):
+                            raise ValueError("invalid transaction entry")
+                elif record_type not in ("page", "segment", "manifest", "root", "group", "drop"):
+                    raise ValueError("unknown legacy record")
+            except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+                # A complete but invalid line is corruption, even at EOF.
+                raise DataCorruption(f"invalid journal frame ending at byte {offset}") from exc
             expected_seq = seq + 1
             valid_bytes = offset
             if seq > start_seq:
                 records.append((seq, record_type, body))
     if records and records[0][0] != start_seq + 1:
-        # The journal must continue the checkpoint exactly. A gap means records
-        # were lost, so replaying the remainder would silently drop commits.
         raise DataCorruption(
             f"journal does not continue from sequence {start_seq}: "
             f"first replayed record is {records[0][0]}"
@@ -510,7 +508,10 @@ class _StateBuilder:
 
     def apply(self, seq: int, record_type: str, body: dict) -> None:
         self.last_seq = max(self.last_seq, seq)
-        if record_type == "page":
+        if record_type == "transaction":
+            for entry in body["records"]:
+                self.apply(seq, entry["type"], entry["body"])
+        elif record_type == "page":
             page_version, storage = _page_from_json(body)
             self.pages[page_version.page_version_id] = (page_version, storage)
         elif record_type == "segment":
@@ -776,8 +777,6 @@ class DurabilityManager:
         if status == CHECKPOINT_VALID:
             builder.load_checkpoint(checkpoint)
         scan = _read_journal(self.journal.path, start_seq=builder.last_seq)
-        if scan.valid_bytes < scan.total_bytes:
-            self._repair_journal(scan.valid_bytes, scan.total_bytes)
         records = scan.records
         for seq, record_type, body in records:
             builder.apply(seq, record_type, body)
@@ -789,6 +788,8 @@ class DurabilityManager:
         else:
             builder.last_seq = max(builder.last_seq, records[-1][0])
         _validate_references(self.root, builder)
+        if scan.valid_bytes < scan.total_bytes:
+            self._repair_journal(scan.valid_bytes, scan.total_bytes)
         orphans = 0
         if self.config.remove_orphans:
             orphans = _remove_orphans(self.root, builder)
