@@ -422,9 +422,12 @@ class PackFsyncTests(unittest.TestCase):
             try:
                 pack = store.new_pack()
                 store.append_to_pack(pack, np.ones((2, 2), dtype=np.float32))
-                with mock.patch("gmmr.storage.storage.os.fsync") as fsync:
+                with mock.patch("gmmr.storage.storage.os.fsync") as fsync, mock.patch(
+                    "gmmr.storage.storage._fsync_directory"
+                ) as fsync_directory:
                     store.seal_pack(pack)
                 fsync.assert_called_once()
+                fsync_directory.assert_called_once_with(store.packs_directory)
             finally:
                 store.close()
 
