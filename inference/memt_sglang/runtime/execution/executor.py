@@ -196,15 +196,17 @@ class MemoryRuntime:
                 ):
                     raise ValueError("Native GMMR requires a managed CUDA pool on the compute device")
                 HeadPagePolicy(self._matrix_bridge, lambda mid, shape: 0)
-            if self.gmmr_retain_backed_outputs:
-                if not hasattr(gmmr_runtime, "retain_backed_outputs"):
-                    raise RuntimeError(
-                        "Backed-output retention requires GMMR R7.5 Candidate Adoption"
-                    )
+            if self.gmmr_retain_backed_outputs and not hasattr(
+                gmmr_runtime, "retain_backed_outputs"
+            ):
+                raise RuntimeError(
+                    "Backed-output retention requires GMMR R7.5 Candidate Adoption"
+                )
+            if hasattr(gmmr_runtime, "retain_backed_outputs"):
                 # This GMMR Runtime is dedicated to the attached external
-                # backend. Retention stays opt-in and is consumed by the
-                # transaction-owned native two-slot Page output pipeline.
-                gmmr_runtime.retain_backed_outputs = True
+                # backend. MemoryRuntime's explicit option is authoritative;
+                # the default therefore cannot inherit a stale opt-in flag.
+                gmmr_runtime.retain_backed_outputs = self.gmmr_retain_backed_outputs
             self._matrix_ledger = None
             pool.install_external_backend(self._matrix_bridge)
             return
