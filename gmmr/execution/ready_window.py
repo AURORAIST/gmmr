@@ -15,7 +15,7 @@ from ..errors import ResourceBudgetExceeded
 class DeferredReadyWindow:
     """A bounded Tile window with a lightweight coordinate-only deferred queue."""
 
-    def __init__(self, plan, tiles, *, window, reserve=None, release=None):
+    def __init__(self, plan, tiles, *, window, reserve=None, release=None, retain_tile=None, release_tile=None):
         if type(window) is not int or window <= 0:
             raise ValueError("ready window must be a positive integer")
         self.plan = plan
@@ -27,7 +27,32 @@ class DeferredReadyWindow:
         self._reserve = reserve
         self._release = release
         self.deferred_peak = 0
-        self.ready = list(islice(self._source, window))
+        if (retain_tile is None) != (release_tile is None):
+            raise ValueError("Tile ownership callbacks must be paired")
+        self._retain_tile = retain_tile
+        self._release_tile = release_tile
+        self._owned = {}
+        self.ready = []
+        try:
+            self.refill()
+        except BaseException:
+            self.close()
+            raise
+
+    def retain(self, tile):
+        if self._retain_tile is not None:
+            self._retain_tile(tile)
+            self._owned[tile.coordinate] = tile
+        return tile
+
+    def release_selected(self, tile):
+        if self._release_tile is not None:
+            owned = self._owned.pop(tile.coordinate, None)
+            if owned is not None:
+                self._release_tile(owned)
+
+    def _batch(self, source, count):
+        return [self.retain(tile) for tile in islice(source, count)]
 
     def _take_selected(self, candidates, coordinate):
         coordinate = tuple(coordinate)
@@ -38,6 +63,10 @@ class DeferredReadyWindow:
 
     def _defer(self, coordinates):
         coordinates = tuple(coordinates)
+        for coordinate in coordinates:
+            owned = self._owned.get(coordinate)
+            if owned is not None:
+                self.release_selected(owned)
         if self._reserve is not None and not self._reserve(len(coordinates)):
             raise ResourceBudgetExceeded("Deferred Tile metadata budget exhausted")
         self._deferred.extend(coordinates)
@@ -53,6 +82,8 @@ class DeferredReadyWindow:
         count = len(self._deferred)
         self._deferred.clear()
         self.ready.clear()
+        for tile in tuple(self._owned.values()):
+            self.release_selected(tile)
         if self._release is not None:
             self._release(count)
 
@@ -60,10 +91,10 @@ class DeferredReadyWindow:
         """Refill the active window from deferred coordinates, then the source."""
         while len(self.ready) < self.window:
             if self._deferred:
-                self.ready.append(self.plan.tile(self._take_deferred()))
+                self.ready.append(self.retain(self.plan.tile(self._take_deferred())))
                 continue
             try:
-                self.ready.append(next(self._source))
+                self.ready.append(self.retain(next(self._source)))
             except StopIteration:
                 break
 
@@ -71,7 +102,8 @@ class DeferredReadyWindow:
         """Remove a selected active Tile and refill the bounded window."""
         selected = self._take_selected(self.ready, coordinate)
         self.ready.remove(selected)
-        self.refill()
+        if self._retain_tile is None:
+            self.refill()
         return selected
 
     def scan_after_blocked(self, selector, initial_error):
@@ -84,6 +116,11 @@ class DeferredReadyWindow:
         """
         current_coordinates = [tile.coordinate for tile in self.ready]
         self.ready.clear()
+        # Drop full plans before scanning; keep their coordinates for deferral.
+        for coordinate in current_coordinates:
+            owned = self._owned.get(coordinate)
+            if owned is not None:
+                self.release_selected(owned)
         last_error = initial_error
         scanned = 0
 
@@ -91,7 +128,7 @@ class DeferredReadyWindow:
         while deferred_remaining:
             count = min(self.window, deferred_remaining)
             coordinates = [self._take_deferred() for _ in range(count)]
-            candidates = [self.plan.tile(coordinate) for coordinate in coordinates]
+            candidates = [self.retain(self.plan.tile(coordinate)) for coordinate in coordinates]
             try:
                 selected_coordinate = selector(tuple(candidates))
                 selected = self._take_selected(candidates, selected_coordinate)
@@ -114,7 +151,7 @@ class DeferredReadyWindow:
 
         while True:
             try:
-                candidates = list(islice(self._source, self.window))
+                candidates = self._batch(self._source, self.window)
             except BaseException:
                 self._defer(current_coordinates)
                 raise

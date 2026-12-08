@@ -59,10 +59,10 @@ def stage_update_pipeline(tx, admission, kernel, *, stream=None,
 
         with closing(iter_update_candidates(
             admission, schedule=schedule, ready_window=ready_window, drain=drain,
-            scratch_layout=layout,
+            scratch_layout=layout, lease_plans=True,
         )) as candidates:
             for candidate in candidates:
-                yield candidate.physical
+                yield (candidate.physical, candidate.lease)
 
     return execute_page_output_pipeline(
         tx, plan, invoke, stream=stream,

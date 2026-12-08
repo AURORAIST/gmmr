@@ -158,3 +158,24 @@ def test_durable_update_pipeline_candidate_lifecycle(tmp_path, schedule, fault):
         np.testing.assert_array_equal(restored.read(), wanted)
         assert recovered.device_residency.stats().retained_candidate_count == 0
         assert recovered.recovery_report.replayed_records > 0
+
+
+@pytest.mark.parametrize("schedule", ["vabp", "ve-vabp"])
+def test_update_pipeline_planning_lease_released(schedule):
+    d = MatrixDescriptor("float32", (16,), (2,), LayoutDescriptor("c", (0,), 0))
+    original = np.arange(16, dtype=np.float32)
+    with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=256)) as rt:
+        h = rt.create_matrix(d, original)
+        baseline = rt._planning_metadata_entries
+        with h.snapshot() as old, h.begin_transaction() as tx:
+            bound = compile_snapshot_update(UpdateSpec(d, (Region.full(d.shape),)), h, old)
+
+            def kernel(inputs, output, workspace, tile, stream, transition):
+                assert rt._planning_metadata_entries > baseline
+                np.add(inputs.pages[0], 1, out=output)
+
+            stage_update(tx, UpdateAdmission(bound, Policy()), kernel,
+                         pipeline_depth=2, schedule=schedule, ready_window=2)
+            assert rt._planning_metadata_entries == baseline
+            tx.commit()
+        np.testing.assert_array_equal(h.read(), original + 1)

@@ -218,17 +218,20 @@ class _Pipeline:
         item.leases.append(lease)
         return lease
 
-    def launch(self, tile, kernel):
+    def launch(self, tile, kernel, *, planning_lease=None):
         # Install ownership before the first allocation. Even a partially
         # submitted tile stays reachable if exception cleanup cannot fence it.
         item = _Flight(tile)
         charge = len(tile.reads) + 2 * len(tile.input_pages) + len(tile.fragments)
         # The Flight owns its metadata until all device uses are fenced.
         # Drain older work if the optional overlap cannot fit this budget.
-        while not self.runtime._try_reserve_planning_entries(charge):
-            if not self.pending:
-                raise ResourceBudgetExceeded("Pipeline Flight metadata budget exhausted")
-            self.finalize_oldest()
+        if planning_lease is not None:
+            charge = planning_lease.take(self.runtime)
+        else:
+            while not self.runtime._try_reserve_planning_entries(charge):
+                if not self.pending:
+                    raise ResourceBudgetExceeded("Pipeline Flight metadata budget exhausted")
+                self.finalize_oldest()
         item.metadata_entries = charge
         try:
             self.pending.append(item)
@@ -429,9 +432,14 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
                         # Internal candidate sources may pass an already bound
                         # physical plan, avoiding duplicate dependency resolution.
                         from .page_output_plan import PageTilePlan
-                        tile = (candidate if isinstance(candidate, PageTilePlan)
-                                else plan.tile(candidate))
-                        pipeline.launch(tile, kernel)
+                        planning_lease = None
+                        if (isinstance(candidate, tuple) and len(candidate) == 2
+                                and isinstance(candidate[0], PageTilePlan)):
+                            tile, planning_lease = candidate
+                        else:
+                            tile = (candidate if isinstance(candidate, PageTilePlan)
+                                    else plan.tile(candidate))
+                        pipeline.launch(tile, kernel, planning_lease=planning_lease)
                         launched += 1
                         if len(pipeline.pending) >= admission.depth:
                             pipeline.finalize_oldest()
