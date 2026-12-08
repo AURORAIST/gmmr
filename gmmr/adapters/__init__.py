@@ -12,6 +12,7 @@ from .conformance import (
     ConformanceCheck, ConformanceReport, run_conformance,
 )
 from .reference import ReferenceAdapter
+from .update import UpdateOperator, UpdateExecutionOptions, build_update_operator
 from .registry import ENTRY_POINT_GROUP, AdapterInfo, load, registry
 
 __all__ = [
@@ -19,5 +20,6 @@ __all__ = [
     "OperatorDescriptor", "DecompositionPolicy", "MemoryContract",
     "MemoryAdapter", "AdapterInfo", "ENTRY_POINT_GROUP", "load", "registry",
     "ConformanceCheck", "ConformanceReport", "run_conformance",
-    "ReferenceAdapter",
+    "ReferenceAdapter", "UpdateOperator", "UpdateExecutionOptions",
+    "build_update_operator",
 ]
