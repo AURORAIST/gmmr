@@ -167,6 +167,9 @@ stable signal.
 | --- | --- | --- | --- |
 | 24k, 16 sessions, pressure 2 | adaptive 66-86 / 94-123 ms, 3.94-4.79/s, goodput 2.63-3.19/s | 295-301 / 330-369 ms, 3.37-3.38/s, goodput 2.25/s | p50 3.4-4.6x, p95 2.7-3.9x, throughput and goodput 1.17-1.42x |
 | 24k, 16 sessions, pressure 2, fixed KV | 84-87 / 137-146 ms, 3.88-3.97/s, goodput 2.59-2.64/s | same as above | p50 3.4-3.5x, p95 2.3-2.7x, throughput 1.15-1.18x |
+| 24k, 32 sessions, pressure 2, committed memory-only | 51-57 / 370-371 ms, 5.9-6.0/s, goodput 4.7-4.8/s | 397-409 / 439-492 ms, 8.9/s, goodput 6.9-7.0/s | p50 7.0-8.0x, p95 1.3x lower, goodput 0.68x |
+| 24k, 32 sessions, pressure 2, fixed KV | 62-172 / 331-367 ms, 5.3-5.6/s, goodput 3.6-3.7/s | same as above | p50 2.3-7.7x lower; p95 under the 500 ms SLO in both repeats (HiCache crosses it in one); goodput mixed |
+| 8k, 32 sessions, pressure 2, fixed KV | 57-59 / 65-173 ms, 11.2-11.9/s, goodput 7.5-8.0/s | 267-273 / 319-345 ms, 21.2/s, goodput 14.1/s | p50 4.6x, p95 1.9-4.9x lower, goodput 0.53-0.55x |
 | 8k, 8 sessions, no eviction, 6 turns, interleaved | 113-119 / 126-178 ms, 28.0-29.9/s, goodput 23.3-24.9/s | 100-108 / 140-159 ms, 19.1-19.7/s, goodput 15.9-16.4/s | p50 1.05-1.19x higher, p95 parity, throughput 1.42-1.56x |
 | 24k, 16 sessions, no eviction | 264-289 / 272-330 ms, 6.18-6.24/s, goodput 4.12-4.16/s | 230-314 / 352-418 ms, 3.37-4.67/s, goodput 2.25-3.12/s | p50 parity, p95 0.65-0.94x, throughput 1.32-1.85x |
 | 8k, 16 sessions, no eviction | 109-176 / 119-204 ms, 24.4-28.9/s, goodput 16.2-19.2/s | 157-173 / 191-257 ms, 12.8-17.1/s, goodput 8.5-11.4/s | p50 mixed, p95 parity or better, throughput 1.43-2.25x |
@@ -187,6 +190,20 @@ Without eviction at 16 sessions the two arms trade latency for throughput: MemT
 p50 is parity at 24k and mixed at 8k, while throughput is 1.3-2.2x higher and
 p95 is at parity or better. That is the operating point where HiCache's
 batch-friendly stateless prefill is strongest.
+
+At 32 sessions over two resident slots the operating envelope splits by metric.
+At 24k the committed memory-only arm holds p50 at 51-57 ms and p95 at
+370-371 ms, under the 500 ms SLO, while HiCache's p95 reaches 439-492 ms and
+crosses the SLO in one repeat; fixed KV also stays under the SLO (331-367 ms).
+Goodput, however, favours HiCache once over-subscription doubles (1.5x at 24k,
+~2.6x at 8k): its stateless batched prefill absorbs 32 concurrent sessions,
+while a two-slot MemT deployment serialises creates instead of batching
+prefills. The 8k committed run also hit an admission limit: 3/148 and 7/132
+creates returned an explicit 429 `capacity exhausted` after the client's ~10 s
+retry window, so its p50/p95 describe the admitted turns only. This is client
+retry and admission behaviour, not silent degradation: `degraded` is 0 in every
+row. The capacity claim therefore stays a latency/SLO claim at long context,
+not a throughput claim at every concurrency.
 
 Both memory-only rows measure **cost, not answer quality**. Memory quality is
 MemT-1.0's result (arXiv:2610.26825); this repository evaluates the serving path
@@ -217,6 +234,13 @@ tuning work:
   operating point, not a latency win: HiCache's stateless prefill batches
   better exactly when the working set is resident. No capacity or policy
   parameter is retuned to chase p50.
+- 32 sessions, pressure 2: latency and SLO compliance favour MemT (p50 2.3-8.0x
+  lower; p95 under 500 ms at 24k while HiCache crosses it in one repeat), but
+  goodput favours HiCache (0.53-0.67x for MemT). Two resident slots serialise
+  32 concurrent creates, and a stateless baseline has no such admission point.
+  Reported as the boundary of the capacity claim rather than retuned: raising
+  the slot count is a deployment choice and is the next experiment (capacity
+  sweep), not a flag to tune in this row.
 
 Reopen only if a multi-seed interleaved run shows a stable p50 deficit beyond
 these ranges *and* a scheduler change is measured to pay for itself; neither
@@ -302,6 +326,15 @@ PYTHONPATH=$PWD python -m tools.experiments.verify --context 2048 --no-lazy-prep
   throughput win, not a latency win: p50 is parity at 24k and mixed at 8k, p95
   is at parity or better, and throughput is 1.3-2.2x higher. Do not claim a p50
   win at that operating point.
+- 32 sessions pinned to two slots is admission-bound: the uncommitted replay arm
+  fails 2-5% of creates with an explicit 429 `capacity exhausted` (the client
+  retries for ~10 s, then gives up), and at 24k it drops to ~0.06 goodput
+  because every evicted session must re-prefill its whole context. The committed
+  memory-only arm survives the same load at 8k except for 3/148 and 7/132
+  creates. Thirty-two simultaneous cold starts are not a realistic arrival
+  pattern, but the retry window is a client parameter, and a longer window only
+  trades explicit 429s for multi-minute create stalls. A ramp or admission queue
+  is the real fix and is not implemented.
 - Sequential group measurement on a noisy host overstates MemT/HiCache gaps;
   use `--interleave` so each arm sees the same load window.
 - Capacity-pressure sweeps exercise capture, not restore: an evicted session
