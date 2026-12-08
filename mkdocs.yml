@@ -44,6 +44,7 @@ nav:
       - R3.4c pipeline acceptance hardening: design/R3.4c_Pipeline_Acceptance_Hardening.md
   - R6 unified update runtime:
       - Unified delivery baseline (Chinese): design/R6.4_Unified_Delivery_CN.md
+      - R6.6 delivery candidate (Chinese): design/R6.6_Delivery_Candidate_CN.md
       - Complete design: design/R6_Complete_Design_CN.md
       - Update compilation: design/R6.2_Update_Compilation_CN.md
       - Version evolution scheduling: design/R6.3_Version_Evolution_Scheduling_CN.md

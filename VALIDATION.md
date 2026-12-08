@@ -1,5 +1,10 @@
 # GMMR Validation Record
 
+## R6.6 unified research candidate — 2026-12-08
+
+Commit `111232dfd81b59df2e9a987e1eba8315605772c9`: [CI run 48066100399](https://github.com/AURORAIST/gmmr/actions/runs/48066100399) completed successfully. All eight Windows/Ubuntu Python 3.10–3.13 matrix jobs and lint/build/docs/smoke succeeded. No new CUDA or performance measurements were made. See [delivery candidate and open gates](docs/design/R6.6_Delivery_Candidate_CN.md). The historical release records below are not measurements of this candidate.
+
+
 ## v2.0.1 — current reproducible result
 
 Public surface unchanged from 2.0.0; this release fixes durability, GC/compaction
