@@ -40,6 +40,7 @@ class UpdateAdmission:
     bound: BoundUpdatePlan
     policy: object
     extra_sources: tuple = ()
+    coordinates: tuple | None = None
 
     def __post_init__(self):
         if not isinstance(self.bound, BoundUpdatePlan):
@@ -49,6 +50,18 @@ class UpdateAdmission:
             raise TypeError("extra sources must be BoundSource")
         self.bound._validate()
         self.policy.validate_output(self.output)
+        if self.coordinates is not None:
+            geometry = self.bound.geometry
+            spec = geometry.spec
+            if spec.target != geometry.base or spec.sparse or spec.fill_new:
+                raise ValueError("explicit subset requires fixed geometry and dense full-Page writes")
+            coords = tuple(tuple(q) for q in self.coordinates)
+            if len(set(coords)) != len(coords):
+                raise ValueError("duplicate subset coordinate")
+            regions = {self.output.page_valid_region(q) for q in coords}
+            if regions != set(spec.writes):
+                raise ValueError("subset must exactly match declared full-Page writes")
+            object.__setattr__(self, 'coordinates', tuple(sorted(coords)))
 
     @property
     def runtime(self):
@@ -57,6 +70,12 @@ class UpdateAdmission:
     @property
     def output(self):
         return self.bound.geometry.spec.target
+
+    def candidate_coordinates(self):
+        from itertools import product
+        if self.coordinates is not None:
+            return iter(self.coordinates)
+        return product(*(range(n) for n in self.output.page_grid))
 
     def page_plan(self, transition):
         self.bound._validate()
@@ -71,8 +90,11 @@ class UpdateAdmission:
 
     def iter_page_plans(self):
         """Yield changed transitions and their existing physical page planners."""
-        for transition, _ in self.bound.transitions():
-            if transition.kind not in ("INHERIT", "DROP"):
+        geometry = self.bound.geometry
+        index = geometry.sparse_index()
+        for q in self.candidate_coordinates():
+            transition = geometry.transition_at(q, sparse_index=index)
+            if transition.kind in ("MERGE", "PRODUCE"):
                 yield transition, self.page_plan(transition)
 
     def iter_tiles(self):
