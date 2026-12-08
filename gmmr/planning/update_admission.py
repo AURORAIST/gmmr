@@ -53,18 +53,22 @@ class UpdateAdmission:
     def output(self):
         return self.bound.geometry.spec.target
 
+    def page_plan(self, transition):
+        self.bound._validate()
+        if transition.kind not in ("MERGE", "PRODUCE"):
+            raise ValueError("only changed target Pages can execute")
+        return PageOutputPlan(
+            self.runtime,
+            (BoundSource(self.bound.handle, self.bound.snapshot),) + self.extra_sources,
+            self.output,
+            _UpdateReadPolicy(self.policy, transition),
+        )
+
     def iter_page_plans(self):
         """Yield changed transitions and their existing physical page planners."""
         for transition, _ in self.bound.transitions():
-            if transition.kind in ("INHERIT", "DROP"):
-                continue
-            plan = PageOutputPlan(
-                self.runtime,
-                (BoundSource(self.bound.handle, self.bound.snapshot),) + self.extra_sources,
-                self.output,
-                _UpdateReadPolicy(self.policy, transition),
-            )
-            yield transition, plan
+            if transition.kind not in ("INHERIT", "DROP"):
+                yield transition, self.page_plan(transition)
 
     def iter_tiles(self):
         """Only changed target Pages require device working sets."""
