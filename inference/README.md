@@ -12,7 +12,7 @@
 
 The scripts provide one runnable starting configuration. They have not been deeply optimized; adjust parallelism, token budgets and concurrency for your hardware and workload. The Nano backbone's HF configuration identifier is `qwen3_5_moe`.
 
-Explicitly labeled development adaptations are also supported: `MemT-Qwen2-0.5B-Initial` (`memt_qwen2`) and `MemT-Qwen3.5-0.8B-Initial` (`memt_qwen3_5_dense`). They are not released MemT-1.0 models and use the same launcher, memory protocol and snapshot format. See [Checkpoint and snapshot formats](#checkpoint-and-snapshot-formats) for their identities and [Integration constraints](docs/INTEGRATION_CONSTRAINTS.md) for deployment limits.
+Explicitly labeled development adaptations are also supported: `MemT-Qwen2-0.5B-Initial` (`memt_qwen2`) and `MemT-Qwen3.5-0.8B-Initial` (`memt_qwen3_5_dense`). They are not released MemT-1.0 models and use the same launcher, memory protocol and snapshot format. See [Checkpoint and snapshot formats](#checkpoint-and-snapshot-formats) for their identities, [Adapted checkpoints](docs/ADAPTED_CHECKPOINTS.md) for the on-disk format and how to build one, and [Integration constraints](docs/INTEGRATION_CONSTRAINTS.md) for deployment limits.
 
 - [Installation](#installation)
 - [Start a server](#start-a-server)
