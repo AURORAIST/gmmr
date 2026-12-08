@@ -2,9 +2,7 @@
 from ..execution.page_output_plan import PageOutputPlan, BoundSource
 from ..execution.page_output_pipeline import execute_page_output_pipeline
 from ..execution.compute_scope import ScratchLifetimePlan
-from ..errors import ResourceBudgetExceeded
-from .resource_availability import observe_resources
-from .vabp import choose_ready
+from .update_scheduler import iter_update_candidates
 
 
 class _ChangedPagePlan(PageOutputPlan):
@@ -49,35 +47,18 @@ def stage_update_pipeline(tx, admission, kernel, *, stream=None,
         raise ValueError("invalid update pipeline schedule")
     plan = _ChangedPagePlan(admission)
     runtime = admission.runtime
-    manager = runtime.device_residency
     layout = (None if scratch is None else ScratchLifetimePlan.build(
         scratch.specs, scratch.lifetimes, alignment=runtime.device_pool.alignment))
-
-    def select(ready):
-        manager.reap(wait=False)
-        observation = observe_resources(manager)
-        eligible = [(i, tile) for i, tile in enumerate(ready)
-                    if observation.obstruction(tile, plan.output.dtype, layout) is None]
-        if not eligible:
-            raise ResourceBudgetExceeded("All ready update pipeline Pages are blocked")
-        chosen, _ = choose_ready(
-            eligible,
-            cost=lambda item: sum(p.byte_length for p in item[1].input_pages
-                                  if p.page_version_id not in observation.available_versions),
-            tie_break=lambda item: item[0],
-        )
-        return chosen[1].coordinate
 
     def invoke(inputs, output, workspace, tile, stream, *scope):
         transition = plan.transition(tile.coordinate)
         return kernel(inputs, output, workspace, tile, stream, transition, *scope)
 
-    def evolution_source(drain):
-        from .update_scheduler import iter_evolution_candidates
+    def candidate_source(drain):
         from contextlib import closing
 
-        with closing(iter_evolution_candidates(
-            admission, ready_window=ready_window, drain=drain,
+        with closing(iter_update_candidates(
+            admission, schedule=schedule, ready_window=ready_window, drain=drain,
             scratch_layout=layout,
         )) as candidates:
             for candidate in candidates:
@@ -85,7 +66,6 @@ def stage_update_pipeline(tx, admission, kernel, *, stream=None,
 
     return execute_page_output_pipeline(
         tx, plan, invoke, stream=stream,
-        selector=select if schedule == "vabp" else None,
-        candidate_source=evolution_source if schedule == "ve-vabp" else None,
+        candidate_source=candidate_source,
         ready_window=ready_window, scratch=scratch,
     )
