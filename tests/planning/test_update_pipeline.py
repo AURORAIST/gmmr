@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime, Region
+from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime, Region, StorageConfig
 from gmmr.execution.page_output_plan import ReadRegion
 from gmmr.planning.update_admission import UpdateAdmission
 from gmmr.planning.update_compiler import UpdateSpec, compile_snapshot_update
@@ -89,3 +89,72 @@ def test_evolution_pipeline_discovers_warm_tail():
             tx.commit()
             np.testing.assert_array_equal(h.read(), original + 1)
             np.testing.assert_array_equal(h.read(snapshot=old), original)
+
+
+@pytest.mark.parametrize("schedule", ["fifo", "vabp", "ve-vabp"])
+@pytest.mark.parametrize("fault", [None, "kernel", "before_journal_write", "after_journal_fsync"])
+def test_durable_update_pipeline_candidate_lifecycle(tmp_path, schedule, fault):
+    """CPU backend integration: R5 durability, R6 update, R7 ownership."""
+    d = MatrixDescriptor("float32", (16,), (2,), LayoutDescriptor("c", (0,), 0))
+    original = np.arange(16, dtype=np.float32)
+    expected = original.copy()
+    expected[2:10] += 1
+    armed = [False]
+
+    def inject(point):
+        if armed[0] and point == fault:
+            armed[0] = False
+            raise RuntimeError("injected journal fault")
+
+    storage = StorageConfig(directory=tmp_path / "store", durable=True,
+                            fsync=False, fault_hook=inject)
+    budget = ResourceBudget(device_bytes=256)
+    with Runtime.open(device="cpu", budget=budget, storage=storage) as rt:
+        rt.retain_backed_outputs = True
+        h = rt.create_matrix(d, original)
+        object_id = h.object_id
+        with h.snapshot() as old, h.begin_transaction() as tx:
+            plan = compile_snapshot_update(UpdateSpec(d, (Region((2,), (10,)),)), h, old)
+            calls = []
+
+            def kernel(inputs, output, workspace, tile, stream, transition):
+                calls.append(tile.coordinate)
+                if fault == "kernel" and len(calls) == 3:
+                    raise RuntimeError("injected kernel fault")
+                np.add(inputs.pages[0], 1, out=output)
+
+            if fault == "kernel":
+                with pytest.raises(RuntimeError, match="injected kernel"):
+                    stage_update(tx, UpdateAdmission(plan, Policy()), kernel,
+                                 pipeline_depth=2, schedule=schedule)
+                tx.rollback()
+            else:
+                report = stage_update(tx, UpdateAdmission(plan, Policy()), kernel,
+                                      pipeline_depth=2, schedule=schedule)
+                assert report.tile_count == 4
+                assert sorted(calls) == [(1,), (2,), (3,), (4,)]
+                assert rt.device_residency.stats().retained_candidate_count == 4
+                if fault is None:
+                    receipt = tx.commit()
+                    assert receipt.committed
+                    assert not receipt.cleanup_errors
+                    assert rt.device_residency.stats().adopted_candidate_count == 4
+                    np.testing.assert_array_equal(h.read(), expected)
+                else:
+                    armed[0] = True
+                    with pytest.raises(RuntimeError, match="injected journal"):
+                        tx.commit()
+            np.testing.assert_array_equal(h.read(snapshot=old), original)
+        assert rt.device_residency.stats().retained_candidate_count == 0
+        assert rt.device_residency.stats().candidate_cleanup_pending_count == 0
+        assert rt.snapshot_manager.active_count == 0
+        # Force replay rather than close-time checkpoint.
+        rt._durability.crashed = True
+
+    with Runtime.open(device="cpu", budget=budget, storage=storage) as recovered:
+        restored = recovered.open_matrix(object_id)
+        assert restored.descriptor() == d
+        wanted = expected if fault in (None, "after_journal_fsync") else original
+        np.testing.assert_array_equal(restored.read(), wanted)
+        assert recovered.device_residency.stats().retained_candidate_count == 0
+        assert recovered.recovery_report.replayed_records > 0
