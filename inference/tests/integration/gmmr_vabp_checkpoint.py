@@ -286,7 +286,8 @@ def _run_arm(
             gmmr_page_bytes=page_bytes,
             gmmr_native=True,
             gmmr_pipeline=True,
-            gmmr_vabp=(name == "gmmr-vabp"),
+            gmmr_vabp=(name in ("gmmr-vabp", "gmmr-vabp-adopt")),
+            gmmr_retain_backed_outputs=(name == "gmmr-vabp-adopt"),
             gmmr_ready_window=ready_window,
         )
 
@@ -316,20 +317,47 @@ def _run_arm(
             layer: _read_layer(runtime, sessions, "a", layer)
             for layer in layers
         }
-        failure_probe = (
-            _failure_rollback_probe(runtime, sessions, blocks, commit_hidden)
-            if name == "gmmr-vabp" else None
-        )
         if before is not None:
-            after = store.device_residency.stats()
-            total_upload_bytes = after.upload_bytes - before.upload_bytes
-            total_upload_count = after.upload_count - before.upload_count
-            total_evictions = after.eviction_count - before.eviction_count
-            resident_bytes = getattr(after, "resident_bytes", None)
+            after_commit = store.device_residency.stats()
+            total_upload_bytes = after_commit.upload_bytes - before.upload_bytes
+            total_upload_count = after_commit.upload_count - before.upload_count
+            total_evictions = after_commit.eviction_count - before.eviction_count
+            adopted_count = (
+                after_commit.adopted_candidate_count - before.adopted_candidate_count
+            )
+            adopted_bytes = (
+                after_commit.adopted_candidate_bytes - before.adopted_candidate_bytes
+            )
+            resident_bytes = getattr(after_commit, "resident_bytes", None)
             peak_pool_bytes = getattr(store.device_pool, "peak_allocated_bytes", None)
+            query_before = store.device_residency.stats()
         else:
             total_upload_bytes = total_upload_count = total_evictions = 0
+            adopted_count = adopted_bytes = 0
             resident_bytes = peak_pool_bytes = None
+            query_before = None
+
+        post_query_outputs, post_query_layers, post_query_elapsed_ms = _forward(
+            runtime, sessions, blocks, query_hidden, label="r7.6-post-commit-query"
+        )
+        if query_before is not None:
+            query_after = store.device_residency.stats()
+            post_query_upload_bytes = query_after.upload_bytes - query_before.upload_bytes
+            post_query_upload_count = query_after.upload_count - query_before.upload_count
+        else:
+            post_query_upload_bytes = post_query_upload_count = 0
+
+        failure_probe = (
+            _failure_rollback_probe(runtime, sessions, blocks, commit_hidden)
+            if name in ("gmmr-vabp", "gmmr-vabp-adopt") else None
+        )
+        if failure_probe is not None and name == "gmmr-vabp-adopt":
+            retained_after_abort = store.device_residency.stats().retained_candidate_count
+            if retained_after_abort != 0:
+                raise RuntimeError(
+                    "R7.6 failure probe left transaction-owned Candidates after abort"
+                )
+            failure_probe["retained_candidates_after_abort"] = retained_after_abort
 
         metrics = {
             "device_pool_capacity_bytes": capacity,
@@ -341,6 +369,13 @@ def _run_arm(
             "commit_upload_bytes": total_upload_bytes,
             "commit_upload_count": total_upload_count,
             "commit_evictions": total_evictions,
+            "adopted_candidate_count": adopted_count,
+            "adopted_candidate_bytes": adopted_bytes,
+            "backed_output_retention": name == "gmmr-vabp-adopt",
+            "post_commit_query_elapsed_ms": post_query_elapsed_ms,
+            "post_commit_query_upload_bytes": post_query_upload_bytes,
+            "post_commit_query_upload_count": post_query_upload_count,
+            "post_commit_query_layers": post_query_layers,
             "resident_bytes_after_commit": resident_bytes,
             "device_pool_peak_allocated_bytes": peak_pool_bytes,
             "layers": layer_metrics,
@@ -352,6 +387,10 @@ def _run_arm(
         tensors.update({f"query/{layer}": value for layer, value in query_outputs.items()})
         tensors.update({f"commit/{layer}": value for layer, value in commit_outputs.items()})
         tensors.update({f"state/{layer}": value for layer, value in states.items()})
+        tensors.update({
+            f"post_commit_query/{layer}": value
+            for layer, value in post_query_outputs.items()
+        })
         return tensors, metrics
     finally:
         if runtime.plan is not None:
@@ -380,6 +419,14 @@ def main():
                         help="0 means all Heads in the current Layer")
     parser.add_argument("--atol", type=float, default=0.0)
     parser.add_argument("--require-transfer-win", action="store_true")
+    parser.add_argument(
+        "--candidate-adoption", action="store_true",
+        help="add the R7.6 GMMR-VABP arm with version-continuous Candidate adoption",
+    )
+    parser.add_argument(
+        "--require-adoption-win", action="store_true",
+        help="fail unless adoption reduces next-query H2D bytes versus GMMR-VABP",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -429,7 +476,10 @@ def main():
 
     arms = {}
     tensor_sets = {}
-    for name in ("resident", "gmmr-fifo", "gmmr-vabp"):
+    arm_names = ["resident", "gmmr-fifo", "gmmr-vabp"]
+    if args.candidate_adoption:
+        arm_names.append("gmmr-vabp-adopt")
+    for name in arm_names:
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         tensors, metrics = _run_arm(
@@ -456,6 +506,28 @@ def main():
             label="gmmr_fifo_vs_vabp", atol=args.atol,
         ),
     }
+    if args.candidate_adoption:
+        checks["gmmr_vabp_vs_candidate_adoption"] = _compare(
+            tensor_sets["gmmr-vabp"], tensor_sets["gmmr-vabp-adopt"],
+            label="gmmr_vabp_vs_candidate_adoption", atol=args.atol,
+        )
+        baseline_query_upload = arms["gmmr-vabp"]["metrics"]["post_commit_query_upload_bytes"]
+        adopted_query_upload = arms["gmmr-vabp-adopt"]["metrics"]["post_commit_query_upload_bytes"]
+        adoption = {
+            "baseline_post_commit_query_upload_bytes": baseline_query_upload,
+            "adopted_post_commit_query_upload_bytes": adopted_query_upload,
+            "saved_post_commit_query_upload_bytes": baseline_query_upload - adopted_query_upload,
+            "strict_reduction": adopted_query_upload < baseline_query_upload,
+            "adopted_candidate_count": arms["gmmr-vabp-adopt"]["metrics"]["adopted_candidate_count"],
+            "adopted_candidate_bytes": arms["gmmr-vabp-adopt"]["metrics"]["adopted_candidate_bytes"],
+        }
+        if args.require_adoption_win and not adoption["strict_reduction"]:
+            raise RuntimeError(
+                "Candidate adoption did not reduce next-query H2D bytes for this pool/residency pattern"
+            )
+    else:
+        adoption = None
+
     fifo_upload = arms["gmmr-fifo"]["metrics"]["commit_upload_bytes"]
     vabp_upload = arms["gmmr-vabp"]["metrics"]["commit_upload_bytes"]
     transfer = {
@@ -470,7 +542,11 @@ def main():
         )
 
     result = {
-        "experiment": "R4 real MemT Head Page VABP integration",
+        "experiment": (
+            "R7.6 MemT Native Candidate Adoption integration"
+            if args.candidate_adoption
+            else "R4 real MemT Head Page VABP integration"
+        ),
         "checkpoint": str(args.checkpoint),
         "layers": list(layers),
         "device": "cuda:0",
@@ -481,6 +557,7 @@ def main():
         "warm_pages_per_layer": warm_pages,
         "checks": checks,
         "transfer": transfer,
+        "candidate_adoption": adoption,
         "arms": arms,
         "scope": (
             "Real Qwen MemT memory blocks and native kernels; not full backbone "
@@ -489,7 +566,10 @@ def main():
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps({"checks": checks, "transfer": transfer}, indent=2))
+    print(json.dumps({
+        "checks": checks, "transfer": transfer,
+        "candidate_adoption": adoption,
+    }, indent=2))
 
 
 if __name__ == "__main__":
