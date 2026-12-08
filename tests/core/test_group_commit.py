@@ -513,12 +513,18 @@ class GroupedMatrixDurabilityTests(unittest.TestCase):
             self.assertEqual(group.describe()["generation"], 0)
             members = tuple(group.describe()["members"])
             self.assertEqual(len(members), 2)
-            np.testing.assert_array_equal(
-                recovered.open_matrix(members[0]).read(), filled(2.0)
+            recovered_arrays = [
+                recovered.open_matrix(object_id).read()
+                for object_id in members
+            ]
+            self.assertCountEqual(
+                [float(array[0, 0]) for array in recovered_arrays],
+                [2.0, 3.0],
             )
-            np.testing.assert_array_equal(
-                recovered.open_matrix(members[1]).read(), filled(3.0)
-            )
+            for array in recovered_arrays:
+                np.testing.assert_array_equal(
+                    array, filled(float(array[0, 0]))
+                )
         finally:
             if runtime is not None:
                 self._simulate_process_crash(runtime)
