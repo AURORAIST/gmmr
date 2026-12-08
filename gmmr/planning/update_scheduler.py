@@ -256,3 +256,26 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
             cursor.refill()
     finally:
         cursor.close()
+
+
+def iter_update_candidates(admission, *, schedule="fifo", ready_window=8,
+                           drain=None, scratch_layout=None):
+    """Common logical dispatch stream for both device execution depths.
+
+    FIFO preserves canonical order. VABP and VE-VABP share the same
+    resource observation and backpressure interface in either executor.
+    """
+    if schedule == "fifo":
+        yield from _UpdateCandidatePlan(admission).iter_tiles()
+    elif schedule == "vabp":
+        yield from iter_vabp_candidates(
+            admission, ready_window=ready_window, drain=drain,
+            scratch_layout=scratch_layout,
+        )
+    elif schedule == "ve-vabp":
+        yield from iter_evolution_candidates(
+            admission, ready_window=ready_window, drain=drain,
+            scratch_layout=scratch_layout,
+        )
+    else:
+        raise ValueError("invalid update schedule")
