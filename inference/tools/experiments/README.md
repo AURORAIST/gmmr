@@ -59,6 +59,23 @@ protocol instead. `--commits` bounds concurrent commit forwards: a 24k prompt
 committed by many sessions at once can exhaust the KV pool even when the
 transaction slots are available.
 
+## Serving fidelity (inherited quality)
+
+`e4b_recall` asks the serving-side question, not the model-side one: after a fact
+is introduced, does a session that was evicted and restored still answer a
+recall question as the gap grows, compared with native KV, KV with eviction and
+stateless replay? Memory quality itself is MemT-1.0's result
+(arXiv:2610.26825); this experiment checks that the serving path preserves it.
+
+```bash
+python -m tools.experiments.e4b_recall --sessions 8 --distances 1,2,4,8
+```
+
+It is not part of the fixed matrix. The bundled adapted checkpoints ship an
+untrained (near-zero) memory block, so their memory arm behaves like a
+context-free model; run this on official or trained weights before drawing any
+quality conclusion.
+
 ## Correctness checks
 
 `verify` drives a live server through the retention contract and asserts exact

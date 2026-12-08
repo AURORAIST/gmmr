@@ -104,23 +104,28 @@ abstraction; the memory model's quality is MemT's result.
 | recurrent/compressed state (Mamba/GDN, KV compression) | model internals | fixed or reduced state | multi-tenant capacity policy, protocol |
 | **this work** | **session** | **durable, mutable, bounded** | — |
 
-## Falsifiable claims
+## Claims and evidence
 
-| claim | design question | evidence |
-| --- | --- | --- |
-| H1 capacity elasticity | at fixed GPU memory and a p95 SLO, how many more sessions fit when state is O(1) instead of KV-sized? | sweep sessions vs context, compare memory-only, KV offload, recompute |
-| H2 inversion | is KV retention for spilled sessions ever net-positive? | measured cost model plus end-to-end goodput |
-| H3 representation cost | at equal (inherited) quality, which representation — latent, KV, tokens, recompute — minimises cost under capacity pressure? | measured state bytes and per-turn cost across representations |
-| H4 safety | can eviction and restart change an answer silently? | `tools/experiments/verify.py` contract checks |
+| claim | experiment | asset | stage | status |
+| --- | --- | --- | --- | --- |
+| H1 capacity elasticity: at fixed GPU memory and a p95 SLO, more sessions fit when per-session state is O(1) instead of KV-sized | `p1_pressure` (memory / kv / adaptive / native / hicache; 8k and 24k; 8 and 16 sessions) | adapted shell | local | single-GPU evidence, 1 seed x 2 repeats |
+| H2 inversion: KV retention for spilled sessions is not net-positive | `p1_pressure` arms plus the measured cost model | adapted shell | local | measured; policy default |
+| H3 protocol safety: eviction and restart cannot change an answer silently | `verify` (delta, KV restore, memory-only replay, commit/publish, restart markers) | adapted shell | local | implemented, 6/6 in both modes |
+| H4 serving fidelity: eviction, restore and chunking do not degrade the inherited memory quality | `e4b_recall` on trained weights, plus `verify` round trips | official / trained | server | harness ready; local shells cannot exercise it |
 
-H1/H2 have single-GPU evidence today; H3 is a cost question with quality held
-fixed by MemT's result, not a quality experiment; H4 is implemented and tested.
+Two tracks, because they need different assets:
 
-Local assets: the bundled adapted checkpoints initialize the memory block to
-(near) zero, so they exercise the serving mechanism but not the inherited
-quality. `e4b_recall` on those assets reports memory-only 0/3 against KV 3/3 —
-a property of the local shell, not a result about MemT. Use official or trained
-weights for any quality number.
+- **Local (mechanism).** Correctness, protocol, placement cost and capacity on
+  the adapted shells. No quality claim is made here.
+- **Server (quality and scale).** The inherited memory quality is measured only
+  on official or trained weights, after the local track passes. The bundled
+  adaptations initialize the memory block to (near) zero
+  (`f_down` is exactly zero, `g_down` std 1e-3), so their memory row is a
+  context-free model; local runs exercise the serving mechanism only.
+
+The capacity and inversion claims do not depend on the memory model's quality:
+they compare representations and placement costs. H4 is the claim that the
+serving path preserves whatever quality MemT-1.0 establishes.
 
 ## Operating envelope
 
