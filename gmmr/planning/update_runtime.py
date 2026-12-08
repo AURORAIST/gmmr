@@ -4,6 +4,7 @@ from dataclasses import replace
 from uuid import uuid4
 from dataclasses import dataclass
 
+from ..errors import ResourceBudgetExceeded
 from ..adapters.contract import OperatorDescriptor
 from ..adapters.update import UpdateExecutionOptions, build_update_operator
 from ..core.runtime import MemoryHandle
@@ -64,6 +65,22 @@ def _managed_owners(runtime):
                 del runtime._pending_update_cleanup[key]
 
 
+@contextmanager
+def _planning_declaration(runtime, spec, coordinates=()):
+    """Charge retained declaration and subset identities during managed staging.
+
+    This does not claim to bound Python heap bytes or allocations inside
+    adapter callbacks before they return their declarations.
+    """
+    count = len(spec.writes) + len(spec.sparse) + 2 * len(coordinates)
+    if not runtime._try_reserve_planning_entries(count):
+        raise ResourceBudgetExceeded("Update declaration exceeds planning metadata budget")
+    try:
+        yield
+    finally:
+        runtime._release_planning_entries(count)
+
+
 def execute_update(runtime, handle, operator, *, sources=(), options=None,
                    successor_regions=None, stream=None):
     """Execute one ordinary destination transaction and commit on success.
@@ -100,15 +117,16 @@ def execute_update(runtime, handle, operator, *, sources=(), options=None,
             operator, tx.base_descriptor, descriptors
         )
         policy.bind_scratch(options.scratch, runtime.device_pool.alignment)
-        bound = compile_snapshot_update(spec, handle, tx.base_snapshot)
-        admission = UpdateAdmission(bound, policy, extra)
-        hint = (None if successor_regions is None else
-                SuccessorHint.for_update(bound, successor_regions))
-        report = stage_update(
-            tx, admission, kernel, stream=stream, schedule=options.schedule,
-            ready_window=options.ready_window, pipeline_depth=options.pipeline_depth,
-            scratch=options.scratch, successor_hint=hint,
-        )
+        with _planning_declaration(runtime, spec):
+            bound = compile_snapshot_update(spec, handle, tx.base_snapshot)
+            admission = UpdateAdmission(bound, policy, extra)
+            hint = (None if successor_regions is None else
+                    SuccessorHint.for_update(bound, successor_regions))
+            report = stage_update(
+                tx, admission, kernel, stream=stream, schedule=options.schedule,
+                ready_window=options.ready_window, pipeline_depth=options.pipeline_depth,
+                scratch=options.scratch, successor_hint=hint,
+            )
         commit = tx.commit()
         # Never report an already published update as an execution failure
         # solely because cleanup failed. Keep the remaining owners registered.
@@ -149,11 +167,13 @@ def stage_bound_pages(tx, spec, policy, kernel, *, sources=(), options=None, str
                     tuple(start // width for start, width in zip(region.starts, spec.target.page_shape))
                     for region in spec.writes
                 )
-            admission = UpdateAdmission(bound, policy, tuple(sources), tuple(coordinates))
-            return stage_update_pipeline(
-                tx, admission, kernel, stream=stream, schedule=options.schedule,
-                ready_window=options.ready_window, scratch=options.scratch,
-            )
+            coordinates = tuple(coordinates)
+            with _planning_declaration(tx.runtime, spec, coordinates):
+                admission = UpdateAdmission(bound, policy, tuple(sources), tuple(coordinates))
+                return stage_update_pipeline(
+                    tx, admission, kernel, stream=stream, schedule=options.schedule,
+                    ready_window=options.ready_window, scratch=options.scratch,
+                )
         except BaseException:
             tx._device_candidate_failed = True
             raise
