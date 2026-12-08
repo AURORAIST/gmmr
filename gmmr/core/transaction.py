@@ -593,14 +593,22 @@ class Transaction:
         reused_pages = 0
         packed = isinstance(self._staged_pages, PackedStagingStore)
         published_payload_bytes = 0
+        staged_keys = self._staged_pages.keys()
+        incremental = (self.descriptor == self.base_descriptor
+                       and len(self.base_segment.page_map) == self.descriptor.page_count)
 
         try:
-            check_metadata_room(self.runtime, self.descriptor.page_count + len(self._staged_pages.keys()) + 2)
+            check_metadata_room(self.runtime, (0 if incremental else self.descriptor.page_count) + len(staged_keys) + 2)
             if packed:
                 self._staged_pages.seal()
-            for page_info in PageResolver.enumerate_pages(
-                self.object_id, new_segment_id, self.descriptor
-            ):
+            if incremental:
+                from .page_resolver import PageInfo
+                from .metadata import PageKey
+                pages = (PageInfo(PageKey(self.object_id, new_segment_id, q),
+                                  self.descriptor.page_valid_region(q)) for q in staged_keys)
+            else:
+                pages = PageResolver.enumerate_pages(self.object_id, new_segment_id, self.descriptor)
+            for page_info in pages:
                 coordinate = page_info.page_key.coordinate
                 if self._staged_pages.contains(coordinate):
                     staged = (self._staged_pages.extent(coordinate) if packed
@@ -651,7 +659,11 @@ class Transaction:
                 page_entries.append((page_info.page_key, old_page_version_id))
                 reused_pages += 1
 
-            new_page_map = PageMap(tuple(page_entries))
+            if incremental:
+                new_page_map = self.base_segment.page_map.replace_existing(dict(page_entries))
+                reused_pages = len(new_page_map) - changed_pages
+            else:
+                new_page_map = PageMap(tuple(page_entries))
             new_segment = SegmentVersion(
                 segment_version_id=f"segment-version-{uuid4().hex}",
                 shape=self.descriptor.shape,
