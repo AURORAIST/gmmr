@@ -53,8 +53,8 @@ class UpdateAdmission:
     def output(self):
         return self.bound.geometry.spec.target
 
-    def iter_tiles(self):
-        """Only changed target Pages require device working sets."""
+    def iter_page_plans(self):
+        """Yield changed transitions and their existing physical page planners."""
         for transition, _ in self.bound.transitions():
             if transition.kind in ("INHERIT", "DROP"):
                 continue
@@ -64,6 +64,11 @@ class UpdateAdmission:
                 self.output,
                 _UpdateReadPolicy(self.policy, transition),
             )
+            yield transition, plan
+
+    def iter_tiles(self):
+        """Only changed target Pages require device working sets."""
+        for transition, plan in self.iter_page_plans():
             yield plan.tile(transition.coordinate)
 
     def preflight(self):
