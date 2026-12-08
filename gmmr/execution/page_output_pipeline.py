@@ -425,10 +425,12 @@ def execute_page_output_pipeline(tx, plan, kernel, *, coordinates=None, stream=N
 
                 launched = 0
                 with closing(candidate_source(drain)) as candidates:
-                    for coordinate in candidates:
-                        # Reconstruct from the same admitted plan. The internal
-                        # candidate source owns legality and exactly-once order.
-                        tile = plan.tile(coordinate)
+                    for candidate in candidates:
+                        # Internal candidate sources may pass an already bound
+                        # physical plan, avoiding duplicate dependency resolution.
+                        from .page_output_plan import PageTilePlan
+                        tile = (candidate if isinstance(candidate, PageTilePlan)
+                                else plan.tile(candidate))
                         pipeline.launch(tile, kernel)
                         launched += 1
                         if len(pipeline.pending) >= admission.depth:
