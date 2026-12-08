@@ -49,7 +49,7 @@ class TaskSpec:
     """
 
     task_id: str
-    kind: Literal["map", "reduce", "page"]
+    kind: Literal["map", "reduce", "page", "update"]
     sources: tuple[object, ...]
     operation: object
     destination: object | None = None
@@ -83,7 +83,7 @@ class TaskSpec:
                 f"adapter contract must expose exactly one operator named {operator_name!r}"
             )
         operator = matches[0]
-        if operator.kind not in ("map", "reduce"):
+        if operator.kind not in ("map", "reduce", "update"):
             raise ValueError(
                 f"VABP currently supports adapter map/reduce operators, not {operator.kind!r}"
             )
@@ -111,8 +111,8 @@ class TaskSpec:
     def __post_init__(self):
         if not isinstance(self.task_id, str) or not self.task_id:
             raise ValueError("task_id must be a non-empty string")
-        if self.kind not in ("map", "reduce", "page"):
-            raise ValueError("kind must be 'map', 'reduce' or 'page'")
+        if self.kind not in ("map", "reduce", "page", "update"):
+            raise ValueError("kind must be map, reduce, page or update")
         object.__setattr__(self, "sources", tuple(self.sources))
         if isinstance(self.after, str):
             raise TypeError("after must be a sequence of task IDs, not one string")
@@ -124,6 +124,11 @@ class TaskSpec:
         if self.kind == "reduce" and (len(self.sources) != 1 or self.destination is not None):
             raise ValueError("reduce requires one source and no destination")
 
+        if self.kind == "update" and self.destination is None:
+            raise ValueError("update task requires a destination; sources are additional operands")
+        if self.kind == "update" and self.read_mode != "after_dependencies":
+            raise ValueError("update tasks require read_mode='after_dependencies' for version-correct dynamic binding")
+
         if self.kind == "page" and (self.destination is None
                 or not isinstance(self.operation, PageTaskOperation)):
             raise ValueError("page task requires a destination and PageTaskOperation")
@@ -134,10 +139,11 @@ class TaskSpec:
                 raise ValueError("an adapter OperatorDescriptor requires its MemoryContract")
             if operator.kind != self.kind:
                 raise ValueError("TaskSpec kind must match the adapter OperatorDescriptor")
-            if operator.input_count != len(self.sources):
+            expected_inputs = len(self.sources) + (1 if self.kind == "update" else 0)
+            if operator.input_count != expected_inputs:
                 raise ValueError(
                     f"operator {operator.name!r} expects {operator.input_count} input(s), "
-                    f"got {len(self.sources)}"
+                    f"got {expected_inputs}"
                 )
             if not callable(getattr(self.adapter_contract, "describe", None)) or not callable(
                 getattr(self.adapter_contract, "operators", None)
