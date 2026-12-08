@@ -123,6 +123,7 @@ class _Flight:
     buffers: list = field(default_factory=list)
     leases: list = field(default_factory=list)
     output: object = None
+    output_buffer: object = None
     staging: object = None
     event: object = None
     scratch_scope: object = None
@@ -233,6 +234,9 @@ class _Pipeline:
         item.output = self._allocate(item, tile.output_bytes,
                                     np.dtype(self.plan.output.dtype).alignment,
                                     "page-pipeline-output")
+        # Keep the actual owner handle explicit; the Flight also owns input,
+        # workspace and optional scratch buffers in the same resource lists.
+        item.output_buffer = item.buffers[-1]
         scratch_lease = None
         if tile.workspace_bytes:
             scratch_lease = self._allocate(item, tile.workspace_bytes, 1, "page-pipeline-workspace")
@@ -303,8 +307,27 @@ class _Pipeline:
             self.plan.output.dtype, item.tile.output.shape, item.tile.output_bytes)
         # The complete physical Page is staged synchronously before the
         # pinned buffer may be recycled. No old-page read/merge.
-        self.tx._staged_pages.put(item.tile.coordinate, payload)
+        receipt = self.tx._put_staged_page(item.tile.coordinate, payload)
         del payload
+
+        if self.runtime.retain_backed_outputs:
+            # D2H completion alone is insufficient: retire the output's
+            # Compute and D2H DeviceLease events before moving its allocation.
+            output_lease = item.output
+            output_buffer = item.output_buffer
+            output_lease.close(wait=True)
+            if self.pool.has_lease(output_lease.lease_id):
+                raise RuntimeError("Pipeline output Lease retirement is unconfirmed")
+            item.leases.remove(output_lease)
+            item.output = None
+            if self.tx._retain_backed_output(
+                item.tile.coordinate, output_buffer, receipt
+            ):
+                # The manager owns the moved handle. Remove every producer
+                # reference before generic Flight cleanup can close it.
+                item.buffers.remove(output_buffer)
+            item.output_buffer = None
+
         self._release(item)
         self.pending.popleft()
 

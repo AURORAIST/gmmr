@@ -154,6 +154,34 @@ class Transaction:
             )
         return receipt
 
+    def _retain_backed_output(self, coordinate, buffer, receipt):
+        """Transfer one fenced, fully staged producer allocation to the manager.
+
+        The caller must retire every DeviceLease for the buffer before calling.
+        A false result leaves the producer as the sole owner; a true result
+        moves ownership to PageResidencyManager without allocating or copying.
+        """
+        manager = self.runtime.device_residency
+        if not self.runtime.retain_backed_outputs or manager is None:
+            return False
+        from ..device.residency import _BackedCandidateKey
+
+        coordinate = tuple(coordinate)
+        key = _BackedCandidateKey(
+            self.transaction_id, coordinate, receipt.revision
+        )
+        # Allocate transaction bookkeeping before the physical ownership move.
+        # If the move succeeds, later rollback can always find the candidate.
+        self._retained_candidate_keys[coordinate] = key
+        try:
+            retained = manager._try_retain_backed(key, buffer, receipt=receipt)
+        except BaseException:
+            self._retained_candidate_keys.pop(coordinate, None)
+            raise
+        if not retained:
+            self._retained_candidate_keys.pop(coordinate, None)
+        return retained
+
     def _read_base_page(self, coordinate):
         key = PageKey(self.object_id, self.base_segment.segment_id, tuple(coordinate))
         page_version_id = self.base_segment.page_map.get(key)

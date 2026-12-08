@@ -315,7 +315,8 @@ class PageResidencyManager:
         Caller certifies a completed, fenced full-Page staging write and no
         escaped writable views. This layer verifies physical ownership only.
         The producer handle is invalidated on success, not on rejection.
-        Adoption and staging receipts are deliberately not enabled yet.
+        The supplied receipt is retained for post-publication adoption; this
+        method still validates only physical ownership, not PageVersion semantics.
         """
         if not isinstance(key, _BackedCandidateKey) or not key.transaction_id:
             raise ValueError("a transaction candidate key is required")

@@ -146,23 +146,12 @@ class DeviceCandidate:
             # Exactly one complete physical Page. No read/merge of old bytes.
             # The ordinary packed store owns the candidate extent after put.
             receipt = tx._put_staged_page(self._coordinate, payload)
-            if tx.runtime.retain_backed_outputs:
-                from .residency import _BackedCandidateKey
-
-                key = _BackedCandidateKey(
-                    tx.transaction_id, self._coordinate, receipt.revision
-                )
-                if tx.runtime.device_residency._try_retain_backed(
-                    key, self._buffer, receipt=receipt
-                ):
-                    # The manager now owns a new handle to the same allocation.
-                    # The producer handle is invalidated by the move.
-                    self._buffer = None
-                    tx._retained_candidate_keys[self._coordinate] = key
-                    if tx._device_candidate is self:
-                        tx._device_candidate = None
-                else:
-                    self.discard()
+            if tx._retain_backed_output(self._coordinate, self._buffer, receipt):
+                # The manager now owns a new handle to the same allocation.
+                # The producer handle is invalidated by the move.
+                self._buffer = None
+                if tx._device_candidate is self:
+                    tx._device_candidate = None
             else:
                 self.discard()
         except BaseException as error:
