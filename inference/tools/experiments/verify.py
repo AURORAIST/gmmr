@@ -7,7 +7,9 @@ The checks assert the invariants this runtime actually guarantees:
 * an evicted session restores memory and KV, and its next delta turn matches a
   control session that was never evicted;
 * memory-only replay equals a stateless full-history run;
-* commit/publish succeeds and leaves memory readable.
+* commit/publish succeeds and leaves memory readable;
+* a KV skip marker written before a worker restart still downgrades the
+  restored session to memory-only after that restart.
 
 Exact equality against a *stateless* run is not asserted for KV sessions:
 reusing KV changes attention batch shapes, so greedy sampling can flip a
@@ -15,6 +17,7 @@ near-tie token without a bug.
 
 Usage:
     PYTHONPATH=$PWD python -m tools.experiments.verify --context 2048
+    PYTHONPATH=$PWD python -m tools.experiments.verify --no-lazy-prepare
 """
 
 import argparse
@@ -159,11 +162,7 @@ def check_memory_only(client, context):
     client.release(session, lease)
 
 
-def check_commit(client, context):
-    session = "verify-commit"
-    prompt = token_ids(context, 41)
-    lease, _, first = _first_turn(client, session, prompt, retain_kv=False)
-    history = prompt + first
+def _commit(client, session, lease, history):
     transaction = uuid.uuid4().hex
     for name, call in (
         ("begin", lambda: client.begin(session, lease, transaction)),
@@ -173,6 +172,14 @@ def check_commit(client, context):
         status, body = call()
         if status != 200:
             raise AssertionError(f"{name} failed: {status} {body}")
+
+
+def check_commit(client, context):
+    session = "verify-commit"
+    prompt = token_ids(context, 41)
+    lease, _, first = _first_turn(client, session, prompt, retain_kv=False)
+    history = prompt + first
+    _commit(client, session, lease, history)
     status, body = client.control("status", session, lease=lease)
     if status != 200 or not body.get("has_memory"):
         raise AssertionError(f"published memory is not readable: {status} {body}")
@@ -181,6 +188,65 @@ def check_commit(client, context):
     if len(continued) != NEW_TOKENS:
         raise AssertionError(f"post-commit turn returned {len(continued)} tokens")
     client.release(session, lease)
+
+
+def check_restart(server, context):
+    """A pre-restart KV skip still degrades the restored session.
+
+    The in-process skip set dies with the worker, so only the on-disk marker can
+    stop a restarted worker from expecting a KV prefix whose copy was discarded.
+    A one-token hard cap makes the eviction skip KV deterministically; the cap is
+    read per eviction, so the restarted process must carry it. Then a second
+    restart proves the marker, not the in-process set, drives the restore.
+    """
+    client = Client(server.port)
+    session = "verify-restart"
+    prompt = token_ids(context, 51)
+    tail = token_ids(64, 52)
+
+    server.env["MEMT_KV_RETAIN_MAX_TOKENS"] = "1"
+    server.restart()
+    client = Client(server.port)
+    lease, created, first = _first_turn(client, session, prompt)
+    if created.get("restored"):
+        raise AssertionError(f"unexpected restore before eviction: {created}")
+    history = prompt + first
+    client.release(session, lease)
+    status, body = client.evict(session)
+    if status != 200:
+        raise AssertionError(f"evict failed: {status} {body}")
+    root = server.state_dir.resolve()
+    snapshot = root / f"{session}.safetensors"
+    marker = root / "kv" / "rank-0" / f"{session}.dropped"
+    # An explicit evict writes its memory snapshot synchronously, so both the
+    # snapshot and the marker must already be durable here.
+    if not snapshot.is_file():
+        raise AssertionError("evicted memory snapshot was not written")
+    if not marker.is_file():
+        raise AssertionError("KV skip marker was not written for the eviction")
+
+    # The restart is what makes this check meaningful: an empty in-process set
+    # must fall back to the sidecar instead of expecting a prefix.
+    server.restart()
+    client = Client(server.port)
+    lease, created = _open(client, session)
+    if not created.get("restored") or not created.get("degraded"):
+        raise AssertionError(f"KV skip did not survive restart: {created}")
+    if created.get("retain_kv") or created.get("restored_kv"):
+        raise AssertionError(f"degraded session still expects KV: {created}")
+    if marker.is_file():
+        raise AssertionError("KV skip marker was not consumed by the restore")
+    if (root / "kv" / "rank-0" / f"{session}.kv").is_file():
+        raise AssertionError("a dropped KV copy is still on disk")
+    status, body = client.status(session)
+    if status != 200 or body.get("has_memory"):
+        raise AssertionError(f"unexpected memory state: {status} {body}")
+    # No published memory here, so the client replays the acknowledged prefix.
+    continued, _ = _tokens(client, session, lease, history + tail)
+    client.release(session, lease)
+    reference = _reference(client, history + tail)
+    if continued != reference:
+        raise AssertionError(f"degraded replay {continued} != stateless {reference}")
 
 
 CHECKS = (
@@ -196,22 +262,32 @@ def main(argv=None):
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--context", type=int, default=2048)
     parser.add_argument("--mem-fraction-static", type=float, default=0.45)
+    parser.add_argument(
+        "--lazy-prepare",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Register a query on its first forward (default). "
+        "--no-lazy-prepare exercises the explicit prepare/fence fallback.",
+    )
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args(argv)
 
+    extra_args = [
+        "--random-seed",
+        "42",
+        "--max-prefill-tokens",
+        "32768",
+        "--mem-fraction-static",
+        str(args.mem_fraction_static),
+    ]
+    if not args.lazy_prepare:
+        extra_args.append("--no-lazy-prepare")
     server = Server(
         model=args.model,
         capacity=4,
         commits=2,
         env={"MEMT_SNAPSHOT_RETENTION": "0", "MEMT_KV_RETAIN_MAX_TOKENS": "0"},
-        extra_args=[
-            "--random-seed",
-            "42",
-            "--max-prefill-tokens",
-            "32768",
-            "--mem-fraction-static",
-            str(args.mem_fraction_static),
-        ],
+        extra_args=extra_args,
     )
     failures = 0
     try:
@@ -226,6 +302,14 @@ def main(argv=None):
                 print(f"FAIL {name}: {error}")
             else:
                 print(f"PASS {name}")
+        # Runs last: it restarts the server twice and changes the KV cap.
+        try:
+            check_restart(server, args.context)
+        except AssertionError as error:
+            failures += 1
+            print(f"FAIL restart recovery: {error}")
+        else:
+            print("PASS restart recovery")
     finally:
         server.stop()
         if not args.keep:

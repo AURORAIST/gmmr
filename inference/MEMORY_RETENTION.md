@@ -205,6 +205,10 @@ reusing KV, not of the delta protocol.
   `fixed` plus a cap for A/B comparison.
 - Tests: `tests/test_continuation.py` and `tests/test_session_kv.py` cover the
   digest, sidecar, restart marker, placement and cap paths.
+  `tools/experiments/verify.py` exercises them end to end against a live
+  server, including a real worker restart (the KV skip marker must survive in
+  `<state>/kv/rank-<r>/<session>.dropped` and downgrade the restored session)
+  and the `--no-lazy-prepare` fallback.
 
 ## 8. Reproduce
 
@@ -226,8 +230,12 @@ PYTHONPATH=$PWD python -m tools.experiments.p1_pressure \
   --arms memory,adaptive --contexts 8192,24576 --loads 8 --capacity 8 \
   --commits 2 --steps 5 --commit --kv-retain-max-tokens 0
 
-# end-to-end contract checks: delta, KV restore, memory-only, commit/publish
+# end-to-end contract checks: delta, KV restore, memory-only, commit/publish,
+# KV-skip marker across a worker restart
 PYTHONPATH=$PWD python -m tools.experiments.verify --context 2048
+
+# same contract on the explicit prepare/fence fallback path
+PYTHONPATH=$PWD python -m tools.experiments.verify --context 2048 --no-lazy-prepare
 ```
 
 ## 9. Known limits

@@ -59,6 +59,22 @@ protocol instead. `--commits` bounds concurrent commit forwards: a 24k prompt
 committed by many sessions at once can exhaust the KV pool even when the
 transaction slots are available.
 
+## Correctness checks
+
+`verify` drives a live server through the retention contract and asserts exact
+equality where the runtime guarantees it:
+
+```bash
+python -m tools.experiments.verify --context 2048
+python -m tools.experiments.verify --context 2048 --no-lazy-prepare
+```
+
+The second command exercises the explicit prepare/fence fallback
+(`MEMT_LAZY_PREPARE=0`). The last check restarts the server twice: a KV skip
+marker must survive in `<state>/kv/rank-<r>/<session>.dropped` and downgrade the
+restored session to a memory-only replay, because the in-process skip set does
+not survive the restart.
+
 Run the matrix from `inference/`:
 
 ```bash
