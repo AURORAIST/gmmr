@@ -141,10 +141,12 @@ class VABPExecutor:
                 prior_writers.add(destination_id)
 
     def _build_operation(self, task, source_snapshots):
-        operation = task.build_operation()
         descriptor = task.operator_descriptor
-        if descriptor is None or descriptor.kind == "update":
-            return descriptor if descriptor is not None else operation
+        if descriptor is not None and descriptor.kind == "update":
+            return descriptor
+        operation = task.build_operation()
+        if descriptor is None:
+            return operation
 
         if not callable(getattr(descriptor.decomposition, "tile_shape", None)) or not callable(
             getattr(descriptor.decomposition, "dependencies", None)
