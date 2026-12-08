@@ -182,10 +182,14 @@ class PageOutputPlan:
         window = host_window(runtime)
         if 4 * output_bytes + min(64 << 10, window // 4) > window:
             raise StreamingPlanError("Candidate Page exceeds R2a Host window")
-        return PageTilePlan(
+        tile = PageTilePlan(
             coordinate, output, reads, tuple(pages), tuple(fragments),
             input_bytes, output_bytes, workspace, minimum,
         )
+        validator = getattr(self.policy, 'validate_tile', None)
+        if validator is not None:
+            validator(tile)
+        return tile
 
     def iter_tiles(self):
         axes = self.output.layout.axis_order
