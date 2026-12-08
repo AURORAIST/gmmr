@@ -485,7 +485,6 @@ class GarbageCollectionDurabilityTests(DurabilityTestCase):
             transaction.overwrite(np.full((4, 4), 6.0, dtype=np.float32))
             transaction.commit()
 
-        crash = runtime._storage_config.fault_hook
         # Install a one-shot crash only after setup commits have completed.
         fault = CrashOnce()
         runtime._durability.config = StorageConfig(
