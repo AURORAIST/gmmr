@@ -121,12 +121,21 @@ The official family is large; the smallest is `MemT-1.0-Nano` (Qwen3.6-35B-A3B,
 36B total, 3B active, 451M memory parameters, 10M state). Flash (288B) and Pro
 (554B) are out of scope for a single node.
 
-| GPU budget | Nano configuration | notes |
+| GPU budget | Nano (36B, BF16 ~72 GB) | notes |
 | --- | --- | --- |
-| 1 x 80 GB | BF16 if context and KV fit, else FP8 | start with `--mem-fraction-static 0.85` |
-| 2 x 48 GB / 2 x 80 GB | BF16 with `--tp 2` | preferred for the paper runs |
-| 1 x 48 GB | FP8, short contexts | KV pool is the constraint |
-| 1 x 24 GB | INT4/FP8 is not reliable for 36B | mechanism runs on the adapted 0.5B/0.8B shells |
+| 2 x 80 GB | BF16 with `--tp 2` | preferred for the paper runs |
+| 1 x 80 GB | BF16 is tight (72 GB weights + KV) | short context, few sessions |
+| 2 x 48 GB | BF16 with `--tp 2`, tight | short context |
+| 1 x 48 GB or less | does not fit | mechanism runs on the adapted 0.5B/0.8B shells |
+
+Weight quantization is **not available** in the MemT runtime today:
+`memt_sglang/validation.py` requires `quantization=None`,
+`docs/INTEGRATION_CONSTRAINTS.md` says "no quantization", and the native
+profiles require unquantized BF16 weights. The memory manager reduces
+per-session state (KV), not weight memory, so it cannot make a 36B BF16
+checkpoint fit a 32 GB card. KV-side reductions that do apply:
+`--kv-cache-dtype fp8_e4m3`, `--context-length`, `--max-total-tokens`,
+`--mem-fraction-static`, `--max-running-requests`.
 
 Download:
 
@@ -135,17 +144,11 @@ export HF_HUB_ENABLE_HF_TRANSFER=1
 huggingface-cli download MemTensor/MemT-1.0-Nano --local-dir /models/MemT-1.0-Nano
 ```
 
-Check the model card license before redistributing weights. To cut memory:
-`--tp N`, `--quantization fp8` (or a pre-quantized checkpoint),
-`--kv-cache-dtype fp8_e5m2`, `--mem-fraction-static`, `--context-length`,
-`--max-total-tokens`; `--disable-cuda-graph` only as a last resort (it changes
-the latency baseline).
-
-Quantization is only acceptable if the memory path still works: run one fixed
-prompt in BF16 and in the reduced configuration, compare outputs, then run
-`verify`. If the custom memory kernels do not support the quantized path, keep
-the backbone reduced and the memory block in BF16 if the loader allows it;
-otherwise fall back to BF16 with TP.
+Check the model card license before redistributing weights. To cut memory, only
+the KV side is open today (see the table above). A quantized backbone with a
+BF16 memory block would be a runtime feature: `validation.py` currently rejects
+it, and the memory kernels would have to be shown to work with reduced
+precision. Do not attempt it as a configuration change.
 
 ## Handoff checklist
 

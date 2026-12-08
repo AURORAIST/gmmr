@@ -116,6 +116,8 @@ minus what the policy actually keeps resident.
 ## Dependencies
 
 - Official or trained MemT weights on a >=7B backbone and a multi-GPU server.
+  The smallest official model is 36B BF16 (~72 GB of weights); weight
+  quantization is not supported by the runtime, so a 32 GB card cannot host it.
 - Real agent traces (TraceLab coding trace is already wired into E8).
 - LMCache / Mooncake / APC baselines on the same hardware.
 
