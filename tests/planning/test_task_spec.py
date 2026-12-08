@@ -258,24 +258,28 @@ class FromAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one operator"):
             TaskSpec.from_adapter("t", contract, "op", (self._source(),))
 
-    def test_update_kind_rejected(self):
-        # OperatorDescriptor only supports "map"/"reduce"/"update";
-        # from_adapter explicitly rejects "update".
-        desc = _descriptor_mock(kind="reduce")
+    def test_update_kind_requires_explicit_dynamic_binding(self):
+        desc = _descriptor_mock(kind="update", input_count=1)
+        contract = _contract_mock([desc])
+        destination = self._source()
+        with self.assertRaisesRegex(ValueError, "after_dependencies"):
+            TaskSpec.from_adapter("u", contract, "op", (), destination=destination)
+        task = TaskSpec.from_adapter(
+            "u", contract, "op", (), destination=destination,
+            read_mode="after_dependencies",
+        )
+        self.assertEqual(task.kind, "update")
+        self.assertEqual(task.sources, ())
+        self.assertIs(task.destination, destination)
 
-        class _UpdateContract:
-            def describe(self):
-                pass
-
-            def operators(self):
-                # Fake out kind check by returning a mock with kind="update"
-                op = MagicMock(spec=OperatorDescriptor)
-                op.name = "op"
-                op.kind = "update"
-                return [op]
-
-        with self.assertRaisesRegex(ValueError, "not {!r}".format("update") or "update"):
-            TaskSpec.from_adapter("t", _UpdateContract(), "op", (self._source(),))
+    def test_update_input_count_includes_destination_base(self):
+        desc = _descriptor_mock(kind="update", input_count=2)
+        contract = _contract_mock([desc])
+        with self.assertRaisesRegex(ValueError, "expects 2 input"):
+            TaskSpec.from_adapter(
+                "u", contract, "op", (), destination=self._source(),
+                read_mode="after_dependencies",
+            )
 
     def test_valid_from_adapter(self):
         desc = _descriptor_mock()
