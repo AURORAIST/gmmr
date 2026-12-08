@@ -107,3 +107,52 @@ def test_element_partition(old_shape, new_shape):
         assert not seen & union
         seen |= union
     assert seen == cells(Region.full(new_shape))
+
+
+def test_snapshot_binding_and_stale_transaction():
+    import numpy as np
+    from gmmr import Runtime
+    from gmmr.planning.update_compiler import compile_snapshot_update
+
+    d = descriptor((4, 4))
+    with Runtime() as rt:
+        h = rt.create_matrix(d, np.zeros(d.shape, dtype=np.float32))
+        with h.snapshot() as snap:
+            p = compile_snapshot_update(
+                UpdateSpec(d, sparse=((0, 0),)), h, snap)
+            before = list(p.transitions())
+            assert before[0][1] == (((0, 0), h._resolve_page_version((0, 0), snap).page_version_id),)
+            tx = h.begin_transaction()
+            try:
+                p.validate_transaction(tx)
+                tx.write(Region((0, 0), (1, 1)), np.ones((1, 1), dtype=np.float32))
+                tx.commit()
+            finally:
+                if not tx._closed:
+                    tx.rollback()
+            assert list(p.transitions()) == before
+            tx = h.begin_transaction()
+            try:
+                with pytest.raises(ValueError, match="base"):
+                    p.validate_transaction(tx)
+            finally:
+                tx.rollback()
+        with pytest.raises(ValueError, match="closed"):
+            list(p.transitions())
+
+
+def test_snapshot_cross_object_and_runtime_rejected():
+    import numpy as np
+    from gmmr import Runtime
+    from gmmr.errors import SnapshotObjectMismatch
+    from gmmr.planning.update_compiler import compile_snapshot_update
+
+    d = descriptor((2, 2))
+    with Runtime() as rt, Runtime() as other:
+        a = rt.create_matrix(d, np.zeros(d.shape, dtype=np.float32))
+        b = rt.create_matrix(d, np.zeros(d.shape, dtype=np.float32))
+        c = other.create_matrix(d, np.zeros(d.shape, dtype=np.float32))
+        with a.snapshot() as snap:
+            for h in (b, c):
+                with pytest.raises(SnapshotObjectMismatch):
+                    compile_snapshot_update(UpdateSpec(d), h, snap)
