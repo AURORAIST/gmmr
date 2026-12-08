@@ -203,6 +203,7 @@ class Runtime:
         )
         self.snapshot_manager = SnapshotManager(self.runtime_id)
         self._metadata_lock = RLock()
+        self._planning_metadata_entries = 0
         self._scan_directions: dict = {}
         self._closed = False
         self._gc_run_count = 0
@@ -533,9 +534,28 @@ class Runtime:
             + self.manifest_store.manifest_count()
             + len(self.manifest_store.all_segments())
             + self.object_store.count()
+            + self._planning_metadata_entries
             + (self.device_residency._candidate_metadata_count
                if self.device_residency is not None else 0)
         )
+
+    def _try_reserve_planning_entries(self, count):
+        """Reserve transient planner identities without triggering GC."""
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid planning metadata count")
+        with self._metadata_lock:
+            self._ensure_open()
+            if (self.budget is not None
+                    and self._metadata_entry_count() + count > self.budget.cached_metadata_entries):
+                return False
+            self._planning_metadata_entries += count
+            return True
+
+    def _release_planning_entries(self, count):
+        with self._metadata_lock:
+            if type(count) is not int or not 0 <= count <= self._planning_metadata_entries:
+                raise RuntimeError("planning metadata reservation mismatch")
+            self._planning_metadata_entries -= count
 
     def _check_metadata_room(self, requested):
         if self.budget is not None:
