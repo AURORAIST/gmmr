@@ -418,7 +418,9 @@ class Runtime:
         return {
             "enabled": True,
             "healthy": not self._durability.crashed,
-            "error": self._durability_error,
+            "error": (self._durability_error or
+                      ("durable storage is marked crashed; reopen before writes"
+                       if self._durability.crashed else None)),
             "journal_bytes": self._durability.journal_bytes,
             "last_sequence": self._durability.last_seq,
         }
