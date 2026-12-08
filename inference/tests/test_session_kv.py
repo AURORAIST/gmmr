@@ -9,17 +9,30 @@ from pathlib import Path
 from unittest import mock
 
 import torch
-
-from memt_sglang.runtime.config import kv_sync, prefetch_sessions
-from memt_sglang.runtime.session_kv import capture, kv_path, restore, swap_out
-from memt_sglang.runtime.snapshots import defer_write, staged, wait_snapshot
-
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.session.streaming_session import (
     SessionSlot,
     StreamingSession,
     _VirtualNode,
+)
+
+from memt_sglang.runtime.config import (
+    host_kv_sessions,
+    kv_sync,
+)
+from memt_sglang.runtime.session_kv import (
+    capture,
+    dropped,
+    forget_dropped,
+    kv_path,
+    restore,
+    swap_out,
+)
+from memt_sglang.runtime.snapshots import (
+    defer_kv_write,
+    staged,
+    wait_kv_write,
 )
 
 IDENTITY = "identity-test"
@@ -158,8 +171,13 @@ class RoundTripTest(unittest.TestCase):
         self._temporary = tempfile.TemporaryDirectory()
         self.directory = Path(self._temporary.name)
         self.key = "session-1.safetensors"
+        # These tests exercise the capture/round-trip mechanics, not the online
+        # cost decision, so pin the fixed policy for determinism.
+        self._policy = mock.patch.dict(os.environ, {"MEMT_KV_POLICY": "fixed"})
+        self._policy.start()
 
     def tearDown(self):
+        self._policy.stop()
         self._temporary.cleanup()
 
     def swap(self, scheduler, session, **options):
@@ -207,6 +225,34 @@ class RoundTripTest(unittest.TestCase):
                 kvcache.values[1][index][0, 0].item(), float(position + 1)
             )
 
+    def test_eviction_appends_only_new_rows_to_the_host_copy(self):
+        cache, kvcache, scheduler = build()
+        slot = occupy(cache, kvcache, "s", [7, 3, 9], committed=3)
+        self.swap(scheduler, "s", wait=True)
+        first = staged(self.key)["kv"]
+        self.assertEqual(first[0], 3)
+
+        # The session grew in place (a resident turn appended 2 tokens).
+        slot.kv_committed_len = 5
+        slot.kv.kv_allocated_len = 5
+        cache.req_to_token_pool.req_to_token[slot.req_pool_idx, 3:5] = torch.tensor(
+            [11, 13], dtype=torch.int32
+        )
+        for layer in range(len(kvcache.keys)):
+            kvcache.keys[layer][11].fill_(4.0)
+            kvcache.keys[layer][13].fill_(5.0)
+            kvcache.values[layer][11].fill_(4.0)
+            kvcache.values[layer][13].fill_(5.0)
+        self.swap(scheduler, "s", wait=True)
+
+        length, layers = staged(self.key)["kv"]
+        self.assertEqual(length, 5)
+        self.assertEqual(layers["k.0"].shape[0], 5)
+        self.assertEqual(
+            [float(layers["k.0"][i][0, 0]) for i in range(5)],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+        )
+
     def test_restore_is_a_miss_when_the_kv_pool_is_exhausted(self):
         cache, kvcache, scheduler = build()
         occupy(cache, kvcache, "s", [7, 3, 9, 11], committed=4)
@@ -242,8 +288,28 @@ class RoundTripTest(unittest.TestCase):
         # Otherwise the next restore would pair this KV with newer memory.
         self.assertFalse(path.exists())
 
+    def test_cap_persists_memory_only_and_drops_the_old_copy(self):
+        cache, kvcache, scheduler = build()
+        occupy(cache, kvcache, "s", [7, 3, 9], committed=3)
+        self.swap(scheduler, "s", wait=True)
+        path = kv_path(self.directory, "s", 0)
+        self.assertTrue(path.is_file())
+
+        with mock.patch.dict(os.environ, {"MEMT_KV_RETAIN_MAX_TOKENS": "2"}):
+            self.assertIsNone(self.swap(scheduler, "s", wait=True))
+            self.assertTrue(dropped("s"))
+
+        # Above the cap the copy must not survive to pair with newer memory.
+        self.assertFalse(path.exists())
+        self.assertNotIn("kv", staged(self.key) or {})
+        # A later non-cap eviction clears the marker, so only the restore that
+        # follows the cap skip degrades to memory-only.
+        self.swap(scheduler, "s", wait=True)
+        self.assertFalse(dropped("s"))
+        forget_dropped("s")
+
     def test_prefetch_serves_a_restore_after_the_file_is_gone(self):
-        if prefetch_sessions() <= 0:
+        if host_kv_sessions() <= 0:
             self.skipTest("host staging is disabled")
         cache, kvcache, scheduler = build()
         occupy(cache, kvcache, "s", [7, 3], committed=2)
@@ -272,19 +338,19 @@ class RoundTripTest(unittest.TestCase):
         # the capture: release the rows only after the copy, as an eviction does.
         done.wait()
         cache.release_session("s")
-        wait_snapshot(self.key)
+        wait_kv_write(self.key)
 
         self.assertTrue(kv_path(self.directory, "s", 0).is_file())
 
     def test_deferred_write_is_staged_before_the_call_returns(self):
-        if prefetch_sessions() <= 0:
+        if host_kv_sessions() <= 0:
             self.skipTest("host staging is disabled")
         cache, kvcache, scheduler = build()
         occupy(cache, kvcache, "s", [7, 3], committed=2)
         # Hold the single writer thread so the deferred job cannot start; the
-        # same key puts this gate ahead of the KV write in the queue.
+        # KV write has its own key (memory writes never wait behind it).
         gate = threading.Event()
-        defer_write(self.key, gate.wait)
+        defer_kv_write(self.key, gate.wait)
         try:
             self.assertIsNotNone(self.swap(scheduler, "s"))
             # The device-to-host capture runs on the scheduler thread; only the
@@ -293,8 +359,36 @@ class RoundTripTest(unittest.TestCase):
             self.assertFalse(kv_path(self.directory, "s", 0).is_file())
         finally:
             gate.set()
-        wait_snapshot(self.key)
+        wait_kv_write(self.key)
 
+        self.assertTrue(kv_path(self.directory, "s", 0).is_file())
+
+    def test_dropped_marker_survives_process_restart(self):
+        cache, kvcache, scheduler = build()
+        occupy(cache, kvcache, "s", [7, 3, 9], committed=3)
+        with mock.patch.dict(os.environ, {"MEMT_KV_RETAIN_MAX_TOKENS": "2"}):
+            self.assertIsNone(self.swap(scheduler, "s", wait=True))
+
+        # The in-process set is what a restarted worker loses; the sidecar must
+        # still report the skip so the restore degrades instead of expecting KV.
+        from memt_sglang.runtime import session_kv as session_kv_module
+
+        session_kv_module._DROPPED.clear()
+        self.assertTrue(dropped("s", self.directory, 0))
+        forget_dropped("s", self.directory, 0)
+        self.assertFalse(dropped("s", self.directory, 0))
+
+    def test_capture_clears_a_previous_drop_marker(self):
+        cache, kvcache, scheduler = build()
+        occupy(cache, kvcache, "s", [7, 3, 9], committed=3)
+        with mock.patch.dict(os.environ, {"MEMT_KV_RETAIN_MAX_TOKENS": "2"}):
+            self.swap(scheduler, "s", wait=True)
+        self.assertTrue(dropped("s", self.directory, 0))
+
+        # A later eviction below the cap captures, which supersedes the skip.
+        self.swap(scheduler, "s", wait=True)
+        self.assertFalse(dropped("s"))
+        self.assertFalse(dropped("s", self.directory, 0))
         self.assertTrue(kv_path(self.directory, "s", 0).is_file())
 
     def test_restore_never_overwrites_a_live_slot(self):

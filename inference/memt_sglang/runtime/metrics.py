@@ -35,6 +35,19 @@ def observe(name, value):
             samples.append(float(value))
 
 
+def mean(name):
+    """Mean of the retained samples for ``name``, or ``None`` when unseen.
+
+    The online KV policy reads this to compare measured per-token costs without
+    waiting for a metrics scrape, so it must never raise on a cold registry.
+    """
+    with _LOCK:
+        samples = _SAMPLES.get(name)
+        if not samples:
+            return None
+        return sum(samples) / len(samples)
+
+
 class timer:
     """Context manager that records one sample in milliseconds."""
 

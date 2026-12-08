@@ -103,6 +103,9 @@ def validate_payload(
         raise ValueError("stream must be a boolean")
     if payload.get("stream") and request.operation != "query":
         raise ValueError("Only queries support streaming")
+    append = payload.get("memt_append")
+    if append is not None:
+        validate_append(append, request)
     session_params = payload.get("session_params")
     if session_params is not None and (
         request.operation != "query" or session_params != {"id": request.session}
@@ -120,3 +123,29 @@ def validate_boolean(value, name):
     if type(value) is not bool:
         raise ValueError(f"{name} must be a boolean")
     return value
+
+
+def validate_append(append, request):
+    """Validate the delta-append proof for a query.
+
+    ``context_len``/``prefix_hash`` describe the prefix both sides already
+    acknowledged. The service compares them against its own copy, so this only
+    checks shape: a malformed proof is a client error, not a cache miss.
+    """
+    from .continuation import APPEND_KEYS, DIGEST_HEX_LENGTH
+
+    if request.operation != "query":
+        raise ValueError("memt_append is only valid on a query")
+    if not isinstance(append, dict) or set(append) != APPEND_KEYS:
+        raise ValueError("memt_append requires context_len and prefix_hash")
+    length = append["context_len"]
+    if type(length) is not int or not 0 <= length <= 1 << 30:
+        raise ValueError("memt_append.context_len must be a bounded integer")
+    prefix_hash = append["prefix_hash"]
+    if (
+        not isinstance(prefix_hash, str)
+        or len(prefix_hash) != DIGEST_HEX_LENGTH
+        or any(character not in "0123456789abcdef" for character in prefix_hash)
+    ):
+        raise ValueError("memt_append.prefix_hash must be lowercase hex")
+    return append

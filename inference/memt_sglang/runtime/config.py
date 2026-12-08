@@ -36,6 +36,33 @@ EVICTION_QUEUE_DEPTH = 64
 # the disk round trip. 0 disables prefetch. The window is a count rather than a
 # byte budget because one session's state is fixed by the model geometry.
 PREFETCH_SESSIONS = 2
+# Host-resident KV is the restore tier under capacity pressure: a resident
+# session bound is a hard device limit, but the host bytes are not. Keep enough
+# sessions to cover the working set, bounded by both a count and a byte budget.
+HOST_KV_SESSIONS = 64
+HOST_KV_BYTES = 8 << 30
+# Longest committed KV prefix an eviction keeps. A longer session is persisted
+# as memory only: its host copy scales with context, so capturing it costs more
+# than re-reading the prefix from memory on the next restore. 0 keeps KV for
+# every retained session under the ``fixed`` policy and enables the online cost
+# model under ``cost``.
+KV_RETAIN_MAX_TOKENS = 0
+# KV retention decision. ``fixed`` always captures (subject to the token cap);
+# ``cost`` captures only when the expected saved recompute exceeds the capture
+# and restore cost of the swap. ``cost`` is the default because the same token
+# count can be cheap in one deployment and pathological in another.
+KV_POLICY = "cost"
+# Expected reuse horizon for a just-evicted session. A session touched within
+# this window is assumed likely to return, so its probability decays as
+# exp(-idle / horizon). Deployments with longer think gaps raise it.
+KV_REUSE_HORIZON_MS = 1000.0
+# Safety margin on the cost comparison; >1 keeps a session only when the
+# predicted saving is clearly larger, which damps metric noise.
+KV_COST_MARGIN = 1.0
+# Restore-cost tolerance. A restore measured faster than this multiple of the
+# recompute it replaces is treated as cheaper even if the per-token sample is
+# noisy; a swap only loses when restoring is clearly worse than replaying.
+KV_RESTORE_VETO = 2.0
 # Largest single SSE event accepted from the native stream.
 MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024
 
@@ -86,6 +113,48 @@ def prefetch_sessions():
     return value
 
 
+def host_kv_sessions():
+    """How many evicted KV copies stay in host memory (the fast restore tier)."""
+    raw = os.environ.get("MEMT_HOST_KV_SESSIONS", HOST_KV_SESSIONS)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("MEMT_HOST_KV_SESSIONS must be an integer") from None
+    if value < 0:
+        raise ValueError("MEMT_HOST_KV_SESSIONS must not be negative")
+    return value
+
+
+def host_kv_bytes():
+    """Byte budget for host-resident KV copies; 0 disables the byte bound."""
+    raw = os.environ.get("MEMT_HOST_KV_BYTES", HOST_KV_BYTES)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("MEMT_HOST_KV_BYTES must be an integer") from None
+    if value < 0:
+        raise ValueError("MEMT_HOST_KV_BYTES must not be negative")
+    return value
+
+
+def kv_retain_max_tokens():
+    """Committed KV length above which an eviction keeps memory only.
+
+    ``0`` disables the cap, so every retained-KV session is captured. A
+    positive value bounds the host copy and the restore cost by context: long
+    sessions come back from their memory snapshot alone, which is what the
+    capacity-eviction path should prefer once the device rows are gone anyway.
+    """
+    raw = os.environ.get("MEMT_KV_RETAIN_MAX_TOKENS", KV_RETAIN_MAX_TOKENS)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("MEMT_KV_RETAIN_MAX_TOKENS must be an integer") from None
+    if value < 0:
+        raise ValueError("MEMT_KV_RETAIN_MAX_TOKENS must not be negative")
+    return value
+
+
 def kv_sync():
     """Run the session KV disk write inline instead of on the writer thread.
 
@@ -98,6 +167,58 @@ def kv_sync():
     """
     raw = os.environ.get("MEMT_KV_SYNC", "0").strip().lower()
     return raw not in ("", "0", "false", "no", "off")
+
+
+def kv_policy():
+    """KV retention decision: ``"cost"`` (online model) or ``"fixed"`` (cap)."""
+    value = os.environ.get("MEMT_KV_POLICY", KV_POLICY).strip().lower()
+    if value not in ("cost", "fixed"):
+        raise ValueError("MEMT_KV_POLICY must be cost or fixed")
+    return value
+
+
+def lazy_prepare():
+    """Register a query at its first forward instead of a prepare control call.
+
+    The rid already names the session and operation, so the per-turn prepare
+    round trip is redundant and stays off the steady-state path by default.
+    ``MEMT_LAZY_PREPARE=0`` restores the explicit prepare/fence path for an A/B
+    comparison or as a fallback if a deployment needs it.
+    """
+    raw = os.environ.get("MEMT_LAZY_PREPARE", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def kv_reuse_horizon_ms():
+    """Time constant of the expected-return probability, in milliseconds."""
+    raw = os.environ.get("MEMT_KV_REUSE_HORIZON_MS", KV_REUSE_HORIZON_MS)
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("MEMT_KV_REUSE_HORIZON_MS must be finite and positive")
+    return value
+
+
+def kv_cost_margin():
+    """Multiplier on the capture cost; >1 requires a clearly larger saving."""
+    raw = os.environ.get("MEMT_KV_COST_MARGIN", KV_COST_MARGIN)
+    value = float(raw)
+    if not math.isfinite(value) or value < 1:
+        raise ValueError("MEMT_KV_COST_MARGIN must be finite and at least 1")
+    return value
+
+
+def kv_restore_veto():
+    """Restore is still cheaper than replay up to this multiple of its cost."""
+    raw = os.environ.get("MEMT_KV_RESTORE_VETO", KV_RESTORE_VETO)
+    value = float(raw)
+    if not math.isfinite(value) or value < 1:
+        raise ValueError("MEMT_KV_RESTORE_VETO must be finite and at least 1")
+    return value
+
+
+def state_directory():
+    """Shared snapshot directory, or ``None`` when the server has no storage."""
+    return os.environ.get("MEMT_STATE_DIRECTORY")
 
 
 def eviction_policy():
@@ -117,9 +238,13 @@ class RuntimeConfig:
     def __post_init__(self):
         for field in fields(self):
             value = getattr(self, field.name)
-            if type(value) is not int or value < 1:
+            # ``max_sessions_per_rank=0`` is the auto-sizing sentinel: the rank
+            # resolves it from the KV budget at pool allocation.
+            floor = 0 if field.name == "max_sessions_per_rank" else 1
+            if type(value) is not int or value < floor:
                 raise ValueError(
-                    f"memt_runtime.{field.name} must be a positive integer"
+                    f"memt_runtime.{field.name} must be a "
+                    f"{'non-negative' if floor == 0 else 'positive'} integer"
                 )
 
     @classmethod

@@ -57,6 +57,7 @@ class Server:
         port=None,
         state_dir=None,
         capacity=2,
+        commits=2,
         backend="file",
         env=None,
         extra_args=None,
@@ -68,6 +69,7 @@ class Server:
         self.port = port or free_port()
         self.state_dir = Path(state_dir or (EXP_DIR / "runs" / f"server-{uuid.uuid4().hex[:8]}"))
         self.capacity = capacity
+        self.commits = commits
         self.backend = backend
         self.env = dict(env or {})
         self.extra_args = list(extra_args or [])
@@ -97,7 +99,7 @@ class Server:
                 "--stream-interval",
                 "1",
                 "--max-inflight-commits-per-rank",
-                "8",
+                str(self.commits),
                 "--port",
                 str(self.port),
             ]
@@ -300,6 +302,10 @@ class Client:
     def status(self, session):
         return self.control("status", session)
 
+    def release_kv(self, session, lease):
+        """Drop native KV for a session that no longer needs it."""
+        return self.control("release_kv", session, lease=lease)
+
     def begin(self, session, lease, transaction):
         return self.control("begin", session, transaction=transaction, lease=lease)
 
@@ -389,6 +395,7 @@ class Client:
         greedy=True,
         timeout=None,
         ignore_eos=False,
+        append=None,
     ):
         sampling = {
             "max_new_tokens": max_new_tokens,
@@ -406,14 +413,17 @@ class Client:
         }
         if lease is not None:
             payload["memt_lease"] = lease
+        if append is not None:
+            payload["memt_append"] = append
         return self._post("/generate", payload, timeout=timeout)
 
-    def generate_native(self, input_ids, max_new_tokens=8, timeout=None):
+    def generate_native(self, input_ids, max_new_tokens=8, timeout=None,
+                        ignore_eos=True):
         sampling = {
             "max_new_tokens": max_new_tokens,
             "n": 1,
             "skip_special_tokens": False,
-            "ignore_eos": True,
+            "ignore_eos": ignore_eos,
             "temperature": 0.0,
             "top_p": 1.0,
             "top_k": 1,

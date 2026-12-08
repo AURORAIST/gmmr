@@ -22,20 +22,90 @@ not satisfy.
 import os
 import tempfile
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import torch
 
 from memt_sglang.runtime import metrics
-from memt_sglang.runtime.config import MAX_SNAPSHOT_NAME_LENGTH, snapshot_retention
+from memt_sglang.runtime import policy as retention_policy
+from memt_sglang.runtime.config import (
+    MAX_SNAPSHOT_NAME_LENGTH,
+    kv_retain_max_tokens,
+    snapshot_retention,
+)
 from memt_sglang.runtime.kv import session_cache
-from memt_sglang.runtime.snapshots import defer_write, stage, staged
+from memt_sglang.runtime.snapshots import (
+    defer_kv_write,
+    stage,
+    staged,
+    unstage,
+    wait_kv_write,
+)
 
 KV_FORMAT = "memt-session-kv-v1"
 # Read and write both go through the pool's buffer accessors, which only hand
 # back the live tensor for these dtypes. FP8 KV is stored as uint8 and read
 # back dequantized into a temporary, so a writeback would be silently lost.
 _SAVEABLE = (torch.float16, torch.bfloat16, torch.float32)
+# Sessions whose latest eviction skipped KV by policy or retention cap. Only
+# these restores must fall back to memory-only; a session that simply had no KV
+# yet (evicted before its first turn) must keep its native session. The set is
+# bounded because an id is only needed until its next restore attempt.
+_DROPPED = OrderedDict()
+_DROPPED_LIMIT = 1024
+
+
+def _marker_path(directory, session, rank):
+    """Sidecar recording a policy/cap skip across a process restart."""
+    root = _kv_root(directory, rank)
+    return root / f"{session}.dropped"
+
+
+def _remember_dropped(session, directory=None, rank=None):
+    _DROPPED[session] = None
+    _DROPPED.move_to_end(session)
+    while len(_DROPPED) > _DROPPED_LIMIT:
+        _DROPPED.popitem(last=False)
+    path = _marker_path(directory, session, rank) if directory else None
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.tmp")
+        temporary.write_text(KV_FORMAT, encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        # Losing the marker only downgrades a restart to a cold KV attempt;
+        # the in-process set still drives this run.
+        metrics.inc("kv.marker_failed")
+
+
+def dropped(session, directory=None, rank=None):
+    """Whether the latest eviction of ``session`` skipped KV.
+
+    The in-process marker covers the current run; the sidecar makes the same
+    verdict survive a restart, where an empty ``_DROPPED`` would otherwise
+    mistake an evicted-before-KV session for one whose copy was dropped.
+    """
+    if session in _DROPPED:
+        return True
+    if directory:
+        try:
+            return _marker_path(directory, session, rank).is_file()
+        except OSError:
+            return False
+    return False
+
+
+def forget_dropped(session, directory=None, rank=None):
+    """Forget a skip once it has been consumed or superseded."""
+    _DROPPED.pop(session, None)
+    if directory:
+        try:
+            _marker_path(directory, session, rank).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _cache(scheduler):
@@ -93,11 +163,21 @@ def _layers(kvcache):
     return range(kvcache.start_layer, kvcache.start_layer + kvcache.layer_num)
 
 
-def capture(cache, session):
-    """Copy this session's committed KV rows to host memory, or ``None``.
+def _committed_length(cache, session):
+    """Committed prefix length this session would capture, or ``0``."""
+    if cache is None:
+        return 0
+    slot = cache.slots.get(session)
+    if slot is None or not slot.is_holding_kv:
+        return 0
+    return min(slot.kv_committed_len, slot.kv.kv_allocated_len)
 
-    ``None`` means "nothing worth restoring": no slot, no KV, a SWA window whose
-    historical rows are already gone, or a pool this module cannot round-trip.
+
+def _capture(cache, session, start):
+    """Copy committed KV rows ``[start, length)`` to host memory.
+
+    Returns ``(length, layers)`` where each layer covers the requested range,
+    or ``None`` when there is nothing worth restoring.
     """
     if cache is None:
         return None
@@ -112,19 +192,20 @@ def capture(cache, session):
     # Only the committed prefix is guaranteed to hold this session's KV; the
     # allocated tail belongs to decode or speculation that never finished.
     length = min(slot.kv_committed_len, slot.kv.kv_allocated_len)
-    if length <= 0:
+    if length <= 0 or start < 0 or start >= length:
         return None
-    indices = cache.req_to_token_pool.req_to_token[slot.req_pool_idx, :length].to(
+    indices = cache.req_to_token_pool.req_to_token[slot.req_pool_idx, start:length].to(
         torch.int64
     )
     layer_ids = list(_layers(kvcache))
     first_key, _ = kvcache.get_kv_buffer(layer_ids[0])
+    rows = length - start
     # Gather every layer into one device buffer and copy it to the host once.
     # A copy per layer serializes on a stream sync each time; 48 of them are
     # most of an eviction's cost at 8k tokens. One transfer is latency-bound
     # rather than 48 times latency-bound.
     flat = torch.empty(
-        (2 * len(layer_ids), length, *first_key.shape[1:]),
+        (2 * len(layer_ids), rows, *first_key.shape[1:]),
         dtype=first_key.dtype,
         device=first_key.device,
     )
@@ -141,6 +222,16 @@ def capture(cache, session):
         },
     }
     return length, layers
+
+
+def capture(cache, session):
+    """Copy this session's committed KV rows to host memory, or ``None``."""
+    return _capture(cache, session, 0)
+
+
+def capture_tail(cache, session, start):
+    """Copy only rows from ``start`` on; the prefix stays in the host copy."""
+    return _capture(cache, session, start)
 
 
 def _write(path, length, layers, *, identity):
@@ -202,7 +293,17 @@ def _prune(directory, rank, keep=None):
 
 
 def swap_out(
-    scheduler, session, *, key, directory, identity, rank, retention=None, wait=False
+    scheduler,
+    session,
+    *,
+    key,
+    directory,
+    identity,
+    rank,
+    retention=None,
+    wait=False,
+    has_memory=False,
+    idle_ms=0.0,
 ):
     """Store this session's KV for a later restore, or drop a stale copy.
 
@@ -216,25 +317,96 @@ def swap_out(
     deferred path safe. Only the safetensors write and its fsync move to the
     writer. ``wait=True`` additionally writes inline, for a caller that needs
     the file durable before it returns.
+
+    ``has_memory``/``idle_ms`` feed the online cost policy: a published session
+    restores from its memory snapshot, and a session that has been idle past the
+    reuse horizon is unlikely to return before this copy would be replaced.
     """
 
     path = kv_path(directory, session, rank)
     if path is None:
         return None
     cache = _cache(scheduler)
+    committed = _committed_length(cache, session)
+    limit = kv_retain_max_tokens()
+    if limit > 0 and committed > limit:
+        # Above the cap the copy is not worth its host cost, so the session is
+        # persisted as memory only. Drop both the previous file and the staged
+        # copy: either would pair an old KV prefix with the new memory snapshot.
+        metrics.inc("kv.retain_skip")
+        _remember_dropped(session, directory, rank)
+        unstage(key, "kv")
+        path.unlink(missing_ok=True)
+        return None
+    if committed > 0:
+        retain, reason = retention_policy.decide(
+            committed, has_memory=has_memory, idle_ms=idle_ms
+        )
+        if not retain:
+            # The online model says the swap costs more than it saves. Persist
+            # memory only and mark the skip exactly like a cap drop, so the
+            # restore degrades to a memory session instead of expecting a prefix
+            # whose KV no longer exists.
+            metrics.inc("kv.retain_skip_cost")
+            metrics.gauge("kv.skip_committed_tokens", float(committed))
+            _remember_dropped(session, directory, rank)
+            unstage(key, "kv")
+            path.unlink(missing_ok=True)
+            return None
     capture_started = time.monotonic()
-    captured = capture(cache, session) if cache is not None else None
+    captured = None
+    previous = (staged(key) or {}).get("kv")
+    if previous is not None and cache is not None:
+        previous_length, previous_layers = previous
+        if 0 < previous_length <= committed:
+            if previous_length == committed:
+                # No new tokens since the copy was taken; reuse it entirely.
+                captured = previous
+                metrics.inc("kv.capture_reused")
+            else:
+                tail = capture_tail(cache, session, previous_length)
+                if tail is not None and tail[0] == committed:
+                    merged = {}
+                    compatible = True
+                    for name, rows in tail[1].items():
+                        base = previous_layers.get(name)
+                        if (
+                            base is None
+                            or base.shape[1:] != rows.shape[1:]
+                            or base.dtype != rows.dtype
+                        ):
+                            compatible = False
+                            break
+                        merged[name] = torch.cat((base, rows), dim=0)
+                    if compatible:
+                        captured = (committed, merged)
+                        metrics.inc("kv.capture_incremental")
+                        metrics.observe(
+                            "kv.capture_tail_tokens", float(committed - previous_length)
+                        )
+    if captured is None:
+        captured = capture(cache, session) if cache is not None else None
     metrics.observe("kv.capture_ms", (time.monotonic() - capture_started) * 1000.0)
+    # Any non-cap eviction supersedes an older cap skip: the next restore either
+    # has a copy or must start a fresh native session, not fall back to memory.
+    forget_dropped(session, directory, rank)
     if captured is None:
         # Evicting without a copy must also drop the previous one: the
         # memory snapshot is about to be replaced, so a surviving KV copy
-        # would pair with the wrong memory on a restore.
+        # would pair with the wrong memory on a restore. A session that did
+        # have rows but could not be captured (unsupported pool, allocation
+        # failure) is marked like a policy skip, so its restore degrades to
+        # memory instead of expecting a prefix that was never written.
         metrics.inc("kv.capture_miss")
+        if committed > 0:
+            _remember_dropped(session, directory, rank)
+        unstage(key, "kv")
         path.unlink(missing_ok=True)
         return None
     metrics.inc("kv.capture_hit")
     length, layers = captured
     metrics.gauge("kv.tokens", float(length))
+    metrics.observe("kv.capture_tokens", float(length))
     # Host staging is the only prefetch that cannot fight capacity: a
     # StatePool slot is a hard bound, so a resident restored session would
     # be the next eviction victim.
@@ -256,7 +428,10 @@ def swap_out(
     if wait:
         write()
         return None
-    return defer_write(key, write)
+    # A separate writer from the memory snapshot. Sharing the FIFO made every
+    # create wait behind unrelated O(context) KV fsyncs, which serialized
+    # capacity pressure; the host stage serves the restore without waiting.
+    return defer_kv_write(key, write)
 
 
 def _install_slot(cache, session, req_pool_idx, length):
@@ -302,13 +477,18 @@ def restore(scheduler, session, *, key, directory, identity, rank):
         return False
     # A live slot is always newer than the stored copy; never overwrite it.
     if session in cache.slots:
+        metrics.inc("restore.kv_live_slot")
         return False
     kvcache = cache.token_to_kv_pool_allocator.get_kvcache()
     if not _supported(cache, kvcache):
+        metrics.inc("restore.kv_unsupported")
         return False
     entry = staged(key) or {}
     payload = entry.get("kv")
     if payload is None:
+        # Only a disk miss needs to wait for the deferred KV write; the memory
+        # snapshot wait happened before this call and no longer covers it.
+        wait_kv_write(key)
         if not path.is_file():
             metrics.inc("restore.kv_absent")
             return False
@@ -326,16 +506,21 @@ def restore(scheduler, session, *, key, directory, identity, rank):
         metrics.inc("restore.kv_from_stage")
     length, layers = payload
     if length <= 0 or length > cache.req_to_token_pool.max_context_len:
+        metrics.inc("restore.kv_too_long")
+        metrics.gauge("restore.kv_length", float(length))
         return False
     if not _rows(kvcache, length, layers):
+        metrics.inc("restore.kv_geometry")
         return False
 
     allocator = cache.token_to_kv_pool_allocator
     indices = allocator.alloc(length)
     if indices is None:
+        metrics.inc("restore.kv_no_alloc")
         return False
     pool = cache.req_to_token_pool
     if not pool.free_slots:
+        metrics.inc("restore.kv_no_req_slot")
         allocator.free(indices)
         return False
     req_pool_idx = pool.free_slots.pop(0)
@@ -366,5 +551,6 @@ def restore(scheduler, session, *, key, directory, identity, rank):
         pool.free_slots.append(req_pool_idx)
         raise
     metrics.gauge("kv.restored_tokens", float(length))
+    metrics.observe("restore.kv_tokens", float(length))
     metrics.inc("restore.kv_installed")
     return True

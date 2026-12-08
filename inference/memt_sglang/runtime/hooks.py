@@ -6,8 +6,9 @@ only install_sglang_hooks() and the worker measurements import SGLang.
 """
 
 import logging
+import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import wraps
 
@@ -57,6 +58,58 @@ def calculate_budget(
         (available_bytes - 1) // session_bytes - private_slots,
     )
     return PoolBudget(pool_bytes, available_bytes - pool_bytes, max_sessions)
+
+
+def _kv_bytes_per_token(hf_config):
+    """Dense-attention KV bytes for one token, or 0 when it cannot be estimated.
+
+    Hybrid stacks only keep full-attention layers in the flat KV pool; GDN
+    layers carry recurrent state instead, so they must not be counted here.
+    """
+    layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+    layer_types = getattr(hf_config, "layer_types", None)
+    if layer_types:
+        layers = sum(
+            1
+            for layer in layer_types
+            if layer in ("full_attention", "attention")
+        )
+    heads = getattr(hf_config, "num_key_value_heads", None) or getattr(
+        hf_config, "num_attention_heads", 1
+    )
+    hidden = int(getattr(hf_config, "hidden_size", 0) or 0)
+    head_dim = getattr(hf_config, "head_dim", None) or (
+        hidden // max(1, int(getattr(hf_config, "num_attention_heads", 1) or 1))
+    )
+    if not layers or not heads or not head_dim:
+        return 0
+    # K and V, two bytes per element (bf16/fp16; fp8 only makes this conservative).
+    return 2 * layers * int(heads) * int(head_dim) * 2
+
+
+def auto_sessions(hf_config, *, available_bytes, session_bytes, cap=256):
+    """Session count that keeps one target context per resident session in KV.
+
+    A fixed small count throttles throughput even when the KV pool could hold
+    every session, while a count sized only by state bytes would overcommit KV.
+    The target context is ``MEMT_SESSION_CONTEXT_TOKENS`` (default: the model
+    window, capped at 32k); at least one session always fits.
+    """
+    per_token = _kv_bytes_per_token(hf_config)
+    if not per_token:
+        return 1
+    try:
+        window = int(getattr(hf_config, "max_position_embeddings", 32768) or 32768)
+    except (TypeError, ValueError):
+        window = 32768
+    window = min(window, 32768)
+    requested = int(os.environ.get("MEMT_SESSION_CONTEXT_TOKENS", window))
+    if requested <= 0:
+        requested = window
+    per_session = session_bytes + requested * per_token
+    if per_session <= 0:
+        return 1
+    return max(1, min(cap, available_bytes // per_session))
 
 
 def _measure_free_gib(runner) -> float:
@@ -177,12 +230,36 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
         self._memt_pool_allocation = allocation
         try:
             free_before = _measure_free_gib(self)
+            probe = calculate_budget(
+                free_gib=free_before,
+                pre_model_load_gib=self.pre_model_load_memory,
+                mem_fraction_static=fraction,
+                session_bytes=session_bytes,
+                config=replace(config, max_sessions_per_rank=0),
+            )
+            effective = config
+            if config.max_sessions_per_rank <= 0:
+                resolved = auto_sessions(
+                    hf_config,
+                    available_bytes=probe.remaining_bytes,
+                    session_bytes=session_bytes,
+                )
+                resolved = min(resolved, max(1, probe.max_sessions))
+                effective = replace(config, max_sessions_per_rank=resolved)
+                logger.info(
+                    "MemT auto sessions: %d (context target %s, %d KV bytes/token, "
+                    "%d bytes state per session)",
+                    resolved,
+                    os.environ.get("MEMT_SESSION_CONTEXT_TOKENS", "model window"),
+                    _kv_bytes_per_token(hf_config),
+                    session_bytes,
+                )
             budget = calculate_budget(
                 free_gib=free_before,
                 pre_model_load_gib=self.pre_model_load_memory,
                 mem_fraction_static=fraction,
                 session_bytes=session_bytes,
-                config=config,
+                config=effective,
             )
             if budget.remaining_bytes <= 0:
                 raise MemoryError(
@@ -203,8 +280,8 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
             )
             pool = StatePool(
                 shapes,
-                max_sessions_per_rank=config.max_sessions_per_rank,
-                max_inflight_commits_per_rank=config.max_inflight_commits_per_rank,
+                max_sessions_per_rank=effective.max_sessions_per_rank,
+                max_inflight_commits_per_rank=effective.max_inflight_commits_per_rank,
                 device=device,
             )
             self.model.memt_runtime = MemoryRuntime(pool)
@@ -285,7 +362,13 @@ def install_scheduler_hooks():
     from sglang.srt.managers.io_struct import AbortReq, GetInternalStateReqOutput
     from sglang.srt.managers.scheduler import Scheduler
 
-    from memt_sglang.protocol import SessionError, is_memt_rid
+    from memt_sglang.protocol import (
+        CapacityError,
+        MemoryRequest,
+        SessionError,
+        is_memt_rid,
+    )
+    from memt_sglang.runtime.config import lazy_prepare
     from memt_sglang.runtime.control import PREFIX, worker_control
 
     if getattr(Scheduler, "_memt_control_installed", False):
@@ -311,6 +394,13 @@ def install_scheduler_hooks():
         rank = self.ps.dp_rank or 0
         result = {"rank": rank, "ok": True, "result": None}
         if rank == envelope["rank"]:
+            if envelope["action"] == "complete":
+                # Off-path bookkeeping only: no device state is touched, so it
+                # needs neither a stream synchronize nor a TP gather.
+                result["result"] = worker_control(self, envelope)
+                return GetInternalStateReqOutput(
+                    rid=request.rid, internal_state=result
+                )
             # Eager scheduling serializes CPU control and forward; synchronize
             # just this rank's stream before freeing/copying memory slots.
             self.forward_stream.synchronize()
@@ -333,12 +423,26 @@ def install_scheduler_hooks():
         return GetInternalStateReqOutput(rid=request.rid, internal_state=result)
 
     def generate(self, request, *args, **kwargs):
-        if is_memt_rid(request.rid):
-            prepared = (
-                self.tp_worker.model_runner.model.memt_runtime.worker_sessions.requests
+        if is_memt_rid(request.rid) and lazy_prepare():
+            from memt_sglang.runtime.kv import native_idle
+
+            sessions = self.tp_worker.model_runner.model.memt_runtime.worker_sessions
+            sessions.attach_native_idle(
+                lambda session: native_idle(self, session)
             )
-            if request.rid not in prepared:
-                return AbortReq(rid=request.rid)
+            if request.rid not in sessions.requests:
+                # Queries register on their first forward from the rid itself,
+                # which already names the session. This removes the per-turn
+                # prepare control round trip from the service. With
+                # MEMT_LAZY_PREPARE=0 the service prepares the record first and
+                # this hook stays out of the path.
+                try:
+                    parsed = MemoryRequest.from_rid(request.rid)
+                    if parsed.operation != "query":
+                        return AbortReq(rid=request.rid)
+                    sessions.prepare_query(request.rid)
+                except (ValueError, SessionError, CapacityError):
+                    return AbortReq(rid=request.rid)
         return native_generate(self, request, *args, **kwargs)
 
     Scheduler.get_internal_state = control

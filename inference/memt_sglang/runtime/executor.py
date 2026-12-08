@@ -1,10 +1,12 @@
 """Eager baseline: execute independent samples with one shared step lifecycle."""
 
+import time
 from copy import copy
 
 import torch
 
 from memt_sglang.protocol import SessionError
+from memt_sglang.runtime import metrics
 from memt_sglang.runtime.features import enabled
 from memt_sglang.runtime.plan import StepPlan
 from memt_sglang.runtime.prepared import prepare_group
@@ -28,6 +30,7 @@ class MemoryRuntime:
         self.slot_read = enabled("SLOT_READ")
         self.padded_decode_query = enabled("PADDED_DECODE_QUERY")
         self._prepared_groups = {}
+        self._step_started = None
 
     def begin(self, forward_batch) -> StepPlan:
         if self.plan is not None:
@@ -40,8 +43,14 @@ class MemoryRuntime:
             else "retired"
             for rid in (forward_batch.rids or [])
         ]
+        for rid in batch.rids:
+            if rid != "retired":
+                # The native request is now live; completion can be inferred
+                # from its retirement without a per-turn control message.
+                self.worker_sessions.started(rid)
         plan = StepPlan.from_batch(batch)
         self.plan = plan
+        self._step_started = time.monotonic()
         return plan
 
     @torch.no_grad()
@@ -195,6 +204,8 @@ class MemoryRuntime:
     def finish(self, success: bool) -> None:
         if self.plan is None:
             raise SessionError("No active memory step")
+        plan = self.plan
+        started = self._step_started
         try:
             if not success:
                 return
@@ -207,6 +218,25 @@ class MemoryRuntime:
                         sample.stop - sample.start,
                     )
         finally:
+            # Forward time is the only in-process signal for what a prefill
+            # costs, which the KV retention policy compares against measured
+            # swap costs. Record it after the plan is consumed.
+            if started is not None and plan.samples:
+                elapsed = (time.monotonic() - started) * 1000.0
+                metrics.observe("forward.step_ms", elapsed)
+                metrics.observe("forward.step_tokens", float(plan.token_count))
+                if any(not sample.decode for sample in plan.samples):
+                    metrics.observe("forward.prefill_ms", elapsed)
+                    metrics.observe("forward.prefill_tokens", float(plan.token_count))
+                    # One observation per prefill step. A wave of N concurrent
+                    # sessions should report N; split batches show up as 1-2.
+                    metrics.observe(
+                        "forward.prefill_requests", float(len(plan.samples))
+                    )
+                else:
+                    metrics.observe("forward.decode_ms", elapsed)
+                    metrics.observe("forward.decode_tokens", float(plan.token_count))
             self.plan = None
             self._layers.clear()
             self._prepared_groups = {}
+            self._step_started = None

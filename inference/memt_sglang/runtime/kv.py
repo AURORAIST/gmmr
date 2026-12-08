@@ -59,6 +59,30 @@ def close_kv(scheduler, session):
         raise SessionError("Native KV close has not completed")
 
 
+def native_idle(scheduler, session):
+    """Whether ``session``'s native request retired, or ``None`` if unknowable.
+
+    ``None`` is distinct from ``False``: without a native session (memory-only)
+    or before the controller exists, retirement cannot be inferred and callers
+    must keep the explicit completion mark.
+    """
+    controller = getattr(scheduler, "session_controller", None)
+    if controller is None:
+        return None
+    sessions = getattr(controller, "sessions", None)
+    try:
+        native = (
+            sessions.get(session)
+            if isinstance(sessions, dict)
+            else controller.get(session)
+        )
+    except Exception:
+        return None
+    if native is None:
+        return None
+    return not bool(getattr(native, "_inflight", False))
+
+
 def reset_kv(scheduler, session):
     close_kv(scheduler, session)
     open_kv(scheduler, session)

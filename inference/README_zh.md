@@ -108,9 +108,15 @@ Launcher 根据 `config.json` 顶层的 `model_type` 识别模型（Nano、Flash
 | 参数 | 含义 |
 | --- | --- |
 | `--model-path` | 必填，本地 HF checkpoint 目录。 |
-| `--max-sessions-per-rank` | 覆盖 `memt_runtime.max_sessions_per_rank`。 |
+| `--max-sessions-per-rank` | 覆盖 `memt_runtime.max_sessions_per_rank`；`0` 表示按 KV 预算和上下文目标自动定容。 |
+| `--session-context-tokens` | 自动定容使用的单会话上下文长度；默认模型窗口，上限 32768。也可用 `MEMT_SESSION_CONTEXT_TOKENS`。 |
 | `--max-inflight-commits-per-rank` | 覆盖 `memt_runtime.max_inflight_commits_per_rank`。 |
 | `--min-kv-tokens` | 覆盖 `memt_runtime.min_kv_tokens`。 |
+| `--lazy-prepare` / `--no-lazy-prepare` | 默认 `--lazy-prepare`：查询在首次 forward 时按 rid 注册，并从 native 请求生命周期推断完成；`--no-lazy-prepare` 恢复显式逐轮 prepare/fence 控制调用。 |
+| `--kv-policy` | 驱逐时的 KV 保留策略：`cost`（默认，在线模型）或 `fixed`（按 token 上限）。 |
+| `--kv-retain-max-tokens` | 捕获前缀的硬上限；`0`（默认）不设上限。 |
+| `--host-kv-sessions` | 驱逐后 KV 副本保留在 host 内存的会话数；默认 64。 |
+| `--host-kv-bytes` | host KV staging 预算（字节）；默认 8 GiB。 |
 | `--json-model-override-args` | Launcher 内部字段，携带已校验的 `memt_runtime`，并在适配 checkpoint 上附带已注册的 MemT 架构。它必须与 `config.json` 一致，用户不应手动设置模型结构。 |
 | `--state-directory` | 服务端快照目录；导出／导入快照时必须配置。 |
 | `--deterministic-communication` | 为可复现实验选择固定的集合通信设置；不保证整个模型的确定性。 |
@@ -134,6 +140,14 @@ Nano 和 Pro 必须关闭 DP attention。Flash 开启 DP attention，并要求 `
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | 启动脚本使用的 GPU，默认值见上表。 |
 | `MEMT_PYTHON` | 启动脚本使用的 Python 可执行文件，默认 `python`。 |
+| `MEMT_KV_RETAIN_MAX_TOKENS` | `0`（默认）不设绝对 token 上限；正数表示硬上限：已提交前缀超过该长度的驱逐只保存 memory，会话以 memory-only 继续。 |
+| `MEMT_LAZY_PREPARE` | `1`（默认）查询在首次 forward 时按 rid 惰性注册，成功后用无等待的 `complete` 通知退休，稳态不再有 `prepare`/`fence` 控制往返。`0` 恢复显式 prepare/fence 路径，用于 A/B 对比或回退。 |
+| `MEMT_KV_POLICY` | `cost`（默认）按本进程实测的 forward/capture/restore 每 token 成本决定是否捕获 KV；`fixed` 始终捕获（受 token 上限约束），作为 memory+KV 基线。 |
+| `MEMT_KV_REUSE_HORIZON_MS` | `1000`（默认）成本策略中“会话会回来”的概率时间常数；空闲该时长后复用概率为 `1/e`。思考间隔长的负载应调大。 |
+| `MEMT_KV_COST_MARGIN` | `1.0`（默认）捕获成本的安全系数；大于 1 时只在收益明显更大时保留 KV，用于抑制计时噪声。 |
+| `MEMT_KV_RESTORE_VETO` | `2.0`（默认）实测恢复成本不超过其替代的 recompute 的该倍数时仍保留 KV。恢复是单会话拷贝，而 replay 会排在其它会话之后，纯每 token 成本会低估 KV 的价值。 |
+| `MEMT_HOST_KV_SESSIONS` | `64`（默认）保留在 host 内存中的已驱逐 KV 份数；`0` 关闭 host KV 暂存。 |
+| `MEMT_HOST_KV_BYTES` | `8 GiB`（默认）host KV 的字节预算，超出后按 LRU 回退到磁盘。 |
 | `MEMT_PORT` | 启动脚本的服务端口，默认 `30000`。 |
 | `MEMT_STATE_DIRECTORY` | 启动脚本的快照目录，默认 `./memt-state`。 |
 | `MEMT_API_KEY` | CLI 和示例读取的 API key，以 `Authorization: Bearer ...` 发送；该变量不配置服务端的 API key。 |
@@ -445,6 +459,7 @@ python -m memt_sglang.client --tokenizer /models/MemT-1.0-Flash \
 | `recover` | 可选 `ttl` | 确认 uncertain 操作的结果，并续期租约。 |
 | `cancel` | `request_id` | 按 RID 取消提问。 |
 | `kv_reset` | — | 清空保留的原生上下文，同时保留记忆。 |
+| `release_kv` | — | 释放保留的原生 KV，保留会话与记忆；后续 query 若不再携带完整 history，就按 memory 模式续写。 |
 | `reset` / `close` | — | 清空记忆／删除会话。 |
 
 ### 生成请求
@@ -479,7 +494,10 @@ python -m memt_sglang.client --tokenizer /models/MemT-1.0-Flash \
 - `commit:<token_count>` 中的计数必须等于 `input_ids` 长度。`max_new_tokens` 必须为 0，并携带 `memt_transaction`。一次 commit 可以跨多个 `chunk_tokens` 写入事件，不限于 2048 token。
 - `sampling_params.max_new_tokens` 必须显式设置为非负整数，`sampling_params.n` 必须为 1，`ignore_eos` 必须保持 false。Commit 请求不返回输出分数或隐藏状态。
 - 只有 query 支持 `stream: true`。SSE 每帧包含累计全文；成功结束时提供 `finish_reason`，并以 `data: [DONE]` 结束。
-- 保留 KV 的 query 必须在已确认的完整 token 前缀上追加内容。服务端管理原生会话；只有启用 KV 保留的 query 可以传入 `session_params`，且其值只能是 `{"id": "<session>"}`。
+- 保留 KV 的 query 必须基于已确认的 token 前缀续写。可以重发完整前缀，也可以只发新 token 并携带 `memt_append: {"context_len": N, "prefix_hash": H}`（`N`/`H` 为服务端已确认前缀的长度与 BLAKE2b-128 摘要）。不匹配时服务端返回 `Continuation prefix mismatch; resend the full acknowledged history`，客户端应回退一次完整 history。该摘要只消除 O(context) 的请求体，不改变前缀语义。
+- create/restore/reopen 会清空原生会话，因此该会话的第一条 query 必须携带完整前缀（或服务端可展开的 delta），后续轮次才可只发新 token。
+- 只有启用 KV 保留的 query 可以传入 `session_params`，且其值只能是 `{"id": "<session>"}`。
+- 驱逐丢弃 KV 时返回 `retain_kv: false` 与 `degraded: true`。若恢复的快照含已提交 memory（`has_memory: true`），客户端切换 memory 模式，只发新 token；若没有 memory，对话只存在于 token 前缀中，客户端必须完整重放 history（`replay` 模式），否则模型会在缺少上下文的情况下作答。
 - Hybrid GDN checkpoint（Nano 与 dense Qwen3.5）只恢复记忆。其 hybrid KV 池分别保存 full-attention 与 mamba 状态，驱逐时不会写 session KV 副本；恢复后的会话从空原生 KV 开始并重新 prefill。
 
 ### 错误与恢复
@@ -510,7 +528,7 @@ Checkpoint 的 `config.json` 用以下字段标识模型：
 | Qwen2 适配 | `memt_qwen2` | `["MemTQwen2ForCausalLM"]` | `MemTQwen2Config` |
 | dense Qwen3.5 适配 | `memt_qwen3_5_dense` | `["MemTQwen35DenseForCausalLM"]` | `MemTQwen35DenseConfig` |
 
-顶层可选的 `memt_runtime` 只包含 `max_sessions_per_rank`、`max_inflight_commits_per_rank` 和 `min_kv_tokens`，均为正整数。Launcher 按默认值、checkpoint 配置、JSON runtime 覆盖、显式容量参数的顺序合并配置。未覆盖时每个字段默认为 1；启动脚本使用前文表格中的部署值。
+顶层可选的 `memt_runtime` 只包含 `max_sessions_per_rank`、`max_inflight_commits_per_rank` 和 `min_kv_tokens`。Launcher 按默认值、checkpoint 配置、JSON runtime 覆盖、显式容量参数的顺序合并配置。`max_sessions_per_rank=0` 表示在 pool 分配时按 KV 预算自动定容，其余字段必须为正。未覆盖时每个字段默认为 1；启动脚本使用前文表格中的部署值。
 
 权重必须是未量化的 BF16 safetensors。服务端使用已安装的配置类和模型类，不执行 checkpoint 中的 Python 模型代码。
 

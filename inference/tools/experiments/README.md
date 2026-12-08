@@ -34,6 +34,31 @@ This is a serving-path comparison, not a model-quality comparison. Pass
 default (`recommended`) enables the documented CUDA-graph configuration so the
 comparison is not dominated by a serving-configuration mismatch.
 
+P1 sweeps capacity pressure at long context and reports five arms: `memory`
+(replay when nothing was committed), `kv` (always capture), `adaptive` (online
+placement model), `native` (stateless full-history prefill), and `hicache`
+(vanilla SGLang with hierarchical KV cache as the external baseline). It
+separates the cold first turn from steady-state turns, and steady turns into
+resident and spilled, because mixing them lets a handful of cold prefills
+masquerade as KV overhead. Each arm's order is shuffled per repeat; the adaptive
+arm and the HiCache baseline run on their own servers so the policy/backend is
+the only difference.
+
+```bash
+python -m tools.experiments.p1_pressure \
+  --arms memory,kv,adaptive,native,hicache \
+  --contexts 8192,16384,24576 --loads 8,16 \
+  --steps 3 --repeats 2 --seed 42 --kv-retain-max-tokens 0
+```
+
+Set `--capacity` to the session working set for a no-eviction deployment, or a
+small value to force eviction pressure. With `--commit`, each session is
+checkpointed once on its first turn and reuses memory afterwards (the intended
+agent pattern); `--commit-every` checkpoints every turn and stresses the commit
+protocol instead. `--commits` bounds concurrent commit forwards: a 24k prompt
+committed by many sessions at once can exhaust the KV pool even when the
+transaction slots are available.
+
 Run the matrix from `inference/`:
 
 ```bash

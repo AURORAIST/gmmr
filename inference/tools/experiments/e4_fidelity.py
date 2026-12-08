@@ -8,6 +8,7 @@ cached tokens, which proves the restored rows were actually reused.
 
 import argparse
 import json
+from pathlib import Path
 
 from .common import (
     DEFAULT_MODEL,
@@ -19,6 +20,20 @@ from .common import (
     write_result,
 )
 from .workloads import synthetic_sessions
+
+# Hybrid GDN pools (Nano, dense Qwen3.5) have no flat per-token KV table, so a
+# session KV copy cannot round-trip. Their restore is memory-only and the
+# memory+KV arm is not applicable; only re-prefill arms can be compared exactly.
+HYBRID_MODEL_TYPES = {"memt_qwen3_5_dense", "memt_qwen3_5_moe"}
+
+
+def kv_round_trip(model_path):
+    """Whether this checkpoint's session KV can be copied and restored."""
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError):
+        return True
+    return config.get("model_type") not in HYBRID_MODEL_TYPES
 
 
 def run_session(client, spec, *, retain_kv, evict_each_turn, max_new_tokens):
@@ -154,6 +169,7 @@ def main(argv=None):
         think_ms=0,
         seed=41,
     )
+    kv_supported = kv_round_trip(args.model)
     server = Server(
         model=args.model,
         port=args.port,
@@ -195,17 +211,18 @@ def main(argv=None):
 
         restored = {}
         restored_events = {}
-        for spec in specs:
-            ev_spec = {**spec, "id": f"ev-{spec['id']}"}
-            outputs, events = run_session(
-                client,
-                ev_spec,
-                retain_kv=True,
-                evict_each_turn=True,
-                max_new_tokens=args.max_new_tokens,
-            )
-            restored[spec["id"]] = outputs
-            restored_events[spec["id"]] = events
+        if kv_supported:
+            for spec in specs:
+                ev_spec = {**spec, "id": f"ev-{spec['id']}"}
+                outputs, events = run_session(
+                    client,
+                    ev_spec,
+                    retain_kv=True,
+                    evict_each_turn=True,
+                    max_new_tokens=args.max_new_tokens,
+                )
+                restored[spec["id"]] = outputs
+                restored_events[spec["id"]] = events
 
         memory_only = {}
         memory_events = {}
@@ -240,7 +257,7 @@ def main(argv=None):
             native_events[spec["id"]] = events
 
         metrics = client.metrics_aggregate()
-        mismatches_restored = compare(reference, restored)
+        mismatches_restored = compare(reference, restored) if kv_supported else []
         mismatches_memory = compare(reference_memory, memory_only)
         mismatches_native = compare(native_reference, native_restored)
         restored_kv = sum(
@@ -258,7 +275,7 @@ def main(argv=None):
         cached_matches = 0
         cached_checks = 0
         for spec in specs:
-            events = restored_events[spec["id"]]
+            events = restored_events.get(spec["id"], [])
             for event in events:
                 if not event["restored_kv"] or not event["expected_cached"]:
                     continue
@@ -286,7 +303,8 @@ def main(argv=None):
             "cached_nonzero": cached_matches,
             "metrics": metrics,
             "verdict": {
-                "restored_exact": not mismatches_restored,
+                "kv_supported": kv_supported,
+                "restored_exact": (not mismatches_restored) if kv_supported else None,
                 "memory_only_exact": not mismatches_memory,
                 "native_memory_exact": not mismatches_native,
             },
@@ -298,7 +316,7 @@ def main(argv=None):
                 "turns": sum(len(value) for value in restored.values()),
                 "restored": restored_memory,
                 "restored_kv": restored_kv,
-                "exact": not mismatches_restored,
+                "exact": (not mismatches_restored) if kv_supported else "n/a",
             },
             {
                 "arm": "memory-only",
@@ -329,7 +347,7 @@ def main(argv=None):
         print(f"result: {path}")
         return (
             0
-            if not mismatches_restored
+            if (not kv_supported or not mismatches_restored)
             and not mismatches_memory
             and not mismatches_native
             else 1

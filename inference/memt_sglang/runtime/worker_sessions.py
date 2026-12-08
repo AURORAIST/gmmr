@@ -34,6 +34,7 @@ class PreparedRequest:
     request: MemoryRequest
     slot: int  # Query: the published slot. Commit: the transaction slot.
     complete: bool = False
+    started: bool = False
     receipt: str | None = None
 
 
@@ -46,6 +47,13 @@ class WorkerSessions:
         self.memory_read = {}
         self.has_memory = {}
         self.last_accessed = {}
+        # ``probe(session)`` returns True when the native request retired, False
+        # while it is in flight, and None when this worker cannot tell (no native
+        # session). Bound by the scheduler-side hooks.
+        self.native_idle = None
+
+    def attach_native_idle(self, probe):
+        self.native_idle = probe
 
     def create(self, session, source=None, *, memory_read=True):
         if session in self.pool.sessions:
@@ -63,9 +71,38 @@ class WorkerSessions:
             # this error, so it must not be reported for a session that exists.
             raise UnknownSessionError("Unknown session; create_session first")
 
+    def _blocking(self, record):
+        """Whether a prepared record still owns its session."""
+        if record.complete:
+            return False
+        if record.request.operation != "query":
+            # Commits own the transaction slot until their advance runs.
+            return True
+        if not record.started:
+            # Registered at admission but not yet scheduled; the native session
+            # may still be idle, so only an explicit mark can retire this one.
+            return True
+        probe = self.native_idle
+        if probe is None:
+            return True
+        try:
+            idle = probe(record.request.session)
+        except Exception:
+            idle = None
+        if idle is None:
+            # No native session (memory-only) or the probe failed: this worker
+            # cannot infer retirement, so keep the record owning the session.
+            return True
+        return not idle
+
     def has_active_request(self, session):
+        # A finished query no longer owns the session, so it must not block
+        # eviction of an otherwise idle session. A KV query is retired from its
+        # native request's lifecycle (started, then idle); memory-only queries
+        # still need the explicit ``complete`` mark.
         return any(
-            record.request.session == session for record in self.requests.values()
+            record.request.session == session and self._blocking(record)
+            for record in self.requests.values()
         )
 
     def _is_evictable(self, session):
@@ -117,7 +154,10 @@ class WorkerSessions:
 
     def access(self, session):
         """Mark ``session`` as touched right now; used by control handlers."""
-        self.last_accessed[session] = time.monotonic()
+        # A late notification can name an id already evicted; do not let that
+        # re-create an LRU entry for a session this worker no longer holds.
+        if session in self.pool.sessions:
+            self.last_accessed[session] = time.monotonic()
 
     def set_memory_read(self, session, enabled):
         self.require(session)
@@ -170,6 +210,34 @@ class WorkerSessions:
             slot = transaction_state.slot
             transaction_state.receipts[receipt] = ReceiptStatus.PENDING
         self.requests[rid] = PreparedRequest(request, slot, receipt=receipt)
+
+    def prepare_query(self, rid):
+        """Register a query at its first forward, retiring the prior turn.
+
+        The service no longer sends a prepare control message for queries: the
+        rid already names the session and operation. A session can only have one
+        query in flight, so the previous record is retired first.
+        """
+        request = MemoryRequest.from_rid(rid)
+        if request.operation != "query":
+            raise ValueError("Lazy registration is only for queries")
+        # No completion message reaches this handler for a KV session, so this
+        # is the per-turn recency touch the eviction policy depends on.
+        self.access(request.session)
+        self.fence(request.session)
+        self.prepare(rid)
+
+    def started(self, rid):
+        """Note that ``rid`` entered a forward, so its native request is live."""
+        record = self.requests.get(rid)
+        if record is not None:
+            record.started = True
+
+    def complete(self, rid):
+        """Mark a finished query as no longer owning its session."""
+        record = self.requests.get(rid)
+        if record is not None and record.request.operation == "query":
+            record.complete = True
 
     def advance(self, rid, count):
         """Record a commit whose forward already wrote the transaction slot."""

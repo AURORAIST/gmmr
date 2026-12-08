@@ -18,6 +18,8 @@ from memt_sglang.runtime import metrics
 from memt_sglang.runtime.config import (
     EVICTION_QUEUE_DEPTH,
     MAX_SNAPSHOT_NAME_LENGTH,
+    host_kv_bytes,
+    host_kv_sessions,
     prefetch_sessions,
     snapshot_retention,
 )
@@ -659,6 +661,11 @@ class _SnapshotWriter:
 
 
 _WRITER = _SnapshotWriter()
+# KV copies are O(context) and can take seconds to fsync. Sharing the memory
+# writer made every create wait behind unrelated KV writes in the FIFO queue,
+# which is what serialized capacity pressure. A second thread keeps the small
+# memory snapshots ahead while KV drains independently.
+_KV_WRITER = _SnapshotWriter()
 
 # Evicted state kept in host memory, bounded by ``prefetch_sessions``.
 _STAGE = OrderedDict()
@@ -699,15 +706,26 @@ def stage(snapshot_id, kind, payload):
     StatePool slot is a hard capacity bound, so the restored session would be
     the next eviction victim -- but the bytes have no such bound.
     """
-    limit = prefetch_sessions()
+    if kind == "kv" and host_kv_sessions() <= 0:
+        return
+    # One LRU for both payload kinds: a memory-only limit would evict the KV
+    # entries the restore tier depends on. Memory payloads are small.
+    limit = max(prefetch_sessions(), host_kv_sessions())
     if limit <= 0:
         return
+    budget = host_kv_bytes() if kind == "kv" else 0
     with _STAGE_LOCK:
         entry = _STAGE.setdefault(snapshot_id, {})
         entry[kind] = payload
         _STAGE.move_to_end(snapshot_id)
         while len(_STAGE) > limit:
             _STAGE.popitem(last=False)
+        if budget > 0:
+            while len(_STAGE) > 1:
+                _, nbytes = _stage_usage()
+                if nbytes <= budget:
+                    break
+                _STAGE.popitem(last=False)
         entries, nbytes = _stage_usage()
         metrics.gauge("stage.entries", float(entries))
         metrics.gauge("stage.bytes", float(nbytes))
@@ -747,6 +765,16 @@ def unstage(snapshot_id, kind=None):
 def defer_write(snapshot_id, write):
     """Queue ``write`` behind every other write for ``snapshot_id``."""
     return _WRITER.submit(snapshot_id, write)
+
+
+def defer_kv_write(snapshot_id, write):
+    """Queue an O(context) KV write on the separate KV writer."""
+    return _KV_WRITER.submit(snapshot_id, write)
+
+
+def wait_kv_write(snapshot_id):
+    """Block until the KV writer finished ``snapshot_id``."""
+    _KV_WRITER.wait(snapshot_id)
 
 
 def wait_snapshot(snapshot_id):

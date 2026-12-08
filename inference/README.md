@@ -112,9 +112,15 @@ The launcher identifies the model from the top-level `model_type` in `config.jso
 | Argument | Meaning |
 | --- | --- |
 | `--model-path` | Required local HF checkpoint directory. |
-| `--max-sessions-per-rank` | Override `memt_runtime.max_sessions_per_rank`. |
+| `--max-sessions-per-rank` | Override `memt_runtime.max_sessions_per_rank`. `0` auto-sizes from the KV budget and the context target below. |
+| `--session-context-tokens` | Context length used by auto capacity sizing; defaults to the model window, capped at 32768. Also settable as `MEMT_SESSION_CONTEXT_TOKENS`. |
 | `--max-inflight-commits-per-rank` | Override `memt_runtime.max_inflight_commits_per_rank`. |
 | `--min-kv-tokens` | Override `memt_runtime.min_kv_tokens`. |
+| `--lazy-prepare` / `--no-lazy-prepare` | `--lazy-prepare` (default) registers a query on its first forward and retires it from the native request lifecycle; `--no-lazy-prepare` restores the explicit per-turn prepare/fence control calls. |
+| `--kv-policy` | KV retention decision for evictions: `cost` (default, online model) or `fixed` (token caps). |
+| `--kv-retain-max-tokens` | Hard cap on the captured prefix; `0` (default) disables the cap. |
+| `--host-kv-sessions` | Sessions whose evicted KV copy stays in host memory; default 64. |
+| `--host-kv-bytes` | Host KV staging budget in bytes; default 8 GiB. |
 | `--json-model-override-args` | Internal launcher field carrying the validated `memt_runtime` plus, for adapted checkpoints, the registered MemT architecture. It must match `config.json`; do not set model structure manually. |
 | `--state-directory` | Server-owned snapshot directory; required for export/import. |
 | `--deterministic-communication` | Select fixed collective settings for reproducibility experiments; this does not guarantee whole-model determinism. |
@@ -139,6 +145,14 @@ Nano and Pro require DP attention to be disabled. Flash enables DP attention and
 | `CUDA_VISIBLE_DEVICES` | GPUs used by the startup script; defaults are listed above. |
 | `MEMT_PYTHON` | Python executable used by the startup scripts; default `python`. |
 | `MEMT_KV_SYNC` | `0` (default) defers the evicted session KV safetensors write to the writer thread; the device-to-host capture and native KV close always stay inline. `1` writes inline before the control call returns. |
+| `MEMT_LAZY_PREPARE` | `1` (default) registers a query on its first forward from the rid and retires KV queries from the native request lifecycle, so steady-state turns have no `prepare`/`fence` control round trip and no completion message. `0` restores the explicit prepare/fence path for A/B comparison or fallback. The `--[no-]lazy-prepare` flag sets the same knob. |
+| `MEMT_KV_RETAIN_MAX_TOKENS` | `0` (default) applies no absolute token cap. A positive value is a hard upper bound: an eviction of a session whose committed prefix is longer persists memory only and continues without native KV. |
+| `MEMT_KV_POLICY` | `cost` (default) captures KV only when the measured per-token saving exceeds the capture/restore cost, using forward, capture and restore timings observed in this process. `fixed` always captures (subject to the token cap), which is what a memory+KV baseline wants. |
+| `MEMT_KV_REUSE_HORIZON_MS` | `1000` (default) time constant of the expected-return probability used by the cost policy. A session idle for this long has probability `1/e` of being reused before its copy would be replaced; raise it for workloads with long think gaps. |
+| `MEMT_KV_COST_MARGIN` | `1.0` (default) multiplier on the predicted capture cost; above 1 keeps KV only when the saving is clearly larger, which damps timing noise. |
+| `MEMT_KV_RESTORE_VETO` | `2.0` (default) keeps KV while a measured restore costs at most this multiple of the recompute it replaces. Restore is a per-session copy while replay queues behind other sessions, so the per-token comparison alone would under-value KV. |
+| `MEMT_HOST_KV_SESSIONS` | `64` (default) evicted KV copies kept in host memory as the restore tier; `0` disables host KV staging. |
+| `MEMT_HOST_KV_BYTES` | `8 GiB` (default) byte budget for host-resident KV; LRU entries beyond it fall back to disk. |
 | `MEMT_PORT` | Startup script port; default `30000`. |
 | `MEMT_STATE_DIRECTORY` | Startup script snapshot directory; default `./memt-state`. |
 | `MEMT_API_KEY` | API key read by the CLI and supplied examples, sent as `Authorization: Bearer ...`. This does not configure the server's API key. |
@@ -455,6 +469,7 @@ Requests use `{"action": ..., "session": ..., "lease": ..., "epoch": ..., ...}`.
 | `recover` | Optional `ttl` | Reconcile uncertain work and renew the lease. |
 | `cancel` | `request_id` | Cancel the query identified by its RID. |
 | `kv_reset` | — | Clear retained native context while preserving memory. |
+| `release_kv` | — | Drop retained native KV and keep the session and its memory; later queries must not expect a prefix unless they carry the full history. |
 | `reset` / `close` | — | Clear memory / delete the session. |
 
 ### Generation requests
@@ -489,7 +504,10 @@ A query after publishing the transaction:
 - For `commit:<token_count>`, the count must equal the `input_ids` length. Set `max_new_tokens` to 0 and include `memt_transaction`. A commit may span multiple `chunk_tokens` write events; it is not limited to 2048 tokens.
 - `sampling_params.max_new_tokens` must be an explicit nonnegative integer, `sampling_params.n` must be 1, and `ignore_eos` must remain false. Commit requests do not return output scores or hidden states.
 - Only queries support `stream: true`. SSE frames contain cumulative text; successful completion includes `finish_reason` and ends with `data: [DONE]`.
-- Retained-KV queries must extend the exact acknowledged token prefix. The service manages the native session; a supplied `session_params` may only be `{"id": "<session>"}` on a query with KV retention enabled.
+- Retained-KV queries extend the exact acknowledged token prefix. A query may resend that prefix, or send only the new tokens plus `memt_append: {"context_len": N, "prefix_hash": H}` where `N`/`H` are the length and BLAKE2b-128 digest of the prefix the service has acknowledged. The service rejects a mismatched proof with `Continuation prefix mismatch; resend the full acknowledged history`; the client should then resend the full history once. The digest only removes the O(context) request body, never the prefix itself.
+- A create, restore or reopen empties the native session, so the first query of that session must carry the full prefix (or a delta the service can expand); only subsequent turns may send deltas.
+- A supplied `session_params` may only be `{"id": "<session>"}` on a query with KV retention enabled.
+- An eviction that drops KV reports `retain_kv: false` and `degraded: true`. If the restored snapshot has committed memory (`has_memory: true`), the client continues in memory mode and sends only the new tokens. If it has none, the conversation exists only in the token prefix: the client must replay the full history (`replay` mode), or the model would answer without its context.
 - Hybrid GDN checkpoints (Nano and dense Qwen3.5) restore memory only. Their hybrid KV pool has separate full-attention and mamba storage, so eviction does not write a session KV copy; a restored session starts with an empty native KV and is re-prefilled.
 
 ### Errors and recovery
@@ -520,7 +538,7 @@ The checkpoint's `config.json` identifies the model:
 | Adapted Qwen2 | `memt_qwen2` | `["MemTQwen2ForCausalLM"]` | `MemTQwen2Config` |
 | Adapted dense Qwen3.5 | `memt_qwen3_5_dense` | `["MemTQwen35DenseForCausalLM"]` | `MemTQwen35DenseConfig` |
 
-The optional top-level `memt_runtime` contains only `max_sessions_per_rank`, `max_inflight_commits_per_rank` and `min_kv_tokens`, all positive integers. The launcher merges defaults, checkpoint values, JSON runtime overrides and explicit capacity arguments in that order. Without overrides, each field defaults to 1; the supplied scripts set the deployment values shown above.
+The optional top-level `memt_runtime` contains only `max_sessions_per_rank`, `max_inflight_commits_per_rank` and `min_kv_tokens`. The launcher merges defaults, checkpoint values, JSON runtime overrides and explicit capacity arguments in that order. `max_sessions_per_rank=0` auto-sizes the resident set from the KV budget at pool allocation; the other fields must be positive. Without overrides, each field defaults to 1; the supplied scripts set the deployment values shown above.
 
 Weights must be unquantized BF16 safetensors. The server uses its installed configuration and model classes without executing checkpoint Python model code.
 

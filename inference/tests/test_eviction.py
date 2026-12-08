@@ -91,6 +91,86 @@ class EvictionPolicyTest(unittest.TestCase):
         self.assertIsNone(sessions.eviction_victim(exclude=("idle",)))
 
 
+class QueryRetirementTest(unittest.TestCase):
+    """A KV query retires from the native request lifecycle, not a message."""
+
+    def sessions(self, probe):
+        sessions = WorkerSessions(make_pool())
+        sessions.create("s")
+        if probe is not None:
+            sessions.attach_native_idle(probe)
+        return sessions
+
+    def test_unstarted_query_blocks_even_when_native_is_idle(self):
+        sessions = self.sessions(lambda session: True)
+        sessions.prepare("memt|s|query|n1")
+        self.assertTrue(sessions.has_active_request("s"))
+
+    def test_started_and_inflight_query_blocks(self):
+        sessions = self.sessions(lambda session: False)
+        rid = "memt|s|query|n1"
+        sessions.prepare(rid)
+        sessions.started(rid)
+        self.assertTrue(sessions.has_active_request("s"))
+
+    def test_started_and_retired_query_is_evictable(self):
+        sessions = self.sessions(lambda session: True)
+        rid = "memt|s|query|n1"
+        sessions.prepare(rid)
+        sessions.started(rid)
+        self.assertFalse(sessions.has_active_request("s"))
+        self.assertEqual(sessions.eviction_victim(), "s")
+
+    def test_memory_only_query_needs_the_explicit_mark(self):
+        sessions = self.sessions(lambda session: None)
+        rid = "memt|s|query|n1"
+        sessions.prepare(rid)
+        sessions.started(rid)
+        self.assertTrue(sessions.has_active_request("s"))
+        sessions.complete(rid)
+        self.assertFalse(sessions.has_active_request("s"))
+
+    def test_commit_always_owns_its_session(self):
+        sessions = self.sessions(lambda session: True)
+        sessions.begin("s", "t1")
+        rid = "memt|s|commit:4|n1"
+        sessions.prepare(rid, "t1")
+        sessions.started(rid)
+        self.assertTrue(sessions.has_active_request("s"))
+
+    def test_lazy_prepare_refreshes_recency(self):
+        sessions = self.sessions(lambda session: True)
+        sessions.last_accessed["s"] = 0.0
+        sessions.prepare_query("memt|s|query|n1")
+        self.assertGreater(sessions.last_accessed["s"], 0.0)
+
+
+class NativeIdleProbeTest(unittest.TestCase):
+    def test_missing_controller_or_session_is_unknown(self):
+        from types import SimpleNamespace
+
+        from memt_sglang.runtime.kv import native_idle
+
+        self.assertIsNone(native_idle(SimpleNamespace(), "s"))
+        controller = SimpleNamespace(sessions={})
+        self.assertIsNone(
+            native_idle(SimpleNamespace(session_controller=controller), "s")
+        )
+
+    def test_inflight_flag_is_reflected(self):
+        from types import SimpleNamespace
+
+        from memt_sglang.runtime.kv import native_idle
+
+        controller = SimpleNamespace(
+            sessions={"s": SimpleNamespace(_inflight=True)}
+        )
+        scheduler = SimpleNamespace(session_controller=controller)
+        self.assertFalse(native_idle(scheduler, "s"))
+        controller.sessions["s"]._inflight = False
+        self.assertTrue(native_idle(scheduler, "s"))
+
+
 class DeferredSnapshotTest(unittest.TestCase):
     def setUp(self):
         self._temporary = tempfile.TemporaryDirectory()

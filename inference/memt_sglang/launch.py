@@ -157,6 +157,40 @@ def prepare(argv):
         "GMMR mirrors that survive loss of that file (gmmr). Defaults to "
         "MEMT_STATE_BACKEND when set, else file.",
     )
+    parser.add_argument(
+        "--lazy-prepare",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Register a query on its first forward and retire it from the "
+        "native request lifecycle (default). --no-lazy-prepare restores the "
+        "explicit per-turn prepare/fence control calls.",
+    )
+    parser.add_argument(
+        "--kv-policy",
+        choices=("cost", "fixed"),
+        help="KV retention decision: online cost model (default) or fixed caps",
+    )
+    parser.add_argument(
+        "--kv-retain-max-tokens",
+        type=int,
+        help="Hard cap on the captured prefix length; 0 disables the cap",
+    )
+    parser.add_argument(
+        "--host-kv-sessions",
+        type=int,
+        help="Sessions whose evicted KV copy stays in host memory (default 64)",
+    )
+    parser.add_argument(
+        "--host-kv-bytes",
+        type=int,
+        help="Host KV staging budget in bytes (default 8 GiB)",
+    )
+    parser.add_argument(
+        "--session-context-tokens",
+        type=int,
+        help="Context length reserved per resident session when sizing the "
+        "pool (default: model window, capped at 32768)",
+    )
     options, rest = parser.parse_known_args(argv)
     from memt_sglang.runtime.config import control_timeout_seconds
 
@@ -168,6 +202,18 @@ def prepare(argv):
         # Only an explicit flag overrides the environment; otherwise an exported
         # MEMT_STATE_BACKEND still applies, and control.py defaults to file.
         os.environ["MEMT_STATE_BACKEND"] = options.state_backend
+    if options.lazy_prepare is not None:
+        os.environ["MEMT_LAZY_PREPARE"] = "1" if options.lazy_prepare else "0"
+    for flag, name in (
+        ("kv_policy", "MEMT_KV_POLICY"),
+        ("kv_retain_max_tokens", "MEMT_KV_RETAIN_MAX_TOKENS"),
+        ("host_kv_sessions", "MEMT_HOST_KV_SESSIONS"),
+        ("host_kv_bytes", "MEMT_HOST_KV_BYTES"),
+        ("session_context_tokens", "MEMT_SESSION_CONTEXT_TOKENS"),
+    ):
+        value = getattr(options, flag)
+        if value is not None:
+            os.environ[name] = str(value)
     timeout = control_timeout_seconds()
     path = Path(options.model_path).expanduser().resolve()
     raw = (path / "config.json").read_bytes()

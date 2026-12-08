@@ -25,6 +25,9 @@ from memt_sglang.runtime.config import (
     snapshot_retention,
 )
 from memt_sglang.runtime.kv import close_kv, kv_status, open_kv, reset_kv
+from memt_sglang.runtime.session_kv import dropped as kv_dropped
+from memt_sglang.runtime.session_kv import forget_dropped as forget_kv_dropped
+from memt_sglang.runtime.session_kv import kv_path as session_kv_path
 from memt_sglang.runtime.session_kv import restore as restore_session_kv
 from memt_sglang.runtime.session_kv import swap_out as swap_out_session_kv
 from memt_sglang.runtime.snapshots import (
@@ -36,6 +39,7 @@ from memt_sglang.runtime.snapshots import (
     save_snapshot,
     snapshot_key,
     staged,
+    unstage,
     wait_snapshot,
 )
 
@@ -84,12 +88,32 @@ class ControlChannel:
         if pending and value["rank"] == pending[0] and not pending[1].done():
             pending[1].set_result(value)
 
+    def notify(self, rank, action, **payload):
+        """Dispatch a control action without waiting for its reply.
+
+        Used for off-path bookkeeping (a finished query no longer blocks
+        eviction); the worker's reply is dropped by ``receive``.
+        """
+        from sglang.srt.managers.io_struct import GetInternalStateReq
+
+        rid = PREFIX + json.dumps(
+            {"id": uuid4().hex, "rank": rank, "action": action, **payload},
+            separators=(",", ":"),
+        )
+        self.manager.auto_create_handle_loop()
+        self.manager._dispatch_to_scheduler(GetInternalStateReq(rid=rid))
+
 
 class WorkerControl:
     def __init__(self, scheduler):
         self.scheduler = scheduler
         self.runtime = scheduler.tp_worker.model_runner.model.memt_runtime
         self.sessions = self.runtime.worker_sessions
+        from memt_sglang.runtime.kv import native_idle
+
+        self.sessions.attach_native_idle(
+            lambda session: native_idle(self.scheduler, session)
+        )
 
     def dispatch(self, envelope):
         # Every control action counts as one touch; refresh LRU before dispatch.
@@ -100,12 +124,14 @@ class WorkerControl:
             "create": "_create",
             "begin": "_begin",
             "prepare": "_prepare",
+            "complete": "_complete",
             "fence": "_fence",
             "publish": "_publish",
             "abort": "_abort",
             "status": "_status",
             "memory_read": "_memory_read",
             "kv_reset": "_kv_reset",
+            "release_kv": "_release_kv",
             "reset": "_reset",
             "close": "_close",
             "export": "_export",
@@ -183,6 +209,28 @@ class WorkerControl:
         metrics.observe(
             "create.restore_kv_ms", (time.monotonic() - kv_started) * 1000.0
         )
+        # A retained-KV session whose copy was dropped by the retention cap or
+        # the cost policy comes back as memory only. Native continuation is
+        # impossible without that prefix, so close the native session and report
+        # the downgrade: the service then stops requiring a KV prefix and the
+        # client replays just the new tokens, exactly like a memory-only session.
+        options = self._snapshot_options()
+        if not restored_kv:
+            # A create that did not install KV must not leave a host copy for
+            # this id: the native session starts empty, so the next capture
+            # would append to a prefix this session never had.
+            unstage(snapshot_key(session, options["backend"]), "kv")
+        degraded = (
+            restored
+            and not restored_kv
+            and session in self.runtime.kv_sessions
+            and kv_dropped(session, options["directory"], options["rank"])
+        )
+        if degraded:
+            close_kv(self.scheduler, session)
+            self.runtime.kv_sessions.remove(session)
+            forget_kv_dropped(session, options["directory"], options["rank"])
+            metrics.inc("kv.degraded")
         metrics.inc("create.count")
         metrics.inc("create.evicted_total", len(evicted))
         if evicted:
@@ -201,6 +249,8 @@ class WorkerControl:
             "evicted": evicted,
             "restored": restored,
             "restored_kv": restored_kv,
+            "retain_kv": session in self.runtime.kv_sessions,
+            "degraded": degraded,
         }
 
     def _restore_kv(self, session):
@@ -314,7 +364,9 @@ class WorkerControl:
         # Every rank owns a KV shard, so every rank swaps its own copy out, and
         # the capture has to happen while the slot still owns its rows.
         kv_started = time.monotonic()
-        pending = swap_out_session_kv(
+        last = self.sessions.last_accessed.get(victim)
+        idle_ms = 0.0 if last is None else max(0.0, (time.monotonic() - last) * 1000.0)
+        swap_out_session_kv(
             self.scheduler,
             victim,
             key=key,
@@ -323,6 +375,8 @@ class WorkerControl:
             rank=options["rank"],
             retention=self._retention(),
             wait=kv_sync(),
+            has_memory=has_memory,
+            idle_ms=idle_ms,
         )
         metrics.observe(
             "evict.kv_submit_ms", (time.monotonic() - kv_started) * 1000.0
@@ -356,11 +410,25 @@ class WorkerControl:
             return None
         return self.sessions.eviction_cost
 
+    def _complete(self, envelope):
+        """Fire-and-forget: a finished query no longer blocks eviction."""
+        self.sessions.complete(envelope.get("request_id"))
+        return {"complete": True}
+
     def _begin(self, envelope):
         session = envelope["session"]
+        previous = envelope.get("previous")
+        if previous:
+            self._fence({"session": session, "request_id": previous})
         self.sessions.begin(session, envelope["transaction"])
 
     def _prepare(self, envelope):
+        previous = envelope.get("previous")
+        if previous:
+            # Retire the previous successful query before registering the next
+            # one. This is the deferred half of the fence, so a steady-state
+            # turn needs one control round trip instead of two.
+            self._fence({"session": envelope["session"], "request_id": previous})
         self.sessions.prepare(
             envelope["request_id"],
             envelope.get("transaction"),
@@ -380,6 +448,14 @@ class WorkerControl:
         self.sessions.fence(session, rid)
         for key in ids:
             self.scheduler.abort_request(AbortReq(rid=key))
+        # Retiring a query and observing its KV state are one scheduler turn
+        # apart; returning both here saves a second control round trip on every
+        # turn, which is visible at short context.
+        if session in self.runtime.kv_sessions:
+            return {
+                **self.sessions.status(session),
+                "kv": kv_status(self.scheduler, session),
+            }
 
     def _publish(self, envelope):
         session = envelope["session"]
@@ -433,11 +509,26 @@ class WorkerControl:
             raise SessionError("Session does not retain native KV")
         reset_kv(self.scheduler, session)
 
+    def _release_kv(self, envelope):
+        """Stop retaining native KV but keep the session and its memory.
+
+        A client that has published memory no longer needs a KV copy for
+        continuation; releasing it explicitly is how the retained-KV contract is
+        downgraded without silently changing what later queries must send.
+        """
+        session = envelope["session"]
+        self.sessions.require(session)
+        if session in self.runtime.kv_sessions:
+            close_kv(self.scheduler, session)
+            self.runtime.kv_sessions.remove(session)
+        return {"retain_kv": session in self.runtime.kv_sessions}
+
     def _reset(self, envelope):
         session = envelope["session"]
         if session in self.runtime.kv_sessions:
             reset_kv(self.scheduler, session)
         self.sessions.reset(session)
+        self._discard_kv_copy(session)
 
     def _close(self, envelope):
         session = envelope["session"]
@@ -445,6 +536,7 @@ class WorkerControl:
             close_kv(self.scheduler, session)
             self.runtime.kv_sessions.remove(session)
         self.sessions.reset(session, close=True)
+        self._discard_kv_copy(session)
 
     def _snapshot_slot(self, envelope, *, require_transaction):
         session = envelope["session"]
@@ -478,6 +570,22 @@ class WorkerControl:
                         "Snapshot codec does not match the server's HF identity"
                     )
         return options
+
+    def _discard_kv_copy(self, session):
+        """Drop both tiers of a KV copy when the session id may be reused.
+
+        A host-staged copy outlives a close unless it is removed here; the next
+        create with the same id could otherwise install KV computed for a
+        different conversation.
+        """
+        options = self._snapshot_options()
+        unstage(snapshot_key(session, options["backend"]), "kv")
+        path = session_kv_path(options["directory"], session, options["rank"])
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _import(self, envelope):
         # require_transaction=False: auto-restore after create passes through
@@ -594,6 +702,8 @@ class WorkerControl:
         # follows the same policy as a capacity eviction, so its disk write is
         # deferred unless MEMT_KV_SYNC asks for an inline copy. A restore waits
         # for the queued write, or reads the host-staged copy.
+        last = self.sessions.last_accessed.get(victim)
+        idle_ms = 0.0 if last is None else max(0.0, (time.monotonic() - last) * 1000.0)
         swap_out_session_kv(
             self.scheduler,
             victim,
@@ -603,6 +713,8 @@ class WorkerControl:
             rank=options["rank"],
             retention=self._retention(),
             wait=kv_sync(),
+            has_memory=has_memory,
+            idle_ms=idle_ms,
         )
         if victim in self.runtime.kv_sessions:
             close_kv(self.scheduler, victim)
