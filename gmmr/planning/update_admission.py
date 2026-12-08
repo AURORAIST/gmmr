@@ -22,9 +22,11 @@ class _UpdateReadPolicy:
     def read_regions(self, output):
         if output != self.transition.new_region:
             raise ValueError("transition output mismatch")
-        return tuple(ReadRegion(0, r) for r in self.transition.preserve) + tuple(
-            self.policy.read_regions(output)
-        )
+        # Stream preservation and adapter reads into PageOutputPlan's
+        # bounded collector instead of concatenating unbounded tuples.
+        for region in self.transition.preserve:
+            yield ReadRegion(0, region)
+        yield from self.policy.read_regions(output)
 
     def workspace_bytes(self, output):
         return self.policy.workspace_bytes(output)
