@@ -6,7 +6,7 @@ PageVersions. This is a plan, not an executor or proof of operator algebra.
 """
 
 from dataclasses import dataclass
-from itertools import product
+from ..core.page_resolver import iter_coordinates
 from typing import Protocol, Sequence
 
 import numpy as np
@@ -193,7 +193,7 @@ class PageOutputPlan:
 
     def iter_tiles(self):
         axes = self.output.layout.axis_order
-        for values in product(*(range(self.output.page_grid[a]) for a in axes)):
+        for values in iter_coordinates(*(range(self.output.page_grid[a]) for a in axes)):
             coordinate = [0] * self.output.rank
             for axis, value in zip(axes, values, strict=True):
                 coordinate[axis] = value
