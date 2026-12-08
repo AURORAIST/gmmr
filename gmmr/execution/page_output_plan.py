@@ -15,7 +15,7 @@ from .._internal import host_window
 from ..core.descriptor import MatrixDescriptor
 from ..core.page_resolver import PageResolver
 from ..core.region import Region
-from ..errors import StreamingPlanError
+from ..errors import StreamingPlanError, ResourceBudgetExceeded
 from .streaming import AccessPlan
 
 
@@ -124,7 +124,20 @@ class PageOutputPlan:
         runtime._ensure_open()
         coordinate = tuple(coordinate)
         output = self.output.page_valid_region(coordinate)
-        reads = tuple(self.policy.read_regions(output))
+        # Bound each individual plan before extending its retained lists.
+        # This is an admission ceiling, not a lifetime reservation.
+        with runtime._metadata_lock:
+            metadata_limit = max(0, runtime.budget.cached_metadata_entries
+                                 - runtime._metadata_entry_count())
+        def check_entries(count):
+            if count > metadata_limit:
+                raise ResourceBudgetExceeded("Tile dependency metadata exceeds available entry budget")
+        reads_list = []
+        for read in self.policy.read_regions(output):
+            check_entries(len(reads_list) + 1)
+            reads_list.append(read)
+        reads = tuple(reads_list)
+        del reads_list
         workspace = self.policy.workspace_bytes(output)
         if type(workspace) is not int or workspace < 0:
             raise ValueError("workspace_bytes must be a nonnegative integer")
@@ -161,10 +174,12 @@ class PageOutputPlan:
                         input_bytes += size
                         if input_bytes > residency.capacity_bytes or input_bytes > pool.capacity_bytes:
                             raise StreamingPlanError("Declared dependency Pages exceed residency capacity")
+                        check_entries(len(reads) + 2 * (len(pages) + 1) + len(fragments))
                         seen[key] = len(pages)
                         pages.append(InputPage(
                             read.source, coord, key, version.valid_region, version.dtype, size
                         ))
+                    check_entries(len(reads) + 2 * len(pages) + len(fragments) + 1)
                     fragments.append(ReadFragment(
                         index, seen[key], frag.page_local_region, frag.output_region
                     ))
