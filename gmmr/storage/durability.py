@@ -595,16 +595,19 @@ def _fsync_file(path: Path) -> None:
 
 
 def _fsync_directory(path: Path) -> None:
+    """Require directory durability on POSIX; never hide an I/O failure."""
+    if os.name == "nt":
+        # Python's POSIX directory-fsync interface is not available here.
+        # Keep the journal rather than claiming a durable checkpoint reset.
+        raise StorageFailure("durable directory checkpoint sync is unsupported on Windows")
     try:
-        descriptor = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(descriptor)
-    except OSError:
-        pass
-    finally:
-        os.close(descriptor)
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        raise StorageFailure(f"cannot fsync checkpoint directory {path}: {exc}") from exc
 
 
 def _validate_references(root: Path, builder: _StateBuilder) -> None:
@@ -819,6 +822,9 @@ class DurabilityManager:
     def checkpoint(self, runtime) -> None:
         if self.crashed:
             return
+        if self.config.fsync and os.name == "nt":
+            # Retain the authoritative journal; no unsafe checkpoint reset.
+            return
         payload = {
             "schema": SCHEMA_VERSION,
             "last_seq": self.last_seq,
@@ -854,7 +860,7 @@ class DurabilityManager:
         self.journal.reset()
 
     def maybe_checkpoint(self, runtime) -> bool:
-        if self.crashed:
+        if self.crashed or (self.config.fsync and os.name == "nt"):
             return False
         if self.journal.size <= self.config.checkpoint_bytes:
             return False
