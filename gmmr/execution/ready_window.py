@@ -15,13 +15,17 @@ from ..errors import ResourceBudgetExceeded
 class DeferredReadyWindow:
     """A bounded Tile window with a lightweight coordinate-only deferred queue."""
 
-    def __init__(self, plan, tiles, *, window):
+    def __init__(self, plan, tiles, *, window, reserve=None, release=None):
         if type(window) is not int or window <= 0:
             raise ValueError("ready window must be a positive integer")
         self.plan = plan
         self.window = window
         self._source = iter(tiles)
         self._deferred = deque()
+        if (reserve is None) != (release is None):
+            raise ValueError("reserve and release must be supplied together")
+        self._reserve = reserve
+        self._release = release
         self.deferred_peak = 0
         self.ready = list(islice(self._source, window))
 
@@ -33,14 +37,30 @@ class DeferredReadyWindow:
         raise ValueError("selector must return a coordinate from the supplied window")
 
     def _defer(self, coordinates):
+        coordinates = tuple(coordinates)
+        if self._reserve is not None and not self._reserve(len(coordinates)):
+            raise ResourceBudgetExceeded("Deferred Tile metadata budget exhausted")
         self._deferred.extend(coordinates)
         self.deferred_peak = max(self.deferred_peak, len(self._deferred))
+
+    def _take_deferred(self):
+        coordinate = self._deferred.popleft()
+        if self._release is not None:
+            self._release(1)
+        return coordinate
+
+    def close(self):
+        count = len(self._deferred)
+        self._deferred.clear()
+        self.ready.clear()
+        if self._release is not None:
+            self._release(count)
 
     def refill(self):
         """Refill the active window from deferred coordinates, then the source."""
         while len(self.ready) < self.window:
             if self._deferred:
-                self.ready.append(self.plan.tile(self._deferred.popleft()))
+                self.ready.append(self.plan.tile(self._take_deferred()))
                 continue
             try:
                 self.ready.append(next(self._source))
@@ -70,7 +90,7 @@ class DeferredReadyWindow:
         deferred_remaining = len(self._deferred)
         while deferred_remaining:
             count = min(self.window, deferred_remaining)
-            coordinates = [self._deferred.popleft() for _ in range(count)]
+            coordinates = [self._take_deferred() for _ in range(count)]
             candidates = [self.plan.tile(coordinate) for coordinate in coordinates]
             try:
                 selected_coordinate = selector(tuple(candidates))
@@ -130,5 +150,5 @@ class DeferredReadyWindow:
         error.deferred_queue_peak = self.deferred_peak
         # No candidate can be executed to make progress. Release the retained
         # coordinates immediately instead of holding the full queue in traceback.
-        self._deferred.clear()
+        self.close()
         raise error from last_error
