@@ -333,7 +333,7 @@ def _rollback_candidates(runtime, pending_page_ids, shells, *, pack):
         runtime.page_version_store.delete(page_version_id)
         runtime.lifecycle.forget_unpublished(page_version_id)
     if pack is not None:
-        runtime.disk_store.release_pack(pack)
+        runtime.disk_store.abort_pack(pack)
     for handle, _object_id, _segment_id, _descriptor, _array in shells:
         _discard_shell(runtime, handle)
 

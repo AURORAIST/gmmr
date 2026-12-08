@@ -507,6 +507,29 @@ class DiskStore:
             pack.owned = False
             self._reclaim_pack(pack)
 
+    def abort_pack(self, pack):
+        """Discard an unpublished candidate pack without requiring a successful seal.
+
+        Rollback must remain possible when sealing/fsync itself is the failed
+        operation. Candidate extents are removed before this method is called.
+        """
+        with self._pack_lock:
+            if self._packs.get(pack.path) is not pack:
+                return
+            if pack.published_refs:
+                raise RuntimeError("cannot abort a pack with adopted Page extents")
+            pack.owned = False
+            pack.readable = False
+            writer = pack.writer
+            if not getattr(writer, "closed", True):
+                writer.close()
+            pack.close_reader()
+            with self._pack_lock:
+                self._reader_order.pop(pack.path, None)
+            pack.path.unlink(missing_ok=True)
+            del self._packs[pack.path]
+            self._pack_bytes -= pack.size
+
     def _reclaim_pack(self, pack):
         if not pack.owned and pack.published_refs == 0 and pack.path in self._packs:
             # Mark first so a racing reader cannot reopen between close and

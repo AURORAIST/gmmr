@@ -224,6 +224,120 @@ class GroupRecordImmutabilityTests(unittest.TestCase):
 
 
 class GroupedMatrixRollbackTests(unittest.TestCase):
+
+    def _assert_runtime_clean(self, runtime, before):
+        after = runtime.stats()
+        self.assertEqual(after.object_count, before.object_count)
+        self.assertEqual(after.manifest_count, before.manifest_count)
+        self.assertEqual(after.page_version_count, before.page_version_count)
+        self.assertEqual(after.disk_bytes, before.disk_bytes)
+        self.assertEqual(runtime._metadata_entry_count(), 0)
+        self.assertEqual(runtime.group_store.count(), 0)
+        self.assertEqual(runtime.lifecycle.pending_page_count, 0)
+        self.assertEqual(runtime._unpublished_roots, {})
+        self.assertEqual(runtime.disk_store._packs, {})
+        self.assertEqual(list(runtime.disk_store.packs_directory.glob("*.pack")), [])
+
+    def _new_runtime(self):
+        budget = ResourceBudget(
+            device_bytes=4096,
+            host_payload_bytes=16_384,
+            pinned_bytes=0,
+            storage_bytes=1 << 20,
+            cached_metadata_entries=1024,
+        )
+        return Runtime.open(device="cpu", budget=budget)
+
+    def test_seal_failure_can_abort_unsealed_pack(self):
+        runtime = self._new_runtime()
+        try:
+            before = runtime.stats()
+            with mock.patch.object(
+                runtime.disk_store, "seal_pack",
+                side_effect=OSError("injected pack fsync failure"),
+            ):
+                with self.assertRaisesRegex(OSError, "injected pack fsync failure"):
+                    runtime.create_grouped_matrices([
+                        (descriptor(), filled(2.0)),
+                        (descriptor(), filled(3.0)),
+                    ])
+            self._assert_runtime_clean(runtime, before)
+        finally:
+            runtime.close()
+
+    def test_partial_extent_adoption_rolls_back_every_adopted_extent(self):
+        runtime = self._new_runtime()
+        try:
+            before = runtime.stats()
+            original = runtime.disk_store.adopt_extent
+            calls = 0
+
+            def fail_second_adoption(page_version, extent):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise InjectedCrash("injected extent adoption failure")
+                return original(page_version, extent)
+
+            with mock.patch.object(
+                runtime.disk_store, "adopt_extent",
+                side_effect=fail_second_adoption,
+            ):
+                with self.assertRaisesRegex(InjectedCrash, "extent adoption failure"):
+                    runtime.create_grouped_matrices([
+                        (descriptor(), filled(2.0)),
+                        (descriptor(), filled(3.0)),
+                    ])
+            self._assert_runtime_clean(runtime, before)
+        finally:
+            runtime.close()
+
+    def test_manifest_build_failure_rolls_back_prior_manifest_and_segments(self):
+        runtime = self._new_runtime()
+        try:
+            before = runtime.stats()
+            original = runtime.manifest_store.put_manifest
+            calls = 0
+
+            def fail_second_output_manifest(manifest):
+                nonlocal calls
+                calls += 1
+                # The first two calls create the empty unpublished shells.
+                if calls == 4:
+                    raise InjectedCrash("injected second output Manifest failure")
+                return original(manifest)
+
+            with mock.patch.object(
+                runtime.manifest_store, "put_manifest",
+                side_effect=fail_second_output_manifest,
+            ):
+                with self.assertRaisesRegex(InjectedCrash, "second output Manifest"):
+                    runtime.create_grouped_matrices([
+                        (descriptor(), filled(2.0)),
+                        (descriptor(), filled(3.0)),
+                    ])
+            self._assert_runtime_clean(runtime, before)
+        finally:
+            runtime.close()
+
+    def test_group_record_failure_rolls_back_complete_candidate_set(self):
+        runtime = self._new_runtime()
+        try:
+            before = runtime.stats()
+            with mock.patch.object(
+                runtime.group_store, "put",
+                side_effect=InjectedCrash("injected GroupRecord write failure"),
+            ):
+                with self.assertRaisesRegex(InjectedCrash, "GroupRecord write failure"):
+                    runtime.create_grouped_matrices([
+                        (descriptor(), filled(2.0)),
+                        (descriptor(), filled(3.0)),
+                    ])
+            self._assert_runtime_clean(runtime, before)
+        finally:
+            runtime.close()
+
+
     def test_failed_pack_write_reclaims_all_unpublished_group_resources(self):
         budget = ResourceBudget(
             device_bytes=4096,
