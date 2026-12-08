@@ -9,7 +9,7 @@ from .._internal import (
     executor_uses_cuda, host_window, staged_store,
 )
 from .descriptor import LayoutDescriptor, MatrixDescriptor
-from ..errors import GroupNotFound, ManifestNotFound, ResourceBudgetExceeded, StreamingPlanError
+from ..errors import ResourceBudgetExceeded, StreamingPlanError
 from ..execution.overlap import OverlappedStreamingExecutor
 from .page_resolver import PageResolver
 from .region import Region
@@ -308,10 +308,13 @@ def _discard_shell(runtime, handle) -> None:
     object_id = handle.object_id
     manifest_id = runtime._unpublished_roots.pop(object_id, None)
     if manifest_id is not None:
-        try:
-            manifest = runtime.manifest_store.get_manifest(manifest_id)
-        except ManifestNotFound:
-            manifest = None
+        manifest = next(
+            (
+                item for item in runtime.manifest_store.all_manifests()
+                if item.manifest_id == manifest_id
+            ),
+            None,
+        )
         if manifest is not None:
             runtime.manifest_store.delete_manifest(manifest.manifest_id)
             runtime.manifest_store.delete_segment(manifest.segment_version_id)
@@ -341,11 +344,10 @@ def _rollback_metadata(runtime, segment_ids, manifest_ids, group_id):
         runtime.manifest_store.delete_manifest(manifest_id)
     for segment_id in segment_ids:
         runtime.manifest_store.delete_segment(segment_id)
-    if group_id is not None:
-        try:
-            runtime.group_store.delete(group_id)
-        except GroupNotFound:
-            pass
+    if group_id is not None and any(
+        item.group_id == group_id for item in runtime.group_store.all()
+    ):
+        runtime.group_store.delete(group_id)
 
 
 def _descriptors(runtime, sources, destination, output):
