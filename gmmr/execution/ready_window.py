@@ -42,15 +42,22 @@ class DeferredReadyWindow:
 
     def retain(self, tile):
         if self._retain_tile is not None:
+            if tile.coordinate in self._owned:
+                raise ValueError("Duplicate retained Tile coordinate")
             self._retain_tile(tile)
-            self._owned[tile.coordinate] = tile
+            try:
+                self._owned[tile.coordinate] = tile
+            except BaseException:
+                self._release_tile(tile)
+                raise
         return tile
 
     def release_selected(self, tile):
         if self._release_tile is not None:
-            owned = self._owned.pop(tile.coordinate, None)
+            owned = self._owned.get(tile.coordinate)
             if owned is not None:
                 self._release_tile(owned)
+                del self._owned[tile.coordinate]
 
     def _batch(self, source, count):
         return [self.retain(tile) for tile in islice(source, count)]

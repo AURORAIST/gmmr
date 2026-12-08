@@ -286,23 +286,30 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
                                 hint_coordinate, hint_cost = q, cost
                             # Keep only the winning coordinate, never a second Tile plan.
                             del candidate
-                    except KeyError:
-                        # A resident observation may become stale before metadata lookup.
+                    except (KeyError, ResourceBudgetExceeded):
+                        # Discovery is optional. Stale residency or an oversized
+                        # speculative plan must not obstruct canonical progress.
                         pass
                     if remaining_probes == 0:
                         break
                 rotation += i + 1 if count else 0
+            candidate = None
             if (hint_coordinate is not None and (best is None or hint_cost < best[0])
                     and runtime._try_reserve_planning_entries(1)):
                 try:
                     early.add(hint_coordinate)
+                    candidate = cursor.retain(plan.tile(hint_coordinate))
+                except ResourceBudgetExceeded:
+                    early.discard(hint_coordinate)
+                    runtime._release_planning_entries(1)
+                    clear_discovery()
                 except BaseException:
+                    early.discard(hint_coordinate)
                     runtime._release_planning_entries(1)
                     raise
-                candidate = cursor.retain(plan.tile(hint_coordinate))
-            elif best is not None:
+            if candidate is None and best is not None:
                 candidate = cursor.pop_selected(cursor.ready[best[1]].coordinate)
-            else:
+            elif candidate is None:
                 clear_discovery()
                 if drain is not None and drain():
                     continue
@@ -316,7 +323,11 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
             finally:
                 cursor.release_selected(candidate)
             del candidate
-            cursor.refill()
+            try:
+                cursor.refill()
+            except ResourceBudgetExceeded:
+                clear_discovery()
+                raise
     finally:
         try:
             cursor.close()

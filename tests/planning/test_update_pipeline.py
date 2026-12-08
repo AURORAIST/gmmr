@@ -230,3 +230,34 @@ def test_ready_window_shrinks_without_losing_coordinate():
     finally:
         cursor.close()
     assert used == 0
+
+
+def test_ready_window_close_releases_retry_coordinate():
+    from types import SimpleNamespace
+    from gmmr.errors import ResourceBudgetExceeded
+    from gmmr.execution.ready_window import DeferredReadyWindow
+
+    used = 0
+    def reserve(n):
+        nonlocal used
+        if used + n > 5:
+            return False
+        used += n
+        return True
+    def release(n):
+        nonlocal used
+        used -= n
+        assert used >= 0
+    def retain(tile):
+        if not reserve(4):
+            raise ResourceBudgetExceeded("test window budget")
+    def tile(q):
+        return SimpleNamespace(coordinate=q)
+    cursor = DeferredReadyWindow(
+        SimpleNamespace(tile=tile), (tile((i,)) for i in range(3)),
+        window=3, reserve=reserve, release=release,
+        retain_tile=retain, release_tile=lambda _: release(4))
+    assert used == 5
+    cursor.close()
+    cursor.close()
+    assert used == 0
