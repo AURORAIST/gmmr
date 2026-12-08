@@ -106,6 +106,11 @@ def run_sample(workload, mode, device="cpu", *, commit=None, trace_window=None):
                 publication = tx.commit()
                 sync()
                 commit_seconds = perf_counter() - t0
+                if publication.cleanup_errors:
+                    raise RuntimeError(
+                        "publication succeeded but transaction cleanup failed: "
+                        + "; ".join(publication.cleanup_errors)
+                    )
                 after_commit = rt.device_residency.stats()
                 resources = resource_report(rt)
                 check_clean(resources)
