@@ -61,3 +61,38 @@ def execute_update(runtime, handle, operator, *, sources=(), options=None,
             scratch=options.scratch, successor_hint=hint,
         )
         return UpdateResult(tx.commit(), report)
+
+
+def stage_bound_pages(tx, spec, policy, kernel, *, sources=(), options=None, stream=None):
+    """Stage a fixed-geometry full-Page subset in a caller-owned transaction.
+
+    Unlike execute_update, this never commits. Layer barriers remain under
+    the caller's control; repeated staging calls may overwrite previously
+    staged payloads (e.g. a cross-object pre-copy). All reads refer to frozen
+    snapshots, never the private staged state.
+    """
+    from ..core.transaction import Transaction
+    from .update_pipeline import stage_update_pipeline
+
+    if type(tx) is not Transaction:
+        raise TypeError("expected ordinary Transaction")
+    options = UpdateExecutionOptions(pipeline_depth=2) if options is None else options
+    if not isinstance(options, UpdateExecutionOptions) or options.pipeline_depth != 2:
+        raise ValueError("bound page staging requires depth 2")
+    with tx.runtime._execution_lock:
+        tx._ensure_open()
+        try:
+            if spec.target != tx.base_descriptor or tx.descriptor != tx.base_descriptor:
+                raise ValueError("bound page staging requires fixed geometry")
+            bound = compile_snapshot_update(spec, tx.handle, tx.base_snapshot)
+            admission = UpdateAdmission(bound, policy, tuple(sources))
+            for transition in bound.geometry.transitions():
+                if transition.kind not in ("INHERIT", "PRODUCE"):
+                    raise ValueError("bound page staging requires complete output Pages")
+            return stage_update_pipeline(
+                tx, admission, kernel, stream=stream, schedule=options.schedule,
+                ready_window=options.ready_window, scratch=options.scratch,
+            )
+        except BaseException:
+            tx._device_candidate_failed = True
+            raise
