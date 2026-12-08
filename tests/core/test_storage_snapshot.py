@@ -3,6 +3,7 @@ import numpy as np
 
 from gmmr import LayoutDescriptor, MatrixDescriptor, Region, Runtime
 from gmmr.errors import SnapshotClosed, SnapshotObjectMismatch
+from gmmr.core.snapshot import Snapshot
 
 
 def make_descriptor(shape, page_shape, dtype="float32"):
@@ -22,6 +23,23 @@ class HostStorageTests(unittest.TestCase):
     def tearDown(self):
         if self.runtime.snapshot_manager.active_count == 0:
             self.runtime.close()
+
+    def test_unregistered_snapshot_with_matching_ids_is_rejected(self):
+        source = np.arange(16, dtype=np.float32).reshape(4, 4)
+        handle = self.runtime.create_matrix(make_descriptor((4, 4), (2, 2)), source)
+        active = handle.snapshot()
+        forged = Snapshot(
+            self.runtime.runtime_id, handle.object_id,
+            active.manifest_id, active.generation, lambda snapshot: None,
+        )
+        try:
+            with self.assertRaises(SnapshotClosed):
+                handle.descriptor(forged)
+            with self.assertRaises(SnapshotClosed):
+                handle.read(snapshot=forged)
+        finally:
+            forged.close()
+            active.close()
 
     def test_create_and_read_full_rank2(self):
         source = np.arange(70, dtype=np.float32).reshape(10, 7)
