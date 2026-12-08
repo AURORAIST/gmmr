@@ -69,16 +69,25 @@ class SnapshotManager:
 
     def _release(self, snapshot_id: str, manifest_id: str) -> None:
         with self._lock:
-            active_manifest = self._active.pop(snapshot_id, None)
+            active_manifest = self._active.get(snapshot_id)
             if active_manifest is None:
                 return
             if active_manifest != manifest_id:
                 raise RuntimeError("Snapshot reference bookkeeping mismatch")
+            del self._active[snapshot_id]
             remaining = self._manifest_refcounts[manifest_id] - 1
             if remaining == 0:
                 del self._manifest_refcounts[manifest_id]
             else:
                 self._manifest_refcounts[manifest_id] = remaining
+
+    def is_active(self, snapshot: Snapshot) -> bool:
+        with self._lock:
+            return (
+                not snapshot.closed
+                and snapshot.runtime_id == self.runtime_id
+                and self._active.get(snapshot.snapshot_id) == snapshot.manifest_id
+            )
 
     def refcount(self, manifest_id: str) -> int:
         with self._lock:
