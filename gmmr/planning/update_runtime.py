@@ -52,7 +52,9 @@ def _managed_owners(runtime):
         try:
             owner.close()
         except BaseException as cleanup:
-            error.add_note(f"Update cleanup {key} remains pending: {cleanup}")
+            add_note = getattr(error, "add_note", None)
+            if add_note is not None:
+                add_note(f"Update cleanup {key} remains pending: {cleanup}")
         else:
             with runtime._metadata_lock:
                 del runtime._pending_update_cleanup[key]
