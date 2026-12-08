@@ -3,7 +3,8 @@
 This is read-only admission, not execution or an allocation reservation.
 The adapter certifies independence and declares all algorithm-specific reads.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from ..core.page_resolver import iter_coordinates
 
 from ..execution.page_output_plan import BoundSource, PageOutputPlan, ReadRegion, PagePlanSummary
 from .resource_availability import observe_resources
@@ -41,6 +42,7 @@ class UpdateAdmission:
     policy: object
     extra_sources: tuple = ()
     coordinates: tuple | None = None
+    coordinate_set: frozenset | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.bound, BoundUpdatePlan):
@@ -62,6 +64,7 @@ class UpdateAdmission:
             if regions != set(spec.writes):
                 raise ValueError("subset must exactly match declared full-Page writes")
             object.__setattr__(self, 'coordinates', tuple(sorted(coords)))
+            object.__setattr__(self, 'coordinate_set', frozenset(coords))
 
     @property
     def runtime(self):
@@ -72,10 +75,9 @@ class UpdateAdmission:
         return self.bound.geometry.spec.target
 
     def candidate_coordinates(self):
-        from itertools import product
         if self.coordinates is not None:
             return iter(self.coordinates)
-        return product(*(range(n) for n in self.output.page_grid))
+        return iter_coordinates(*(range(n) for n in self.output.page_grid))
 
     def page_plan(self, transition):
         self.bound._validate()
