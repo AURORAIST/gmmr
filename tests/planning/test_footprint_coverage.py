@@ -14,6 +14,7 @@ from gmmr.adapters.contract import (
 )
 from gmmr.adapters.reference import CopyOperation, PageAlignedPolicy, ReferenceAdapter
 from gmmr.errors import DataCorruption
+from gmmr.core.snapshot import Snapshot
 from gmmr.planning import BatchSpec, TaskSpec, VABPExecutor, VersionAwareCostModel
 from gmmr.planning.footprint import BatchBindings, ObjectReadFootprint
 
@@ -362,14 +363,15 @@ class BatchBindingsCloseErrorTests(unittest.TestCase):
             # remove the snapshot from rt's tracking before patching close().
             # Instead, we'll directly call bindings.close() outside the rt context
             # and let the error propagate before rt is closed.
-            original_close = snap.close
+            original_close = Snapshot.close
             call_count = [0]
-            def patched_close():
-                call_count[0] += 1
-                if call_count[0] == 1:
-                    raise boom
-                return original_close()
-            with patch.object(snap, 'close', side_effect=patched_close):
+            def patched_close(snapshot):
+                if snapshot is snap:
+                    call_count[0] += 1
+                    if call_count[0] == 1:
+                        raise boom
+                return original_close(snapshot)
+            with patch.object(Snapshot, "close", patched_close):
                 with self.assertRaises(RuntimeError) as cm:
                     bindings.close()
             self.assertIs(cm.exception, boom)
