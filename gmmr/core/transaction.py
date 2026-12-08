@@ -602,6 +602,10 @@ class Transaction:
                     changed_pages += 1
                     continue
 
+                if (self.descriptor.page_shape != self.base_descriptor.page_shape
+                        or self.descriptor.layout != self.base_descriptor.layout):
+                    raise RuntimeError("Relayout Page must have a staged payload")
+
                 old_page_version_id = self.base_segment.page_map.get(page_info.page_key)
                 if old_page_version_id is None:
                     raise RuntimeError(
