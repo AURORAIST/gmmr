@@ -252,7 +252,7 @@ class VABPExecutor:
             return stack.enter_context(destination.snapshot())
 
     def _preflight(self, batch: BatchSpec, bindings: BatchBindings):
-        """Build every task's GMMR AccessPlan before the first task can commit."""
+        """Preflight static tasks; defer dynamic update binding until dispatch."""
         admissions = {}
         storage_required = 0
         metadata_required = 0
