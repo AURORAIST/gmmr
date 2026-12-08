@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime
+from gmmr import LayoutDescriptor, MatrixDescriptor, ResourceBudget, Runtime, StorageConfig
 from gmmr.execution.page_output_plan import ReadRegion
 from gmmr.planning.update_admission import UpdateAdmission
 from gmmr.planning.update_compiler import UpdateSpec, compile_snapshot_update
@@ -130,3 +130,46 @@ def test_relayout_failure_does_not_publish_new_descriptor():
                 tx.commit()
         assert h.descriptor() == d
         np.testing.assert_array_equal(h.read(), original)
+
+
+@pytest.mark.parametrize("shape,page,epoch", [((10,), (2,), 0),
+                                             ((7,), (2,), 0),
+                                             ((8,), (4,), 1)])
+@pytest.mark.parametrize("fault", [None, "before_journal_write", "after_journal_fsync"])
+def test_durable_geometry_update_replay(tmp_path, shape, page, epoch, fault):
+    base = MatrixDescriptor("float32", (8,), (2,), LayoutDescriptor("c", (0,), 0))
+    target = MatrixDescriptor("float32", shape, page, LayoutDescriptor("c", (0,), epoch))
+    original = np.arange(8, dtype=np.float32)
+    expected = np.full(shape, 99, dtype=np.float32)
+    expected[:min(shape[0], 8)] = original[:min(shape[0], 8)]
+    armed = [False]
+
+    def inject(point):
+        if armed[0] and point == fault:
+            armed[0] = False
+            raise RuntimeError("injected geometry journal fault")
+
+    storage = StorageConfig(directory=tmp_path / "store", durable=True,
+                            fsync=False, fault_hook=inject)
+    budget = ResourceBudget(device_bytes=128)
+    with Runtime.open(device="cpu", budget=budget, storage=storage) as rt:
+        h = rt.create_matrix(base, original)
+        object_id = h.object_id
+        with h.snapshot() as old, h.begin_transaction() as tx:
+            plan = compile_snapshot_update(UpdateSpec(target, fill_new=True), h, old)
+            stage_update(tx, UpdateAdmission(plan, PreservePolicy()), preserve_kernel)
+            if fault is None:
+                assert tx.commit().committed
+            else:
+                armed[0] = True
+                with pytest.raises(RuntimeError, match="injected geometry"):
+                    tx.commit()
+            np.testing.assert_array_equal(h.read(snapshot=old), original)
+        assert rt.snapshot_manager.active_count == 0
+        rt._durability.crashed = True
+
+    with Runtime.open(device="cpu", budget=budget, storage=storage) as recovered:
+        h = recovered.open_matrix(object_id)
+        committed = fault != "before_journal_write"
+        assert h.descriptor() == (target if committed else base)
+        np.testing.assert_array_equal(h.read(), expected if committed else original)
