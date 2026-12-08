@@ -244,11 +244,15 @@ class GroupHandle:
                         transaction._published = True
                         transaction._prepared = None
                         transaction._release_pending_best_effort(prepared.page_versions)
-                    error.add_note("Group journal decision may be durable; reopen before retrying")
+                    add_note = getattr(error, "add_note", None)
+                    if add_note is not None:
+                        add_note("Group journal decision may be durable; reopen before retrying")
                 try:
                     self._abort_staged()
                 except BaseException as cleanup:
-                    error.add_note(f"Group cleanup remains incomplete: {cleanup}")
+                    add_note = getattr(error, "add_note", None)
+                    if add_note is not None:
+                        add_note(f"Group cleanup remains incomplete: {cleanup}")
                 raise
 
             # Mark every member non-abortable before any cleanup can fail.
