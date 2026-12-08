@@ -119,8 +119,8 @@ class TaskSpec:
         object.__setattr__(self, "after", tuple(self.after))
         if any(not isinstance(task_id, str) or not task_id for task_id in self.after):
             raise ValueError("after entries must be non-empty task ID strings")
-        if not self.sources:
-            raise ValueError("a task must have at least one source")
+        if not self.sources and self.kind != "update":
+            raise ValueError("a task must have at least one source (update uses its destination as input zero)")
         if self.kind == "reduce" and (len(self.sources) != 1 or self.destination is not None):
             raise ValueError("reduce requires one source and no destination")
 
