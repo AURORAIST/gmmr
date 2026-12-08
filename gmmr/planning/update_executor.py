@@ -29,8 +29,6 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
         raise ValueError("ready_window must be a positive integer")
     if type(pipeline_depth) is not int or pipeline_depth not in (1, 2):
         raise ValueError("pipeline_depth must be 1 or 2")
-    if pipeline_depth == 2 and schedule == "ve-vabp":
-        raise NotImplementedError("VE-VABP resident discovery is not yet integrated with pipeline")
     if scratch is not None and pipeline_depth != 2:
         raise NotImplementedError("named scratch currently requires the update pipeline")
     with tx.runtime._execution_lock:
