@@ -207,7 +207,7 @@ class BatchBindings:
                             )
                             self._validate_adapter_binding(
                                 task, task.destination, destination_snapshot,
-                                destination=True,
+                                destination=(task.kind != "update"),
                             )
                     if task.read_mode == "after_dependencies":
                         unique_handles = {}
