@@ -26,5 +26,13 @@ __all__ = [
     "ConformanceCheck", "ConformanceReport", "run_conformance",
     "ReferenceAdapter", "UpdateOperator", "UpdateExecutionOptions",
     "build_update_operator", "UpdateSpec", "PageTransition", "BoundSource",
-    "ReadRegion", "PageOutputDecomposition", "PageTilePlan", "TileScratch",
+    "ReadRegion", "PageOutputDecomposition", "PageTilePlan", "TileScratch", "UpdateResult",
 ]
+
+
+def __getattr__(name):
+    # Keep result import lazy: update_runtime itself imports the adapter SPI.
+    if name == "UpdateResult":
+        from ..planning.update_runtime import UpdateResult
+        return UpdateResult
+    raise AttributeError(name)
