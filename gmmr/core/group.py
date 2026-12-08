@@ -98,6 +98,32 @@ class GroupTransaction(Transaction):
             self.group._stage(self)
             return None
 
+    def rollback(self) -> None:
+        """Discard this staged candidate and detach it from the Group.
+
+        A GroupTransaction is prepared by commit() but is not published
+        until GroupHandle.commit(). The inherited Transaction.rollback()
+        only clears the staging buffer; it does not remove the prepared
+        PageVersions/Manifest/Segment or the transaction from the Group's
+        pending set. That would allow a later group commit to publish a
+        transaction the caller explicitly rolled back.
+        """
+        with self.runtime._metadata_lock:
+            self.runtime._ensure_open()
+            if self._closed:
+                return
+            prepared = self._prepared
+            if prepared is not None:
+                # Keep the transaction attached if cleanup fails so the caller
+                # can retry rollback; never silently report a successful abort.
+                self._discard_prepared(prepared)
+                self._prepared = None
+            try:
+                self.group._transactions.remove(self)
+            except ValueError:
+                pass
+            self._close()
+
 
 class GroupHandle:
     """Create group transactions and publish all of them with one CAS."""
