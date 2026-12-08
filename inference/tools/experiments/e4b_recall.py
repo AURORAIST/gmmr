@@ -17,9 +17,11 @@ Turns use the checkpoint's chat template. The question is multiple choice so a
 in the generated text. State bytes are read from the evicted files, so the table
 shows the actual per-session footprint.
 
-Note: the bundled adapted checkpoints ship an untrained (near-zero) memory block,
-so the memory arm continues from a context-free model. Use this harness with a
-trained block before reading anything into the memory row.
+Note: this harness measures the serving path, not the memory model. The bundled
+adapted checkpoints ship an untrained (near-zero) memory block, so their memory
+row reflects a context-free model. MemT-1.0's quality result
+(arXiv:2610.26825) is inherited; use official or trained weights to check that
+serving preserves it.
 
 Usage:
     MEMT_MODEL_ROOT=/models PYTHONPATH=$PWD \

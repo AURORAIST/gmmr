@@ -7,12 +7,22 @@ should either strengthen one of the claims below or stay out of scope.
 ## Thesis
 
 Existing LLM serving systems manage **request or prefix caches**. Agent sessions
-need **durable, mutable, bounded session state**. MemT makes session state a
-first-class scheduling resource instead of a best-effort cache entry.
+need **durable, mutable, bounded session state**. This serving layer makes
+session state a first-class scheduling resource instead of a best-effort cache
+entry.
 
 The unit of management is the session, not the request. A session owns latent
 state across turns, has a committed boundary, can be evicted and restored, and
 must not silently change meaning when that happens.
+
+## Inherited result
+
+The memory model itself is MemT-1.0's contribution, not this repository's: a
+persistent state of constant size, trained memory quality, and the ~66x storage
+reduction at 128K history are established by the MemT tech report
+(arXiv:2610.26825). We take that result as given. What is new here is the
+serving layer that turns such a state into a schedulable, durable, evictable
+resource; the memory block is an input to this work, not a claim of it.
 
 ## The mismatch with current systems
 
@@ -63,15 +73,18 @@ are separated so a create waits for the small memory snapshot, not an unrelated
 O(context) KV fsync. Per-rank storage backends (`file`, `gmmr`) and bounded
 retention keep the directory finite.
 
-**C5. The model enabler, kept behind the abstraction.**
-A small trained memory block gives a fixed-size, exactly restorable state
-(`docs/ADAPTED_CHECKPOINTS.md`). The serving contract does not require a
+**C5. Serving a MemT-style state, not redefining it.**
+The memory block is inherited from MemT-1.0; `docs/ADAPTED_CHECKPOINTS.md`
+documents the adaptation format. The serving contract does not depend on a
 particular backbone: the same placement, protocol and storage paths drive a
 stock KV session and a latent-state session. The contribution is the resource
-abstraction; the memory block is how it becomes cheap.
+abstraction; the memory model's quality is MemT's result.
 
 ## What this is not
 
+- Not a claim about the memory model. Bounded-state quality and the ~66x storage
+  result belong to MemT-1.0 (arXiv:2610.26825); this repository evaluates serving
+  behaviour around that state.
 - Not a new attention kernel, KV compression scheme, or scheduler for a single
   sequence.
 - Not "faster than HiCache on every workload". In the resident short-context
@@ -97,20 +110,17 @@ abstraction; the memory block is how it becomes cheap.
 | --- | --- | --- |
 | H1 capacity elasticity | at fixed GPU memory and a p95 SLO, how many more sessions fit when state is O(1) instead of KV-sized? | sweep sessions vs context, compare memory-only, KV offload, recompute |
 | H2 inversion | is KV retention for spilled sessions ever net-positive? | measured cost model plus end-to-end goodput |
-| H3 quality under a bounded state | what does the latent state cost in task quality, and how does that scale with state budget? | **blocked:** bundled adaptations ship an untrained memory block; harness is `tools/experiments/e4b_recall.py` |
+| H3 representation cost | at equal (inherited) quality, which representation — latent, KV, tokens, recompute — minimises cost under capacity pressure? | measured state bytes and per-turn cost across representations |
 | H4 safety | can eviction and restart change an answer silently? | `tools/experiments/verify.py` contract checks |
 
-H1/H2 have single-GPU evidence today; H3 is the open question that decides
-whether "bounded" is a feature or a limitation, and H4 is implemented and
-tested.
+H1/H2 have single-GPU evidence today; H3 is a cost question with quality held
+fixed by MemT's result, not a quality experiment; H4 is implemented and tested.
 
-H3 status: the two bundled adapted checkpoints initialize the memory block to
-(near) zero (`f_down` is exactly zero, `g_down` std is 1e-3), so a memory-only
-session behaves like a context-free model. The first run of `e4b_recall` shows
-KV and replay answering 3/3 while memory-only answers 0/3, with and without
-eviction. This is a checkpoint limitation, not an eviction bug: the state round
-trip is exact, but there is no trained state to round-trip. No memory-only
-quality claim can be made until a trained block exists.
+Local assets: the bundled adapted checkpoints initialize the memory block to
+(near) zero, so they exercise the serving mechanism but not the inherited
+quality. `e4b_recall` on those assets reports memory-only 0/3 against KV 3/3 —
+a property of the local shell, not a result about MemT. Use official or trained
+weights for any quality number.
 
 ## Operating envelope
 
@@ -118,13 +128,15 @@ quality claim can be made until a trained block exists.
   pressure, session returns within the reuse horizon. p50 and tail both drop
   because the turn no longer replays the context.
 - **Neutral:** resident short-context sessions (8k), where HiCache's stateless
-  batch prefill is competitive; throughput still favours MemT.
+  batch prefill is competitive; throughput still favours this work.
 - **Weak:** one-shot requests with no session identity; nothing here applies.
 
 ## What would falsify the thesis
 
-- The latent state cannot preserve agent-task quality at a useful size; then
-  memory-only becomes a latency trick and the durable-state claim weakens.
+- The inherited memory quality does not survive the serving path — a state that
+  is correct inside the model but degraded by chunking, commit boundaries or
+  restore. Then the placement abstraction still holds, but its main enabler
+  needs fixing first.
 - KV offload becomes cheap enough at scale (very fast interconnect, large host
   tiers) that O(1) state stops mattering; then the placement abstraction still
   holds but its payoff shrinks.
@@ -135,8 +147,9 @@ quality claim can be made until a trained block exists.
 
 1. **Positioning (this document).** Freeze the claims; make docs and code say the
    same thing.
-2. **Quality.** Define exact versus bounded precisely; produce the
-   quality/capacity curve (H3). This is the gating experiment for the thesis.
+2. **Serving fidelity.** Show that eviction, restore and chunking preserve the
+   inherited quality (round-trip exactness plus recall on trained weights),
+   rather than re-deriving the memory model.
 3. **Scale.** At least a 7B-class backbone, tensor parallelism, 100+ sessions,
    real agent traces.
 4. **Baselines.** LMCache, Mooncake, vLLM APC, HiCache, stateless.
