@@ -61,18 +61,12 @@ def stage_update(tx, admission, kernel, *, stream=None, schedule="fifo", ready_w
                     raise RuntimeError("update pipeline staging coverage mismatch")
                 return report
             completed = 0
-            if schedule == "ve-vabp":
-                from .update_scheduler import iter_evolution_candidates
-                source = iter_evolution_candidates(admission, ready_window=ready_window)
-            elif schedule == "vabp":
-                from .update_scheduler import iter_vabp_candidates
-                source = iter_vabp_candidates(admission, ready_window=ready_window)
-            else:
-                source = admission.iter_page_plans()
-            with closing(source):
-                for item in source:
-                    transition, plan = item if schedule == "fifo" else (item.transition, item.plan)
-                    tile = plan.tile(transition.coordinate)
+            from .update_scheduler import iter_update_candidates
+            with closing(iter_update_candidates(
+                admission, schedule=schedule, ready_window=ready_window,
+            )) as source:
+                for candidate in source:
+                    transition, plan, tile = candidate.transition, candidate.plan, candidate.physical
                     reason = admission.obstruction(tile)
                     if reason is not None:
                         raise ResourceBudgetExceeded(
