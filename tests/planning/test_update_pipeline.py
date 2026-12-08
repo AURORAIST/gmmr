@@ -19,7 +19,7 @@ class Policy:
         return 0
 
 
-@pytest.mark.parametrize("schedule", ["fifo", "vabp"])
+@pytest.mark.parametrize("schedule", ["fifo", "vabp", "ve-vabp"])
 def test_pipeline_changed_pages(schedule):
     d = MatrixDescriptor("float32", (16,), (2,), LayoutDescriptor("c", (0,), 0))
     original = np.arange(16, dtype=np.float32)
@@ -64,3 +64,28 @@ def test_pipeline_failure_poison():
             with pytest.raises(RuntimeError, match="must roll back"):
                 tx.commit()
         np.testing.assert_array_equal(h.read(), original)
+
+
+def test_evolution_pipeline_discovers_warm_tail():
+    d = MatrixDescriptor("float32", (16,), (2,), LayoutDescriptor("c", (0,), 0))
+    original = np.arange(16, dtype=np.float32)
+    with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=256)) as rt:
+        h = rt.create_matrix(d, original)
+        with h.snapshot() as old, h.begin_transaction() as tx:
+            with h.lease_device_page((7,), snapshot=old):
+                pass
+            p = compile_snapshot_update(UpdateSpec(d, (Region.full(d.shape),)), h, old)
+            order = []
+
+            def kernel(inputs, output, workspace, tile, stream, transition):
+                order.append(tile.coordinate)
+                np.add(inputs.pages[0], 1, out=output)
+
+            report = stage_update(tx, UpdateAdmission(p, Policy()), kernel,
+                                  pipeline_depth=2, schedule="ve-vabp", ready_window=2)
+            assert report.tile_count == 8
+            assert order[0] == (7,)
+            assert sorted(order) == [(i,) for i in range(8)]
+            tx.commit()
+            np.testing.assert_array_equal(h.read(), original + 1)
+            np.testing.assert_array_equal(h.read(snapshot=old), original)
