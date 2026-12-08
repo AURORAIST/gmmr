@@ -194,6 +194,7 @@ def stage_prepared_heads(
             report = stage_bound_pages(
                 writer.transaction, spec, RecurrentHeadPolicy(), update_kernel,
                 sources=(BoundSource(plan.sources[0].handle, snapshot),),
+                coordinates=coordinates,
                 options=UpdateExecutionOptions(
                     schedule="ve-vabp", pipeline_depth=2,
                     ready_window=ready_window, scratch=scratch,
