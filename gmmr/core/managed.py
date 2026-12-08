@@ -255,6 +255,11 @@ def create_grouped_matrices(runtime, items):
         # 4. One durable journal append covers every Page, root and the group.
         published = False
         durable_committed = False
+        created_object_ids = []
+        shell_manifest_ids = {
+            object_id: runtime._unpublished_roots[object_id]
+            for _handle, object_id, _segment_id, _descriptor, _array in shells
+        }
         try:
             if runtime._durability is not None:
                 runtime._durability.record(
@@ -278,6 +283,7 @@ def create_grouped_matrices(runtime, items):
             # 5. Switch the in-memory visibility roots, then bind the group.
             for object_id, manifest_id in roots:
                 runtime.object_store.create(ObjectRecord(object_id, manifest_id))
+                created_object_ids.append(object_id)
                 runtime._unpublished_roots.pop(object_id, None)
             for object_id, _ in roots:
                 runtime.object_store.bind_group(object_id, group_id)
@@ -300,6 +306,12 @@ def create_grouped_matrices(runtime, items):
             if published:
                 # Non-durable Runtime: roots already switched; do not undo them.
                 raise
+            # A non-durable publication can still fail after creating one or
+            # more ObjectRecords. Remove those partial roots and restore the
+            # unpublished shell roots before ordinary candidate rollback.
+            for object_id in reversed(created_object_ids):
+                runtime.object_store.delete(object_id)
+                runtime._unpublished_roots[object_id] = shell_manifest_ids[object_id]
             _rollback_metadata(
                 runtime, created_segments, created_manifests, group_id
             )

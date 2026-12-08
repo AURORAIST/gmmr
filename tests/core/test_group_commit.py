@@ -440,6 +440,42 @@ class GroupedMatrixDurabilityTests(unittest.TestCase):
             runtime._closed = True
 
 
+
+    def test_nondurable_partial_group_binding_failure_rolls_back_all_roots(self):
+        runtime = Runtime.open(device="cpu", budget=self.budget)
+        try:
+            original = runtime.object_store.bind_group
+            calls = 0
+
+            def fail_second_binding(object_id, group_id):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise InjectedCrash("non-durable group binding failure")
+                return original(object_id, group_id)
+
+            with mock.patch.object(
+                runtime.object_store, "bind_group",
+                side_effect=fail_second_binding,
+            ):
+                with self.assertRaisesRegex(
+                    InjectedCrash, "non-durable group binding failure"
+                ):
+                    runtime.create_grouped_matrices([
+                        (descriptor(), filled(2.0)),
+                        (descriptor(), filled(3.0)),
+                    ])
+
+            self.assertEqual(runtime.object_store.count(), 0)
+            self.assertEqual(runtime.group_store.count(), 0)
+            self.assertEqual(runtime.manifest_store.count(), 0)
+            self.assertEqual(runtime.page_version_store.count(), 0)
+            self.assertEqual(runtime._unpublished_roots, {})
+            self.assertEqual(runtime.disk_store._packs, {})
+            self.assertEqual(list(runtime.disk_store.packs_directory.glob("*.pack")), [])
+        finally:
+            runtime.close()
+
     def test_post_fsync_group_binding_failure_preserves_durable_commit(self):
         runtime = self._open()
         recovered = None
