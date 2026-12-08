@@ -61,7 +61,7 @@ class DurabilityTestCase(unittest.TestCase):
 
     def open_runtime(self, **kwargs):
         kwargs.setdefault("device", "cpu")
-        kwargs.setdefault("storage", StorageConfig(directory=self.store, durable=True))
+        kwargs.setdefault("storage", StorageConfig(directory=self.store, durable=True, fsync=False))
         return Runtime.open(**kwargs)
 
     def matrix(self, runtime, fill=0.0, shape=(4, 4), page_shape=(2, 2)):
@@ -613,7 +613,7 @@ class CheckpointFailureTests(DurabilityTestCase):
     def test_commit_survives_checkpoint_failure(self):
         runtime = self.open_runtime(
             storage=StorageConfig(
-                directory=self.store, durable=True, checkpoint_bytes=0
+                directory=self.store, durable=True, fsync=False, checkpoint_bytes=0
             )
         )
         handle = self.matrix(runtime, fill=1.0)
