@@ -101,6 +101,24 @@ class DefaultModeTests(DurabilityTestCase):
 
 
 class CommitAndCheckpointTests(DurabilityTestCase):
+    def test_post_commit_checkpoint_failure_is_reported_without_false_rollback(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=1.0)
+        with mock.patch.object(
+            runtime._durability, "maybe_checkpoint",
+            side_effect=OSError("injected checkpoint failure"),
+        ):
+            transaction = handle.begin_transaction()
+            transaction.overwrite(np.full((4, 4), 9.0, dtype=np.float32))
+            receipt = transaction.commit()
+        self.assertTrue(receipt.committed)
+        self.assertTrue(any("OSError: injected checkpoint failure" in item
+                            for item in receipt.cleanup_errors))
+        self.assertFalse(runtime.durability_status["healthy"])
+        self.assertIn("injected checkpoint failure", runtime.durability_status["error"])
+        np.testing.assert_array_equal(handle.read(), np.full((4, 4), 9.0, dtype=np.float32))
+        runtime.close()
+
     def test_checkpoint_then_replay_matches(self):
         runtime = self.open_runtime()
         handle = self.matrix(runtime, fill=2.0)
