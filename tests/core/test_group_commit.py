@@ -403,6 +403,81 @@ class GroupedMatrixRollbackTests(unittest.TestCase):
             runtime.close()
 
 
+
+class GroupedMatrixDurabilityTests(unittest.TestCase):
+    def setUp(self):
+        self._temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.store = Path(self._temporary.name) / "store"
+        self.budget = ResourceBudget(
+            device_bytes=4096,
+            host_payload_bytes=16_384,
+            pinned_bytes=0,
+            storage_bytes=1 << 20,
+            cached_metadata_entries=1024,
+        )
+
+    def tearDown(self):
+        self._temporary.cleanup()
+
+    def _open(self, fault_hook=None):
+        return Runtime.open(
+            device="cpu",
+            budget=self.budget,
+            storage=StorageConfig(
+                directory=self.store, durable=True, fault_hook=fault_hook
+            ),
+        )
+
+    def test_crash_before_grouped_journal_write_recovers_no_partial_objects(self):
+        crash = CrashOnce()
+        crash.point = "before_journal_write"
+        runtime = self._open(crash)
+        with self.assertRaisesRegex(InjectedCrash, "before_journal_write"):
+            runtime.create_grouped_matrices([
+                (descriptor(), filled(2.0)),
+                (descriptor(), filled(3.0)),
+            ])
+        runtime.close()
+
+        recovered = self._open()
+        try:
+            self.assertEqual(recovered.stats().object_count, 0)
+            self.assertEqual(recovered.stats().manifest_count, 0)
+            self.assertEqual(recovered.stats().page_version_count, 0)
+            self.assertEqual(recovered.group_store.count(), 0)
+            self.assertEqual(recovered.stats().disk_bytes, 0)
+        finally:
+            recovered.close()
+
+    def test_crash_after_grouped_journal_fsync_recovers_all_members(self):
+        crash = CrashOnce()
+        crash.point = "after_journal_fsync"
+        runtime = self._open(crash)
+        with self.assertRaisesRegex(InjectedCrash, "after_journal_fsync"):
+            runtime.create_grouped_matrices([
+                (descriptor(), filled(2.0)),
+                (descriptor(), filled(3.0)),
+            ])
+        object_ids = tuple(runtime._unpublished_roots)
+        group_id = runtime.group_store.all()[0].group_id
+        runtime.close()
+
+        recovered = self._open()
+        try:
+            group = recovered.open_group(group_id)
+            self.assertEqual(group.describe()["generation"], 0)
+            self.assertEqual(recovered.group_store.count(), 1)
+            self.assertEqual(recovered.stats().object_count, 2)
+            np.testing.assert_array_equal(
+                recovered.open_matrix(object_ids[0]).read(), filled(2.0)
+            )
+            np.testing.assert_array_equal(
+                recovered.open_matrix(object_ids[1]).read(), filled(3.0)
+            )
+        finally:
+            recovered.close()
+
+
 class GroupDurabilityTests(unittest.TestCase):
     def setUp(self):
         self._temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
