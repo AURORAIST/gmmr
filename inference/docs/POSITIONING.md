@@ -6,14 +6,17 @@ should either strengthen one of the claims below or stay out of scope.
 
 ## Thesis
 
-Existing LLM serving systems manage **request or prefix caches**. Agent sessions
-need **durable, mutable, bounded session state**. This serving layer makes
-session state a first-class scheduling resource instead of a best-effort cache
-entry.
+This repository is the **memory management layer** for MemT-style session
+memory inside SGLang. The memory representation and its quality come from
+MemT-1.0 (arXiv:2610.26825); what this work builds is the manager around it:
+where a session's memory lives, when it is captured or dropped, how it is
+restored, and what the client must resend when it is not.
 
-The unit of management is the session, not the request. A session owns latent
-state across turns, has a committed boundary, can be evicted and restored, and
-must not silently change meaning when that happens.
+The unit of management is the session, not the request. Like a page manager for
+latent memory, the layer owns admission, placement, eviction, write-back,
+restore, retention and a fault contract (explicit degradation). Existing serving
+systems manage request/prefix caches; agent sessions need durable, mutable,
+bounded memory that survives eviction and restart without changing meaning.
 
 ## Inherited result
 
@@ -21,8 +24,9 @@ The memory model itself is MemT-1.0's contribution, not this repository's: a
 persistent state of constant size, trained memory quality, and the ~66x storage
 reduction at 128K history are established by the MemT tech report
 (arXiv:2610.26825). We take that result as given. What is new here is the
-serving layer that turns such a state into a schedulable, durable, evictable
-resource; the memory block is an input to this work, not a claim of it.
+memory management layer that turns such a memory into a schedulable, durable,
+evictable resource; the memory block is an input to this work, not a claim of
+it.
 
 ## The mismatch with current systems
 
@@ -41,16 +45,16 @@ resource; the memory block is an input to this work, not a claim of it.
 
 ## Contributions
 
-**C1. A placement abstraction for heterogeneous session state.**
-A session can hold native KV, a latent recurrent state, or only the
-acknowledged tokens. Evicting it is one decision over
+**C1. A placement abstraction for heterogeneous session memory.**
+A session can hold native KV, a latent memory state, or only the acknowledged
+tokens. Evicting it is one decision over
 `RESIDENT / EXACT_RESTORE / OFFLOAD / RECOMPUTE`, with a component reporting
 measured per-token costs and an expected return probability
 (`memt_sglang/runtime/placement.py`). The decision surface is shared by all
-state kinds; storage backends stay behind it.
+memory kinds; storage backends stay behind it.
 
-**C2. An online policy whose default inverts the obvious rule.**
-Under capacity pressure, keeping KV for a session that was already evicted is a
+**C2. A retention policy whose default inverts the obvious rule.**
+Under capacity pressure, keeping KV for a memory that was already evicted is a
 net loss: the restore is O(context) and the session may not return. The policy
 therefore persists memory-only for spilled sessions and keeps KV for resident
 or short-context ones (`runtime/policy.py`). The rule is derived from measured
@@ -58,22 +62,22 @@ capture/restore/prefill costs and reuse probability, not from a token
 threshold. This is a design finding, not a tuning trick: it defines where KV
 retention is worth its cost.
 
-**C3. A protocol that makes eviction and restart semantically safe.**
+**C3. A restore protocol that makes eviction and restart semantically safe.**
 Committed boundaries, digest-checked delta continuation, an explicit
 `degraded` answer when KV was dropped, and durable per-session skip markers
 across process restarts (`runtime/control.py`, `runtime/session_kv.py`). The
 client always knows whether it must resend a prefix or may send only new
-tokens. Cache-style best effort is not enough once state is part of the answer.
+tokens. Cache-style best effort is not enough once memory is part of the answer.
 
-**C4. A substrate for O(1) session snapshots.**
-Latent state is captured with one device-to-host copy, staged in host memory,
+**C4. A write-back substrate for O(1) memory snapshots.**
+Latent memory is captured with one device-to-host copy, staged in host memory,
 written asynchronously, and restored locally before falling back to the shared
 file (`runtime/snapshots.py`, `runtime/session_kv.py`). Snapshot and KV writes
 are separated so a create waits for the small memory snapshot, not an unrelated
 O(context) KV fsync. Per-rank storage backends (`file`, `gmmr`) and bounded
 retention keep the directory finite.
 
-**C5. Serving a MemT-style state, not redefining it.**
+**C5. Managing a MemT-style memory, not redefining it.**
 The memory block is inherited from MemT-1.0; `docs/ADAPTED_CHECKPOINTS.md`
 documents the adaptation format. The serving contract does not depend on a
 particular backbone: the same placement, protocol and storage paths drive a
@@ -102,7 +106,7 @@ abstraction; the memory model's quality is MemT's result.
 | instance migration (ServerlessLLM-style) | engine instance | checkpoint/restore | per-session placement at turn granularity |
 | agent memory (MemGPT-style) | application records | lossy retrieval | capacity, SLO, serving integration |
 | recurrent/compressed state (Mamba/GDN, KV compression) | model internals | fixed or reduced state | multi-tenant capacity policy, protocol |
-| **this work** | **session** | **durable, mutable, bounded** | — |
+| **this work** | **session** | **durable, mutable, bounded memory** | — |
 
 ## Claims and evidence
 
