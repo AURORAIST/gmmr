@@ -1,6 +1,6 @@
 """Bounded VABP baseline for independent dynamic update Pages."""
 from dataclasses import dataclass
-from itertools import product
+from itertools import product, islice
 
 from ..errors import ResourceBudgetExceeded
 from ..execution.ready_window import DeferredReadyWindow
@@ -73,5 +73,135 @@ def iter_vabp_candidates(admission, *, ready_window=8):
             candidate = cursor.pop_selected(coordinate)
         except ResourceBudgetExceeded as error:
             candidate, _ = cursor.scan_after_blocked(select, error)
+        yield candidate
+        cursor.refill()
+
+
+def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
+                              ledger_limit=256, anchor_period=8):
+    """Discover resident consumers beyond the declaration-order window.
+
+    Only independent changed Pages are eligible. The bounded early-dispatch
+    ledger is drained as the canonical iterator catches up. At its limit,
+    discovery pauses and normal VABP continues. No future version prediction.
+    """
+    for name, value in (("ready_window", ready_window),
+                        ("discovery_limit", discovery_limit),
+                        ("ledger_limit", ledger_limit),
+                        ("anchor_period", anchor_period)):
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if ready_window == 1:
+        yield from iter_vabp_candidates(admission, ready_window=1)
+        return
+
+    plan = _UpdateCandidatePlan(admission)
+    manager = admission.runtime.device_residency
+    runtime = admission.runtime
+    early = set()
+    frontier = None
+    rotation = 0
+    dispatched = 0
+
+    def canonical():
+        nonlocal frontier
+        for q in product(*(range(n) for n in admission.output.page_grid)):
+            frontier = q
+            if q in early:
+                early.remove(q)
+                continue
+            transition = plan.geometry.transition_at(q, sparse_index=plan.sparse_index)
+            if transition.kind in ("MERGE", "PRODUCE"):
+                yield plan.tile(q)
+
+    # One slot is reserved for discovery. The retained canonical candidates
+    # and a single resident candidate fit within ready_window.
+    cursor = DeferredReadyWindow(plan, canonical(), window=ready_window - 1)
+
+    def score(candidate, observation):
+        if observation.obstruction(candidate.physical, admission.output.dtype) is not None:
+            return None
+        return sum(p.byte_length for p in candidate.physical.input_pages
+                   if p.page_version_id not in observation.available_versions)
+
+    def select(candidates):
+        manager.reap()
+        observation = observe_resources(manager)
+        eligible = [(i, c, cost) for i, c in enumerate(candidates)
+                    if (cost := score(c, observation)) is not None]
+        if not eligible:
+            raise ResourceBudgetExceeded("All ready update Pages are blocked")
+        chosen, _ = choose_ready(eligible, cost=lambda x: x[2],
+                                 tie_break=lambda x: x[0])
+        return chosen[1].coordinate
+
+    def locate(version_id):
+        # Read only the existing version store; never hold the residency lock
+        # while acquiring the metadata lock.
+        with runtime._metadata_lock:
+            version = runtime.page_version_store.get(version_id)
+            key = version.page_key
+        locator = getattr(admission.policy, "consumers_of", None)
+        if callable(locator):
+            return locator(version, admission.bound)
+        base = admission.bound.geometry.base
+        target = admission.output
+        if (key.object_id == admission.bound.handle.object_id
+                and base.layout == target.layout
+                and base.page_shape == target.page_shape):
+            return (key.coordinate,)
+        return ()
+
+    while cursor.ready:
+        manager.reap()
+        observation = observe_resources(manager)
+        ranked = [(cost, i, c) for i, c in enumerate(cursor.ready)
+                  if (cost := score(c, observation)) is not None]
+        best = min(ranked, default=None, key=lambda x: x[:2])
+        force_anchor = dispatched % anchor_period == anchor_period - 1
+        if force_anchor and ranked:
+            best = min(ranked, key=lambda x: x[1])
+        hint = None
+        hint_cost = None
+        if not force_anchor and len(early) < ledger_limit:
+            # The observation already contains the resident set. Sorting it
+            # costs O(R log R); only a bounded slice is resolved to candidates.
+            versions = sorted(observation.valid_versions)
+            count = min(discovery_limit, len(versions))
+            for i in range(count):
+                version = versions[(rotation + i) % len(versions)]
+                try:
+                    coordinates = locate(version)
+                    for raw in islice(coordinates, discovery_limit):
+                        q = tuple(raw)
+                        if (len(q) != admission.output.rank
+                                or any(type(c) is not int or not 0 <= c < n
+                                       for c, n in zip(q, admission.output.page_grid))
+                                or frontier is None or q <= frontier or q in early):
+                            continue
+                        t = plan.geometry.transition_at(q, sparse_index=plan.sparse_index)
+                        if t.kind not in ("MERGE", "PRODUCE"):
+                            continue
+                        candidate = plan.tile(q)
+                        if not any(p.page_version_id == version
+                                   for p in candidate.physical.input_pages):
+                            continue
+                        cost = score(candidate, observation)
+                        if cost is not None and (hint_cost is None or cost < hint_cost):
+                            hint, hint_cost = candidate, cost
+                        # Do not retain more than one discovered candidate.
+                except KeyError:
+                    # A resident observation may become stale before metadata lookup.
+                    continue
+            rotation += count
+        if hint is not None and (best is None or hint_cost < best[0]):
+            early.add(hint.coordinate)
+            candidate = hint
+        elif best is not None:
+            candidate = cursor.pop_selected(best[2].coordinate)
+        else:
+            candidate, _ = cursor.scan_after_blocked(
+                select, ResourceBudgetExceeded("All ready update Pages are blocked"))
+        dispatched += 1
         yield candidate
         cursor.refill()
