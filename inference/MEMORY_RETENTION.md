@@ -4,7 +4,8 @@ This document is the template the implementation follows. Every retention
 decision — native KV today, latent memory today, mamba/GDN state next — is
 expressed as one placement choice over the same measured costs, under one
 protocol contract. The code lives in `memt_sglang/`; the benchmark lives in
-`tools/experiments/p1_pressure.py`.
+`tools/experiments/p1_pressure.py`. For the contribution scope and what this
+repository does not claim, see [Design and contribution scope](docs/POSITIONING.md).
 
 ## 1. Problem
 
