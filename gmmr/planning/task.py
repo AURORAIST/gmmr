@@ -159,6 +159,8 @@ class TaskSpec:
         else:
             if self.adapter_contract is not None:
                 raise ValueError("adapter_contract requires an OperatorDescriptor operation")
+            if self.kind == "update":
+                raise TypeError("update tasks require an adapter update OperatorDescriptor")
             if self.kind == "map" and not callable(getattr(self.operation, "process_tile", None)):
                 if not callable(getattr(self.operation, "process_tile_with_dependencies", None)):
                     raise TypeError(
