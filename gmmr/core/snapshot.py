@@ -109,6 +109,8 @@ class SnapshotManager:
                 self._manifest_refcounts[manifest_id] = remaining
 
     def is_active(self, snapshot: Snapshot) -> bool:
+        if not isinstance(snapshot, Snapshot):
+            return False
         with self._lock:
             return (
                 not snapshot.closed
