@@ -599,7 +599,12 @@ class Transaction:
                        and len(self.base_segment.page_map) == self.descriptor.page_count)
 
         try:
-            check_metadata_room(self.runtime, (0 if incremental else self.descriptor.page_count) + len(staged_keys) + 2)
+            # A balanced tree has at most bit_length(N) nodes per path.
+            # Charge a conservative bound before constructing any new nodes.
+            n = self.descriptor.page_count
+            nodes = min(n, len(staged_keys) * n.bit_length()) if incremental else n
+            check_metadata_room(self.runtime, nodes + len(staged_keys) + 2
+                                + int(self.object_id in self.runtime._unpublished_roots))
             if packed:
                 self._staged_pages.seal()
             if incremental:
