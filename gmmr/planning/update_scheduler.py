@@ -1,6 +1,6 @@
 """Bounded VABP baseline for independent dynamic update Pages."""
 from dataclasses import dataclass
-from itertools import product, islice
+from itertools import islice
 from contextlib import contextmanager
 
 from ..errors import ResourceBudgetExceeded
@@ -32,7 +32,7 @@ class _UpdateCandidatePlan:
         return UpdateCandidate(transition, plan, plan.tile(coordinate))
 
     def iter_tiles(self):
-        for coordinate in product(*(range(n) for n in self.admission.output.page_grid)):
+        for coordinate in self.admission.candidate_coordinates():
             transition = self.geometry.transition_at(coordinate, sparse_index=self.sparse_index)
             if transition.kind in ("MERGE", "PRODUCE"):
                 plan = self.admission.page_plan(transition)
@@ -128,13 +128,14 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
     plan = _UpdateCandidatePlan(admission)
     manager = admission.runtime.device_residency
     runtime = admission.runtime
+    legal = None if admission.coordinates is None else frozenset(admission.coordinates)
     frontier = None
     rotation = 0
     dispatched = 0
 
     def canonical():
         nonlocal frontier
-        for q in product(*(range(n) for n in admission.output.page_grid)):
+        for q in admission.candidate_coordinates():
             frontier = q
             if q in early:
                 early.remove(q)
@@ -212,6 +213,7 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
                             if (len(q) != admission.output.rank
                                     or any(type(c) is not int or not 0 <= c < n
                                            for c, n in zip(q, admission.output.page_grid))
+                                    or (legal is not None and q not in legal)
                                     or frontier is None or q <= frontier or q in early):
                                 continue
                             t = plan.geometry.transition_at(q, sparse_index=plan.sparse_index)
