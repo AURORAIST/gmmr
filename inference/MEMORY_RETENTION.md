@@ -164,21 +164,49 @@ stable signal.
 
 | configuration | MemT | HiCache | result |
 | --- | --- | --- | --- |
-| 24k, 16 sessions, pressure 2 | adaptive 88-90 / 116-149 ms, 3.72-3.74/s, goodput 2.48-2.49/s | 345-358 / 368-408 ms, 2.78-3.18/s, goodput 1.85-2.12/s | p50 3.9x, p95 2.9x, throughput and goodput 1.2-1.3x |
-| 24k, 16 sessions, pressure 2, fixed KV | 79-161 / 121-650 ms, 3.84-4.09/s | same as above | p50 2.2-4.4x lower; p95 bimodal, one repeat hit an eviction tail |
-| 8k, 8 sessions, no eviction, 6 turns, interleaved | 98-103 / 122-157 ms, 28.8-34.1/s | 78-106 / 139-174 ms, 20.7-25.6/s | p50 within 1.1x (ranges overlap), p95 better, throughput 1.3-1.4x |
+| 24k, 16 sessions, pressure 2 | adaptive 66-86 / 94-123 ms, 3.94-4.79/s, goodput 2.63-3.19/s | 295-301 / 330-369 ms, 3.37-3.38/s, goodput 2.25/s | p50 3.4-4.6x, p95 2.7-3.9x, throughput and goodput 1.17-1.42x |
+| 24k, 16 sessions, pressure 2, fixed KV | 84-87 / 137-146 ms, 3.88-3.97/s, goodput 2.59-2.64/s | same as above | p50 3.4-3.5x, p95 2.3-2.7x, throughput 1.15-1.18x |
+| 8k, 8 sessions, no eviction, 6 turns, interleaved | 113-119 / 126-178 ms, 28.0-29.9/s, goodput 23.3-24.9/s | 100-108 / 140-159 ms, 19.1-19.7/s, goodput 15.9-16.4/s | p50 1.05-1.19x higher, p95 parity, throughput 1.42-1.56x |
+| 24k, 16 sessions, no eviction | 264-289 / 272-330 ms, 6.18-6.24/s, goodput 4.12-4.16/s | 230-314 / 352-418 ms, 3.37-4.67/s, goodput 2.25-3.12/s | p50 parity, p95 0.65-0.94x, throughput 1.32-1.85x |
+| 8k, 16 sessions, no eviction | 109-176 / 119-204 ms, 24.4-28.9/s, goodput 16.2-19.2/s | 157-173 / 191-257 ms, 12.8-17.1/s, goodput 8.5-11.4/s | p50 mixed, p95 parity or better, throughput 1.43-2.25x |
 | 24k, 8 sessions, no eviction, 3 turns | 106 / 140 ms, 6.74/s | 128 / 174 ms, 4.65/s | p50 1.2x, p95 1.24x, throughput 1.45x |
 | 24k focused restore: create, one turn, evict, create | create 199 ms, next delta turn 124 ms | n/a | restores memory+KV; output identical to a stateless full-history prefill |
 | hybrid GDN 24k, 4 sessions, committed, settled | 107 / 107 ms, 3.9x fewer tokens | native 1742 / 1766 ms | 16x lower p50; KV copy unsupported |
 
 The pressure row is the headline the design targets: with two resident slots and
-16 sessions, a steady turn returns in 89 ms at p50 instead of 351 ms, and the
-run still completes more turns per second because the delta continuation removes
-the per-turn context transfer and the eviction write moved off the reply path.
-The 8k no-eviction row is the short-context case: interleaved measurement puts
-p50 within 1.1x (the ranges overlap), p95 better, and throughput 1.3-1.4x
-higher. Earlier sequential runs reported a 1.4-1.6x p50 gap; that was mostly
-host-load drift between the two server groups, not MemT work.
+16 sessions, a steady turn returns in 66-86 ms at p50 instead of 295-301 ms,
+and the run still completes more turns per second because the delta continuation
+removes the per-turn context transfer and the eviction write moved off the reply
+path. The 8k no-eviction row is the short-context case: p50 is 1.05-1.19x
+higher, p95 is at parity, and throughput is 1.42-1.56x higher. Earlier
+sequential runs reported a 1.4-1.6x p50 gap; interleaved measurement shows most
+of that was host-load drift.
+
+Without eviction at 16 sessions the two arms trade latency for throughput: MemT
+p50 is parity at 24k and mixed at 8k, while throughput is 1.3-2.2x higher and
+p95 is at parity or better. That is the operating point where HiCache's
+batch-friendly stateless prefill is strongest.
+
+### 6.1 Accepted trade-offs
+
+The short-context and high-concurrency rows are closed as accepted, not as open
+tuning work:
+
+- 8k, 8 sessions (no eviction): p50 is 113-119 ms against 100-108 ms
+  (1.05-1.19x across the two repeats), p95 is at parity and throughput is
+  1.42-1.56x higher. The deficit is not a stable >=5% regression, and the only
+  scheduler lever measured (wave merging / `--schedule-conservativeness`) had
+  no reproducible effect (section 9). MemT therefore does not trade latency for
+  batching here, and no scheduler-side change is made.
+- 16 sessions, no eviction (24k and 8k): p50 is parity or mixed, p95 is at
+  parity or better and throughput is 1.3-2.2x higher. This is a throughput
+  operating point, not a latency win: HiCache's stateless prefill batches
+  better exactly when the working set is resident. No capacity or policy
+  parameter is retuned to chase p50.
+
+Reopen only if a multi-seed interleaved run shows a stable p50 deficit beyond
+these ranges *and* a scheduler change is measured to pay for itself; neither
+holds today.
 
 A capacity-pressure sweep exercises capture, not restore: its sessions usually
 do not come back before the run ends. The focused row covers the other half of
@@ -242,17 +270,23 @@ PYTHONPATH=$PWD python -m tools.experiments.verify --context 2048 --no-lazy-prep
 
 - Short-context comparisons need at least six turns: a three-turn window is
   dominated by the cold first turn and by HiCache's cache-warm variance. With
-  interleaved six-turn runs (8k, 8 sessions) p50 is within 1.1x of HiCache (the
-  ranges overlap), p95 is better and throughput is 1.3-1.4x higher. Measured
-  decomposition: disabling the memory read moves p50 by ~4%, decode overlap
-  changes nothing (and conflicts with breakable graphs), multi-step decode (4)
-  does not improve p50 or throughput, and breakable CUDA graphs save ~11%.
+  interleaved six-turn runs (8k, 8 sessions) p50 is 1.05-1.19x higher, p95 is at
+  parity and throughput is 1.42-1.56x higher. This is the one metric where MemT
+  is not ahead; section 6.1 accepts it instead of trading latency for batching.
+  Measured decomposition: disabling the memory read moves p50 by ~4%, decode
+  overlap changes nothing (and conflicts with breakable graphs), multi-step
+  decode (4) does not improve p50 or throughput, and breakable CUDA graphs save
+  ~11%.
   `--schedule-conservativeness` in alternating blocks (3.0/0.3/3.0/0.3) showed
   no reproducible effect (117.2 vs 117.6, then 127.5 vs 88.0), so the earlier
   monotonic trend was host drift. A steady eight-session wave still splits into
   two to three prefill steps (`forward.prefill_requests` reports 1-2 for steady
   waves); that is the remaining measured lever, but no existing knob controls
   it.
+- High concurrency without eviction (16 sessions, auto capacity) is a
+  throughput win, not a latency win: p50 is parity at 24k and mixed at 8k, p95
+  is at parity or better, and throughput is 1.3-2.2x higher. Do not claim a p50
+  win at that operating point.
 - Sequential group measurement on a noisy host overstates MemT/HiCache gaps;
   use `--interleave` so each arm sees the same load window.
 - Capacity-pressure sweeps exercise capture, not restore: an evicted session
