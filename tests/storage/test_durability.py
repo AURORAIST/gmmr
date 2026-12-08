@@ -422,9 +422,12 @@ class PackFsyncTests(unittest.TestCase):
             try:
                 pack = store.new_pack()
                 store.append_to_pack(pack, np.ones((2, 2), dtype=np.float32))
-                with mock.patch("gmmr.storage.storage.os.fsync") as fsync:
+                with mock.patch("gmmr.storage.storage.os.fsync") as fsync, mock.patch(
+                    "gmmr.storage.storage._fsync_directory"
+                ) as fsync_directory:
                     store.seal_pack(pack)
                 fsync.assert_called_once()
+                fsync_directory.assert_called_once_with(store.packs_directory)
             finally:
                 store.close()
 
@@ -472,6 +475,61 @@ class GarbageCollectionDurabilityTests(DurabilityTestCase):
             runtime.open_matrix(object_id).read(), np.full((4, 4), 3.0, np.float32)
         )
         runtime.close()
+
+
+    def test_gc_crash_after_drop_record_recovers_current_root(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=0.0)
+        object_id = handle.object_id
+        with handle.begin_transaction() as transaction:
+            transaction.overwrite(np.full((4, 4), 6.0, dtype=np.float32))
+            transaction.commit()
+
+        # Install a one-shot crash only after setup commits have completed.
+        fault = CrashOnce()
+        runtime._durability.config = StorageConfig(
+            directory=self.store, durable=True, fault_hook=fault
+        )
+        runtime._durability.config.fault_hook.point = "after_journal_fsync"
+        with self.assertRaisesRegex(InjectedCrash, "after_journal_fsync"):
+            runtime.collect_garbage()
+        crash_close(runtime)
+
+        recovered = self.open_runtime()
+        try:
+            np.testing.assert_array_equal(
+                recovered.open_matrix(object_id).read(),
+                np.full((4, 4), 6.0, dtype=np.float32),
+            )
+        finally:
+            recovered.close()
+
+    def test_compaction_crash_after_relocation_record_recovers_new_pack(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=0.0)
+        object_id = handle.object_id
+        with handle.begin_transaction() as transaction:
+            for value in (1.0, 2.0, 3.0):
+                transaction.overwrite(np.full((4, 4), value, dtype=np.float32))
+            transaction.commit()
+
+        fault = CrashOnce()
+        runtime._durability.config = StorageConfig(
+            directory=self.store, durable=True, fault_hook=fault
+        )
+        fault.point = "after_journal_fsync"
+        with self.assertRaisesRegex(InjectedCrash, "after_journal_fsync"):
+            runtime.disk_store.compact(min_dead_ratio=0.0, min_dead_bytes=1)
+        crash_close(runtime)
+
+        recovered = self.open_runtime()
+        try:
+            np.testing.assert_array_equal(
+                recovered.open_matrix(object_id).read(),
+                np.full((4, 4), 3.0, dtype=np.float32),
+            )
+        finally:
+            recovered.close()
 
 
 class RootOperationOrderingTests(DurabilityTestCase):
@@ -557,6 +615,35 @@ class CheckpointFailureTests(DurabilityTestCase):
             runtime.open_matrix(object_id).read(), np.full((4, 4), 2.0, np.float32)
         )
         runtime.close()
+
+    def test_candidate_data_fsync_failure_keeps_old_root(self):
+        runtime = self.open_runtime()
+        handle = self.matrix(runtime, fill=1.0)
+        object_id = handle.object_id
+
+        with mock.patch.object(
+            runtime.disk_store, "flush_durable",
+            side_effect=OSError("injected candidate data fsync failure"),
+        ):
+            with self.assertRaisesRegex(OSError, "candidate data fsync failure"):
+                with handle.begin_transaction() as transaction:
+                    transaction.overwrite(np.full((4, 4), 2.0, dtype=np.float32))
+                    transaction.commit()
+
+        self.assertFalse(runtime._durability.crashed)
+        np.testing.assert_array_equal(
+            handle.read(), np.full((4, 4), 1.0, dtype=np.float32)
+        )
+        crash_close(runtime)
+
+        recovered = self.open_runtime()
+        try:
+            np.testing.assert_array_equal(
+                recovered.open_matrix(object_id).read(),
+                np.full((4, 4), 1.0, dtype=np.float32),
+            )
+        finally:
+            recovered.close()
 
     def test_group_commit_cannot_be_rolled_back_after_publish(self):
         runtime = self.open_runtime(
