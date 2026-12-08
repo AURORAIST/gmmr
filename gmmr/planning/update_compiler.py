@@ -110,42 +110,55 @@ class UpdatePlan:
     base: MatrixDescriptor
     spec: UpdateSpec
 
+    def sparse_index(self):
+        """One host-side index per traversal; cost is O(nnz)."""
+        index = {}
+        for point in self.spec.sparse:
+            page = tuple(c // n for c, n in zip(point, self.spec.target.page_shape))
+            index.setdefault(page, []).append(
+                Region(point, tuple(c + 1 for c in point)))
+        return index
+
+    def transition_at(self, coordinate, *, sparse_index=None) -> PageTransition:
+        """Reconstruct one target transition without scanning the matrix."""
+        q = tuple(coordinate)
+        target = self.spec.target
+        new = target.page_valid_region(q)
+        same_layout = self.base.page_shape == target.page_shape and self.base.layout == target.layout
+        old = self.base.page_valid_region(q) if same_layout and _inside(q, self.base.page_grid) else None
+        old_extent = Region.full(self.base.shape)
+        index = self.sparse_index() if sparse_index is None else sparse_index
+        writes = tuple(r for w in self.spec.writes
+                       if not (r := _intersection(new, w)).is_empty) + tuple(index.get(q, ()))
+        remaining = (new,)
+        for w in writes:
+            remaining = tuple(piece for r in remaining for piece in _subtract(r, w))
+        preserve = tuple(p for r in remaining
+                         if not (p := _intersection(r, old_extent)).is_empty)
+        initialize = tuple(p for r in remaining for p in _subtract(r, old_extent))
+        if old == new and not writes:
+            kind = "INHERIT"
+        elif preserve:
+            kind = "MERGE"
+        else:
+            kind = "PRODUCE"
+        fragments = []
+        if kind == "MERGE":
+            from ..core.page_resolver import PageResolver
+            for region in preserve:
+                for fragment in PageResolver.iter_resolve(
+                    "geometry", "base", region, self.base
+                ):
+                    fragments.append((fragment.page_key.coordinate, fragment.global_region))
+        return PageTransition(q, kind, old, new, writes, preserve, initialize, tuple(fragments))
+
     def transitions(self) -> Iterator[PageTransition]:
         target = self.spec.target
         old_grid, new_grid = self.base.page_grid, target.page_grid
         same_layout = self.base.page_shape == target.page_shape and self.base.layout == target.layout
-        old_extent = Region.full(self.base.shape)
-        sparse_by_page = {}
-        for point in self.spec.sparse:
-            page = tuple(c // n for c, n in zip(point, target.page_shape))
-            sparse_by_page.setdefault(page, []).append(
-                Region(point, tuple(c + 1 for c in point)))
+        index = self.sparse_index()
         for q in _coordinates(new_grid):
-            new = target.page_valid_region(q)
-            old = self.base.page_valid_region(q) if same_layout and _inside(q, old_grid) else None
-            writes = tuple(r for w in self.spec.writes
-                           if not (r := _intersection(new, w)).is_empty) + tuple(sparse_by_page.get(q, ()))
-            remaining = (new,)
-            for w in writes:
-                remaining = tuple(piece for r in remaining for piece in _subtract(r, w))
-            preserve = tuple(p for r in remaining
-                             if not (p := _intersection(r, old_extent)).is_empty)
-            initialize = tuple(p for r in remaining for p in _subtract(r, old_extent))
-            if old == new and not writes:
-                kind = "INHERIT"
-            elif preserve:
-                kind = "MERGE"
-            else:
-                kind = "PRODUCE"
-            fragments = []
-            if kind == "MERGE":
-                from ..core.page_resolver import PageResolver
-                for region in preserve:
-                    for fragment in PageResolver.iter_resolve(
-                        "geometry", "base", region, self.base
-                    ):
-                        fragments.append((fragment.page_key.coordinate, fragment.global_region))
-            yield PageTransition(q, kind, old, new, writes, preserve, initialize, tuple(fragments))
+            yield self.transition_at(q, sparse_index=index)
         for q in _coordinates(old_grid):
             if not same_layout or not _inside(q, new_grid):
                 yield PageTransition(q, "DROP", self.base.page_valid_region(q), None)
