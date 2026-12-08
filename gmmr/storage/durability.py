@@ -650,6 +650,46 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _validate_references(root: Path, builder: _StateBuilder) -> None:
+    # Historical segment maps are needed during delta replay, but their
+    # replaced payloads may already have been reclaimed. Validate only roots
+    # that remain visible after the complete replay.
+    roots = []
+    for object_id, entry in builder.objects.items():
+        roots.append((object_id, entry["manifest_id"]))
+        group_id = entry["group_id"]
+        if group_id is not None:
+            group = builder.groups.get(group_id)
+            if group is None or object_id not in group.members:
+                raise DataCorruption("inconsistent recovered object/group binding")
+    for group_id, group in builder.groups.items():
+        for object_id, manifest_id in group.members.items():
+            entry = builder.objects.get(object_id)
+            if entry is None or entry["group_id"] != group_id:
+                raise DataCorruption("inconsistent recovered group membership")
+            roots.append((object_id, manifest_id))
+    for object_id, manifest_id in roots:
+        manifest = builder.manifests.get(manifest_id)
+        if manifest is None or manifest.object_id != object_id:
+            raise DataCorruption("missing or foreign recovered root Manifest")
+        segment = builder.segments.get(manifest.segment_version_id)
+        if segment is None:
+            raise DataCorruption("missing recovered root SegmentVersion")
+        descriptor = segment.require_descriptor()
+        if len(segment.page_map) != descriptor.page_count:
+            raise DataCorruption("incomplete recovered root PageMap")
+        for key, version_id in segment.page_map.iter_entries():
+            item = builder.pages.get(version_id)
+            if item is None:
+                raise DataCorruption("missing recovered root PageVersion")
+            page = item[0]
+            try:
+                valid = (key.object_id == object_id and key == page.page_key
+                         and page.dtype == descriptor.dtype
+                         and page.valid_region == descriptor.page_valid_region(key.coordinate))
+            except (ValueError, IndexError, TypeError) as exc:
+                raise DataCorruption("invalid recovered root Page geometry") from exc
+            if not valid:
+                raise DataCorruption("invalid recovered root Page identity")
     missing = []
     for page_version, storage in builder.pages.values():
         if storage.get("kind") == "pack":
