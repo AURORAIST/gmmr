@@ -204,6 +204,7 @@ class Runtime:
         self.snapshot_manager = SnapshotManager(self.runtime_id)
         self._metadata_lock = RLock()
         self._planning_metadata_entries = 0
+        self._pending_update_cleanup = {}
         self._scan_directions: dict = {}
         self._closed = False
         self._gc_run_count = 0
@@ -540,6 +541,24 @@ class Runtime:
             self, handle, operator, sources=sources, options=options,
             successor_regions=successor_regions, stream=stream,
         )
+
+    def retry_update_cleanup(self):
+        """Retry resource cleanup only; never replay an update or commit."""
+        errors = []
+        with self._execution_lock:
+            for key, owner in tuple(self._pending_update_cleanup.items()):
+                try:
+                    owner.close()
+                except Exception as exc:
+                    errors.append(f"{key}: {type(exc).__name__}: {exc}")
+                else:
+                    del self._pending_update_cleanup[key]
+        return tuple(errors)
+
+    @property
+    def pending_update_cleanup_count(self):
+        with self._execution_lock:
+            return len(self._pending_update_cleanup)
 
     def _metadata_entry_count(self) -> int:
         """Count each metadata identity once; PageMap entries are references."""
@@ -1033,6 +1052,8 @@ class Runtime:
                 # leases remain explicit ownership and are never auto-closed.
                 self.device_residency.reap(wait=wait)
             blockers = []
+            if self._pending_update_cleanup:
+                blockers.append("managed update cleanup pending; call retry_update_cleanup()")
             if self._compute_scope is not None:
                 blockers.append("active managed compute scope")
             if self.snapshot_manager.active_count:
