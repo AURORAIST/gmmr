@@ -150,6 +150,7 @@ class Runtime:
         self.lifecycle = PageLifecycleManager()
         self.host_store = HostStore()
         self._durability = None
+        self._durability_error = None
         self._storage_config = None
         self.recovery_report = None
         pages_directory = None
@@ -395,20 +396,32 @@ class Runtime:
             fsync_data=False,
         )
 
-    def _maybe_durable_checkpoint(self) -> None:
-        """Compact the journal after a commit without failing the commit itself.
-
-        The root is already published and journaled, so a checkpoint error must
-        not reach the caller as a commit failure. The storage is marked unusable
-        so the next write reports the degraded durable state instead of silently
-        retrying forever.
-        """
-        if self._durability is None or self._durability.crashed:
-            return
+    def _maybe_durable_checkpoint(self) -> str | None:
+        """Checkpoint after publication and return, rather than hide, degradation."""
+        if self._durability is None:
+            return None
+        if self._durability.crashed:
+            return self._durability_error or "durable storage is already marked crashed"
         try:
             self._durability.maybe_checkpoint(self)
-        except Exception:
+        except Exception as exc:
             self._durability.crashed = True
+            self._durability_error = f"{type(exc).__name__}: {exc}"
+            return self._durability_error
+        return None
+
+    @property
+    def durability_status(self) -> dict:
+        """Observable durability health; an error never implies commit rollback."""
+        if self._durability is None:
+            return {"enabled": False, "healthy": True, "error": None}
+        return {
+            "enabled": True,
+            "healthy": not self._durability.crashed,
+            "error": self._durability_error,
+            "journal_bytes": self._durability.journal_bytes,
+            "last_sequence": self._durability.last_seq,
+        }
 
     # -- groups ----------------------------------------------------------- #
 
@@ -1200,15 +1213,21 @@ class MemoryHandle:
         if self._closed:
             raise RuntimeClosed("MemoryHandle is closed")
 
+    def _validate_snapshot(self, snapshot):
+        if snapshot.closed:
+            raise SnapshotClosed("Snapshot has been closed")
+        if (snapshot.runtime_id != self._runtime.runtime_id
+                or snapshot.object_id != self.object_id):
+            raise SnapshotObjectMismatch("Snapshot does not belong to this MemoryObject")
+        if not self._runtime.snapshot_manager.is_active(snapshot):
+            raise SnapshotClosed("Snapshot is not registered as active in this Runtime")
+
     def descriptor(self, snapshot=None) -> MatrixDescriptor:
         self._ensure_open()
         owns_snapshot = snapshot is None
         snap = self.snapshot() if owns_snapshot else snapshot
         try:
-            if snap.closed:
-                raise SnapshotClosed("Snapshot has been closed")
-            if snap.runtime_id != self._runtime.runtime_id or snap.object_id != self.object_id:
-                raise SnapshotObjectMismatch("Snapshot does not belong to this MemoryObject")
+            self._validate_snapshot(snap)
             manifest = self._runtime.manifest_store.get_manifest(snap.manifest_id)
             segment = self._runtime.manifest_store.get_segment(manifest.segment_version_id)
             return segment.require_descriptor()
@@ -1244,11 +1263,7 @@ class MemoryHandle:
     def _resolve_page_version(self, coordinate, snapshot):
         if snapshot.closed:
             raise SnapshotClosed("Snapshot has been closed")
-        if (
-            snapshot.runtime_id != self._runtime.runtime_id
-            or snapshot.object_id != self.object_id
-        ):
-            raise SnapshotObjectMismatch("Snapshot does not belong to this MemoryObject")
+        self._validate_snapshot(snapshot)
         manifest = self._runtime.manifest_store.get_manifest(snapshot.manifest_id)
         segment = self._runtime.manifest_store.get_segment(manifest.segment_version_id)
         descriptor = segment.require_descriptor()
