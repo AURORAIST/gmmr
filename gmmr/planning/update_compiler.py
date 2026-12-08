@@ -288,8 +288,10 @@ def compile_snapshot_update(spec: UpdateSpec, handle, snapshot) -> BoundUpdatePl
     if not isinstance(handle, MemoryHandle) or not isinstance(snapshot, Snapshot):
         raise TypeError("expected MemoryHandle and Snapshot")
     with handle._runtime._metadata_lock:
-        if not handle._runtime.snapshot_manager.is_active(snapshot):
-            raise ValueError("update snapshot is not registered")
+        # Validate the Snapshot's declared owner before asking this Runtime's
+        # registry. A valid Snapshot from another object/Runtime is not an
+        # unregistered local Snapshot; preserve the ownership error contract.
+        handle._validate_snapshot(snapshot)
         base = handle.descriptor(snapshot)
         identity = (snapshot.runtime_id, snapshot.object_id,
                     snapshot.manifest_id, snapshot.generation)
