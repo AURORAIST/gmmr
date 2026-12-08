@@ -62,7 +62,7 @@ def stage_update_pipeline(tx, admission, kernel, *, stream=None,
             scratch_layout=layout,
         )) as candidates:
             for candidate in candidates:
-                yield candidate.coordinate
+                yield candidate.physical
 
     return execute_page_output_pipeline(
         tx, plan, invoke, stream=stream,
