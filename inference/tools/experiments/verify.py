@@ -238,7 +238,7 @@ def check_restart(server, context):
         raise AssertionError("KV skip marker was not consumed by the restore")
     if (root / "kv" / "rank-0" / f"{session}.kv").is_file():
         raise AssertionError("a dropped KV copy is still on disk")
-    status, body = client.status(session)
+    status, body = client.control("status", session, lease=lease)
     if status != 200 or body.get("has_memory"):
         raise AssertionError(f"unexpected memory state: {status} {body}")
     # No published memory here, so the client replays the acknowledged prefix.
