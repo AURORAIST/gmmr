@@ -40,6 +40,7 @@ class PreparedCommit:
     changed_pages: int
     reused_pages: int
     published_payload_bytes: int
+    base_segment_version_id: str | None = None
 
     @property
     def manifest_id(self) -> str:
@@ -695,6 +696,7 @@ class Transaction:
             changed_pages=changed_pages,
             reused_pages=reused_pages,
             published_payload_bytes=published_payload_bytes,
+            base_segment_version_id=(self.base_segment.segment_version_id if incremental else None),
         )
 
     def _discard_versions(self, page_versions, segment_version_id, manifest_id) -> None:
