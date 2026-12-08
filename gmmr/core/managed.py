@@ -53,7 +53,7 @@ def create_matrix(runtime, descriptor, initial_data, chunks):
         raise ValueError("supply either initial_data or chunks")
     if 3 * _page_bytes(descriptor) > host_window(runtime):
         raise ResourceBudgetExceeded("one logical Page does not fit the Host assembly window")
-    check_metadata_room(runtime, 2 * descriptor.page_count + 4)
+    check_metadata_room(runtime, 2 * descriptor.page_count + 5)
     check_storage_room(runtime, descriptor.logical_nbytes)
 
     handle = runtime.create_empty_matrix(descriptor)
@@ -130,7 +130,7 @@ def create_grouped_matrices(runtime, items):
     total_logical = sum(descriptor.logical_nbytes for descriptor, _ in normalized)
     check_storage_room(runtime, total_logical)
     check_metadata_room(
-        runtime, 2 * sum(descriptor.page_count for descriptor, _ in normalized) + 4
+        runtime, 2 * sum(descriptor.page_count for descriptor, _ in normalized) + 5 * len(normalized)
     )
 
     with runtime._execution_lock, runtime._metadata_lock:
@@ -478,7 +478,7 @@ def execute_map(
     native_layout = all(item.page_shape == output.page_shape for item in descriptors)
     if runtime.budget is not None:
         check_storage_room(runtime, output.logical_nbytes)
-        check_metadata_room(runtime, 2 * output.page_count + 4)
+        check_metadata_room(runtime, 2 * output.page_count + 5)
     if bound_snapshots is not None:
         if tile_shape is not None or not native_layout:
             raise StreamingPlanError(
