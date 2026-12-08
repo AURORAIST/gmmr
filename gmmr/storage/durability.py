@@ -180,6 +180,42 @@ def segment_body(segment: SegmentVersion) -> dict:
     }
 
 
+def _segment_delta_body(segment, base_id, pages):
+    return {
+        "segment_version_id": segment.segment_version_id,
+        "base_segment_version_id": base_id,
+        "updates": [[_key_to_json(page.page_key), page.page_version_id]
+                    for page in pages if page.page_key.segment_id == segment.segment_id],
+    }
+
+
+def _segment_from_delta(payload, segments, pages):
+    try:
+        base = segments[payload["base_segment_version_id"]]
+        version_id = payload["segment_version_id"]
+        if version_id in segments:
+            raise ValueError("duplicate segment version")
+        updates = {}
+        for raw_key, page_id in payload["updates"]:
+            key = _key_from_json(raw_key)
+            page = pages[page_id][0]
+            if key in updates or page.page_key != key:
+                raise ValueError("invalid delta page identity")
+            if page.valid_region != base.require_descriptor().page_valid_region(key.coordinate):
+                raise ValueError("invalid delta page geometry")
+            if page.dtype != base.require_descriptor().dtype:
+                raise ValueError("invalid delta page dtype")
+            updates[key] = page_id
+        return SegmentVersion(
+            segment_version_id=version_id, shape=base.shape,
+            layout_epoch=base.layout_epoch, segment_id=base.segment_id,
+            descriptor=base.require_descriptor(),
+            page_map=base.page_map.replace_existing(updates),
+        )
+    except (KeyError, ValueError, TypeError, IndexError) as exc:
+        raise DataCorruption("invalid segment delta") from exc
+
+
 def _segment_from_json(payload: dict) -> SegmentVersion:
     return SegmentVersion(
         segment_version_id=payload["segment_version_id"],
@@ -477,7 +513,7 @@ def _read_journal(path: Path, *, start_seq: int) -> _JournalScan:
                     for entry in entries:
                         if (not isinstance(entry, dict)
                                 or entry.get("type") not in
-                                ("page", "segment", "manifest", "root", "group", "drop")
+                                ("page", "segment", "segment_delta", "manifest", "root", "group", "drop")
                                 or not isinstance(entry.get("body"), dict)):
                             raise ValueError("invalid transaction entry")
                 elif record_type not in ("page", "segment", "manifest", "root", "group", "drop"):
@@ -516,6 +552,9 @@ class _StateBuilder:
             self.pages[page_version.page_version_id] = (page_version, storage)
         elif record_type == "segment":
             segment = _segment_from_json(body)
+            self.segments[segment.segment_version_id] = segment
+        elif record_type == "segment_delta":
+            segment = _segment_from_delta(body, self.segments, self.pages)
             self.segments[segment.segment_version_id] = segment
         elif record_type == "manifest":
             manifest = _manifest_from_json(body)
@@ -709,6 +748,7 @@ class DurabilityManager:
         *,
         pages=(),
         segments=(),
+        segment_delta_bases=None,
         manifests=(),
         roots=(),
         groups=(),
@@ -724,6 +764,7 @@ class DurabilityManager:
             disk_store.flush_durable()
         self._fire("before_journal_write")
         records = []
+        pages = tuple(pages)
         for page_version in pages:
             storage = disk_store.storage_info(page_version.page_version_id)
             if storage is None:
@@ -736,7 +777,11 @@ class DurabilityManager:
             # old pack is deleted.
             records.append(("page", page_body(page_version, storage)))
         for segment in segments:
-            records.append(("segment", segment_body(segment)))
+            base_id = (segment_delta_bases or {}).get(segment.segment_version_id)
+            if base_id is None:
+                records.append(("segment", segment_body(segment)))
+            else:
+                records.append(("segment_delta", _segment_delta_body(segment, base_id, pages)))
         for manifest in manifests:
             records.append(("manifest", manifest_body(manifest)))
         for object_id, manifest_id in roots:
