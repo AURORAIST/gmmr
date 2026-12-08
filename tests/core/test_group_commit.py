@@ -471,7 +471,7 @@ class GroupedMatrixDurabilityTests(unittest.TestCase):
             ])
         object_ids = tuple(runtime._unpublished_roots)
         group_id = runtime.group_store.all()[0].group_id
-        runtime.close()
+        self._simulate_process_crash(runtime)
 
         recovered = self._open()
         try:
