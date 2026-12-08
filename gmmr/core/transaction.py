@@ -89,6 +89,7 @@ class Transaction:
             raise
         self.descriptor = self.base_descriptor
         self._closed = False
+        self._published = False
         self._relayout_applied = False
         self._device_candidate = None
         self._device_candidate_failed = False
@@ -98,8 +99,10 @@ class Transaction:
     def _ensure_open(self, *, for_rollback=False):
         if self._closed:
             raise RuntimeError("Transaction is closed")
-        if self.base_snapshot.closed:
+        if self.base_snapshot.closed and not for_rollback:
             raise SnapshotClosed("Transaction base Snapshot is closed")
+        if self._published and not for_rollback:
+            raise RuntimeError("Transaction already published; only cleanup is allowed")
         if not for_rollback:
             if self._device_pipeline is not None:
                 raise RuntimeError("Transaction has an active device pipeline")
@@ -738,19 +741,26 @@ class Transaction:
 
         # The root switch is the commit point. Cleanup errors must not make
         # callers retry a write that has already published.
-        self.runtime._maybe_durable_checkpoint()
-        adoption_errors = ()
+        self._published = True
+        adoption_errors = []
+        try:
+            self.runtime._maybe_durable_checkpoint()
+        except Exception as exc:
+            adoption_errors.append(f"post-publication checkpoint: {type(exc).__name__}: {exc}")
         if self.runtime.retain_backed_outputs and self.runtime.device_residency is not None:
-            adoption_errors = self.runtime.device_residency._adopt_backed_candidates(
-                self.transaction_id,
-                prepared.page_versions,
-                layout_epoch=prepared.segment.layout_epoch,
-                stage_receipts={
-                    coordinate: self._staged_pages.receipt(coordinate)
-                    for coordinate in self._staged_pages.keys()
-                    if hasattr(self._staged_pages, "receipt")
-                },
-            )
+            try:
+                adoption_errors.extend(self.runtime.device_residency._adopt_backed_candidates(
+                    self.transaction_id,
+                    prepared.page_versions,
+                    layout_epoch=prepared.segment.layout_epoch,
+                    stage_receipts={
+                        coordinate: self._staged_pages.receipt(coordinate)
+                        for coordinate in self._staged_pages.keys()
+                        if hasattr(self._staged_pages, "receipt")
+                    },
+                ))
+            except Exception as exc:
+                adoption_errors.append(f"candidate adoption: {type(exc).__name__}: {exc}")
         return CommitResult(
             manifest_id=prepared.manifest_id,
             generation=prepared.manifest.generation,
@@ -798,7 +808,8 @@ class Transaction:
         if self._device_tile_cleanup is not None:
             self._device_tile_cleanup.close()
             self._device_tile_cleanup = None
-        self._staged_pages.clear()
+        if not self._published:
+            self._staged_pages.clear()
         if self.runtime.device_residency is not None:
             self.runtime.device_residency._discard_transaction_candidates(
                 self.transaction_id, wait=True
@@ -813,8 +824,8 @@ class Transaction:
                 self.runtime.device_residency._discard_transaction_candidates(
                     self.transaction_id, wait=True
                 )
-            self.base_snapshot.close()
             self._staged_pages.close()
+            self.base_snapshot.close()
             self._closed = True
 
     @property
