@@ -1,6 +1,7 @@
 """Bounded VABP baseline for independent dynamic update Pages."""
 from dataclasses import dataclass
 from itertools import product, islice
+from contextlib import contextmanager
 
 from ..errors import ResourceBudgetExceeded
 from ..execution.ready_window import DeferredReadyWindow
@@ -78,8 +79,28 @@ def iter_vabp_candidates(admission, *, ready_window=8):
         cursor.refill()
 
 
+@contextmanager
+def _reserved_ledger(runtime):
+    entries = set()
+    try:
+        yield entries
+    finally:
+        runtime._release_planning_entries(len(entries))
+        entries.clear()
+
+
 def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
                               ledger_limit=256, anchor_period=8):
+    with _reserved_ledger(admission.runtime) as early:
+        yield from _iter_evolution_candidates(
+            admission, early, ready_window=ready_window,
+            discovery_limit=discovery_limit, ledger_limit=ledger_limit,
+            anchor_period=anchor_period,
+        )
+
+
+def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limit,
+                               ledger_limit, anchor_period):
     """Discover resident consumers beyond the declaration-order window.
 
     Only independent changed Pages are eligible. The bounded early-dispatch
@@ -99,7 +120,6 @@ def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
     plan = _UpdateCandidatePlan(admission)
     manager = admission.runtime.device_residency
     runtime = admission.runtime
-    early = set()
     frontier = None
     rotation = 0
     dispatched = 0
@@ -110,6 +130,7 @@ def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
             frontier = q
             if q in early:
                 early.remove(q)
+                runtime._release_planning_entries(1)
                 continue
             transition = plan.geometry.transition_at(q, sparse_index=plan.sparse_index)
             if transition.kind in ("MERGE", "PRODUCE"):
@@ -164,10 +185,7 @@ def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
             best = min(ranked, key=lambda x: x[1])
         hint_coordinate = None
         hint_cost = None
-        with runtime._metadata_lock:
-            room = (runtime.budget.cached_metadata_entries - runtime._metadata_entry_count()
-                    if runtime.budget is not None else ledger_limit)
-        if not force_anchor and len(early) < min(ledger_limit, max(0, room)):
+        if not force_anchor and len(early) < ledger_limit:
             # The observation already contains the resident set. Sorting it
             # costs O(R log R); only a bounded slice is resolved to candidates.
             versions = sorted(observation.valid_versions)
@@ -204,9 +222,14 @@ def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
                 if remaining_probes == 0:
                     break
             rotation += i + 1 if count else 0
-        if hint_coordinate is not None and (best is None or hint_cost < best[0]):
+        if (hint_coordinate is not None and (best is None or hint_cost < best[0])
+                and runtime._try_reserve_planning_entries(1)):
+            try:
+                early.add(hint_coordinate)
+            except BaseException:
+                runtime._release_planning_entries(1)
+                raise
             candidate = plan.tile(hint_coordinate)
-            early.add(hint_coordinate)
         elif best is not None:
             candidate = cursor.pop_selected(cursor.ready[best[1]].coordinate)
         else:
