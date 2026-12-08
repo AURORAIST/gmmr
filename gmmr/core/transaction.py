@@ -858,16 +858,40 @@ class Transaction:
         self._close()
 
     def _close(self):
-        if not self._closed:
-            # Do not make the transaction irreversibly closed while it still
-            # owns cleanup responsibility for retained physical allocations.
-            if self.runtime.device_residency is not None:
+        if self._closed:
+            return
+        # Cleanup steps are independent: a staging-directory failure must not
+        # leave the base Snapshot pinned after the visibility root has committed.
+        errors = []
+        residency_clean = True
+        if self.runtime.device_residency is not None:
+            try:
                 self.runtime.device_residency._discard_transaction_candidates(
                     self.transaction_id, wait=True
                 )
+            except BaseException as exc:
+                residency_clean = False
+                errors.append(exc)
+        try:
             self._staged_pages.close()
+        except BaseException as exc:
+            errors.append(exc)
+        try:
             self.base_snapshot.close()
+        except BaseException as exc:
+            errors.append(exc)
+        staging_closed = bool(getattr(
+            self._staged_pages, "closed", getattr(self._staged_pages, "_closed", False)
+        ))
+        if residency_clean and staging_closed and self.base_snapshot.closed:
             self._closed = True
+        if errors:
+            primary = errors[0]
+            for extra in errors[1:]:
+                add_note = getattr(primary, "add_note", None)
+                if add_note is not None:
+                    add_note(f"Additional transaction cleanup failure: {extra}")
+            raise primary
 
     @property
     def staging_disk_bytes(self) -> int:
