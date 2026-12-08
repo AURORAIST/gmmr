@@ -125,6 +125,39 @@ class AtomicPublishTests(GroupTestCase):
         with self.assertRaises(GroupBoundObjectError):
             self.runtime.delete_matrix(self.a)
 
+    def test_staged_transaction_rollback_unstages_and_discards_candidate(self):
+        before = self.runtime.stats()
+        transaction = self.group.transaction(self.a)
+        transaction.overwrite(filled(8.0))
+        transaction.commit()
+        self.assertGreater(self.runtime.stats().page_version_count, before.page_version_count)
+
+        transaction.rollback()
+
+        self.assertEqual(self.group._transactions, [])
+        self.assertEqual(self.runtime.stats().page_version_count, before.page_version_count)
+        self.assertEqual(self.runtime.stats().manifest_count, before.manifest_count)
+        self.assertEqual(self.runtime.lifecycle.pending_page_count, 0)
+        result = self.group.commit()
+        self.assertEqual(result.generation, 0)
+        np.testing.assert_array_equal(self.a.read(), filled(0.0))
+
+    def test_rolling_back_one_staged_member_preserves_other_staged_member(self):
+        rollback = self.group.transaction(self.a)
+        rollback.overwrite(filled(8.0))
+        rollback.commit()
+        keep = self.group.transaction(self.b)
+        keep.overwrite(filled(9.0))
+        keep.commit()
+
+        rollback.rollback()
+        result = self.group.commit()
+
+        self.assertEqual(result.generation, 1)
+        np.testing.assert_array_equal(self.a.read(), filled(0.0))
+        np.testing.assert_array_equal(self.b.read(), filled(9.0))
+        self.assertEqual(self.group._transactions, [])
+
 
 class GroupSnapshotTests(GroupTestCase):
     def test_group_snapshot_survives_next_group_commit(self):
