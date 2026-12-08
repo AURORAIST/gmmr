@@ -23,9 +23,12 @@ REPO_ROOT = INFERENCE_DIR.parent
 RESULTS_DIR = EXP_DIR / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_MODEL = "/home/ustc1958/lxy/RSI/models/MemT-Qwen2-0.5B-Initial"
-SECOND_MODEL = "/home/ustc1958/lxy/RSI/models/MemT-Qwen3.5-0.8B-Initial"
-BASE_MODEL = "/home/ustc1958/lxy/RSI/models/Qwen3.5-0.8B"
+# Checkpoint locations are deployment-specific: point MEMT_MODEL_ROOT at the
+# directory holding them, or pass --model to a script.
+MODEL_ROOT = os.environ.get("MEMT_MODEL_ROOT", "models")
+DEFAULT_MODEL = str(Path(MODEL_ROOT) / "MemT-Qwen2-0.5B-Initial")
+SECOND_MODEL = str(Path(MODEL_ROOT) / "MemT-Qwen3.5-0.8B-Initial")
+BASE_MODEL = str(Path(MODEL_ROOT) / "Qwen3.5-0.8B")
 GM_MR_PATH = str(REPO_ROOT.parent / "gmmr") if (REPO_ROOT.parent / "gmmr").exists() else ""
 
 

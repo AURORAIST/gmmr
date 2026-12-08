@@ -76,6 +76,10 @@ and a KV skip marker must survive in `<state>/kv/rank-<r>/<session>.dropped`
 and downgrade the restored session to a memory-only replay, because the
 in-process skip set does not survive the restart.
 
+Checkpoint paths default to `$MEMT_MODEL_ROOT` (default `models`, relative to
+the current directory); set it or pass `--model` / `--main-model` to point at
+local weights.
+
 Run the matrix from `inference/`:
 
 ```bash

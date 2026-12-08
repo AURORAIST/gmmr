@@ -16,9 +16,11 @@ cold prefills land in the resident bucket and masquerade as KV overhead.
 import argparse
 import random
 import zlib
+from pathlib import Path
 
 from .common import (
     DEFAULT_MODEL,
+    MODEL_ROOT,
     Client,
     Server,
     print_table,
@@ -50,7 +52,7 @@ ARMS = {
     "hicache": ("hicache", False, False, True, "sglang"),
 }
 
-DEFAULT_BASE_MODEL = "/home/ustc1958/lxy/RSI/models/Qwen2.5-0.5B-Instruct"
+DEFAULT_BASE_MODEL = str(Path(MODEL_ROOT) / "Qwen2.5-0.5B-Instruct")
 
 
 def load_specs(count, steps, base, append, think_ms, prefix, seed=7):
