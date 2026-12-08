@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import torch
 
+from memt_sglang.runtime.layout import page_slab_bytes as default_page_slab_bytes
 from memt_sglang.runtime.state.slots import SlotAllocator
 from memt_sglang.runtime.state.types import PhysicalSlotLease
 
@@ -16,7 +17,9 @@ class PageLease:
 
 
 class PagePool:
-    def __init__(self, geometry, capacity, device, *, slab_bytes=2 << 20, tensors=None):
+    def __init__(self, geometry, capacity, device, *, slab_bytes=None, tensors=None):
+        if slab_bytes is None:
+            slab_bytes = default_page_slab_bytes()
         self.identity = object()
         self.geometry = tuple(geometry)
         self.capacity = capacity

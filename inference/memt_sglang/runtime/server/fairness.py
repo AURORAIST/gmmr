@@ -22,6 +22,7 @@ class FairAdmission:
         clock=monotonic,
         max_per_tenant=64,
         max_pending=4096,
+        max_active_per_tenant=None,
     ):
         if type(capacity) is not int or capacity < 1 or timeout <= 0 or aging <= 0:
             raise ValueError("Admission requires positive capacity and deadlines")
@@ -33,6 +34,12 @@ class FairAdmission:
         ):
             raise ValueError("Admission queues require positive finite limits")
         self.max_per_tenant, self.max_pending = max_per_tenant, max_pending
+        if max_active_per_tenant is not None and (
+            type(max_active_per_tenant) is not int or max_active_per_tenant < 1
+        ):
+            raise ValueError("Per-tenant active limit must be positive")
+        self.max_active_per_tenant = max_active_per_tenant
+        self.active_tenants, self.active_counts = {}, Counter()
         self.queues, self.rotation = {}, deque()
         self.active = set()
         self.last_tenant = None
@@ -75,11 +82,20 @@ class FairAdmission:
 
     def _dispatch(self):
         while self.queues and len(self.active) < self.capacity:
-            oldest = min(self.queues, key=lambda t: self.queues[t][0][0])
+            eligible = {
+                t for t in self.queues
+                if self.max_active_per_tenant is None
+                or self.active_counts[t] < self.max_active_per_tenant
+            }
+            if not eligible:
+                return
+            oldest = min(eligible, key=lambda t: self.queues[t][0][0])
             if self.clock() - self.queues[oldest][0][0] >= self.aging:
                 tenant = oldest
             else:
-                if len(self.rotation) > 1 and self.rotation[0] == self.last_tenant:
+                while self.rotation[0] not in eligible or (
+                    len(eligible) > 1 and self.rotation[0] == self.last_tenant
+                ):
                     self.rotation.rotate(-1)
                 tenant = self.rotation[0]
             started, future = self.queues[tenant].popleft()
@@ -91,6 +107,8 @@ class FairAdmission:
             self.last_tenant = tenant
             permit = object()
             self.active.add(permit)
+            self.active_tenants[permit] = tenant
+            self.active_counts[tenant] += 1
             self.served[tenant] += 1
             self.waits.append((tenant, self.clock() - started))
             future.set_result(permit)
@@ -99,6 +117,10 @@ class FairAdmission:
         if permit not in self.active:
             raise RuntimeError("Unknown or already released admission permit")
         self.active.remove(permit)
+        tenant = self.active_tenants.pop(permit)
+        self.active_counts[tenant] -= 1
+        if not self.active_counts[tenant]:
+            del self.active_counts[tenant]
         self._dispatch()
 
     def snapshot(self):
@@ -108,4 +130,6 @@ class FairAdmission:
             served=dict(self.served),
             timeouts=dict(self.timeouts),
             waits=list(self.waits),
+            active_by_tenant=dict(self.active_counts),
+            queued_by_tenant={name: len(rows) for name, rows in self.queues.items()},
         )

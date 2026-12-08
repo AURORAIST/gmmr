@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
+from memt_sglang.runtime.layout import page_slab_bytes as default_page_slab_bytes
 from memt_sglang.runtime.matrix.page_table import metadata_budget_bytes
 from memt_sglang.runtime.state.device import StatePool
 from memt_sglang.runtime.state.page_pool import PagePool
@@ -41,7 +42,7 @@ class PagedStatePool(StatePool):
     def __init__(
         self,
         *args,
-        page_slab_bytes=2 << 20,
+        page_slab_bytes=None,
         backend_layout="paged",
         matrix_hbm_bytes=0,
         matrix_host_bytes=0,
@@ -68,13 +69,15 @@ class PagedStatePool(StatePool):
             raise ValueError(
                 "HBM budget must cover physical windows and declared execution scratch"
             )
-        self.page_slab_bytes = page_slab_bytes
+        self.page_slab_bytes = (
+            default_page_slab_bytes() if page_slab_bytes is None else page_slab_bytes
+        )
         self.page_pools = {}
         self.matrix_delegate = None
         self.bundles = _PageBundles(self)
         self._transfer_pages = {}
         self._pinned_pages = {}
-        if type(page_slab_bytes) is not int or page_slab_bytes < 1:
+        if type(self.page_slab_bytes) is not int or self.page_slab_bytes < 1:
             raise ValueError("Page slab bytes must be a positive integer")
         super().__init__(*args, **kwargs)
 

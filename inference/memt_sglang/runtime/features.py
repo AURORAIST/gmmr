@@ -6,6 +6,19 @@ import os
 from dataclasses import replace
 from importlib import import_module
 
+from memt_sglang.models.common.capabilities import (
+    GENERIC_CAPABILITIES,
+    MODEL_CAPABILITIES,
+)
+from memt_sglang.runtime.layout import DEFAULT_PREFILL_ALIGNMENT
+
+
+def _numerics_profile(model):
+    """Family profile for numerics; unresolved/unknown models use the fallback."""
+    if model is None:
+        return GENERIC_CAPABILITIES
+    return MODEL_CAPABILITIES.get(model, GENERIC_CAPABILITIES)
+
 
 def enabled(name, *, environment=None):
     environment = os.environ if environment is None else environment
@@ -38,13 +51,6 @@ def candidate_slots_per_transaction():
 
 
 NUMERICS_TIERS = ("auto", "fast", "strict")
-# These backbones use SGLang's native batch-invariant operators. DSV4 arithmetic
-# switches belong to the DSV4 profile, not to dense Qwen checkpoint adaptations.
-QWEN_NUMERICS_MODELS = (
-    "memt-nano",
-    "memt-qwen2-adapted",
-    "memt-qwen35-adapted",
-)
 # These switches select the optional DSV4 reproducibility profile. Tensor
 # lifetime and replay buffer geometry are enforced independently of this policy.
 STRICT_NUMERICS_SWITCHES = (
@@ -69,17 +75,18 @@ def numerics_tier(*, environment=None, args=None, model=None):
         raise ValueError("MEMT_NUMERICS must be one of %s" % (NUMERICS_TIERS,))
     if value != "auto":
         return value
+    profile = _numerics_profile(model)
     requested = (
         []
-        if model in QWEN_NUMERICS_MODELS
+        if profile.qwen_numerics
         else strict_numerics_pending(environment=environment)
     )
     flag = (
         bool(getattr(args, "enable_deterministic_inference", False)) if args else False
     )
-    if model in QWEN_NUMERICS_MODELS or (model is None and not requested):
+    if profile.qwen_numerics or (model is None and not requested):
         return "strict" if flag else "fast"
-    stable_selection = model != "memt-flash" or enabled(
+    stable_selection = not profile.requires_c4_stable_topk or enabled(
         "C4_STABLE_TOPK", environment=environment
     )
     if flag and len(requested) == len(STRICT_NUMERICS_SWITCHES) and stable_selection:
@@ -125,9 +132,10 @@ def strict_numerics_pending(*, environment=None):
 def validate_numerics_tier(args, *, environment=None, model=None):
     """Reject a strict-only request made under `fast` instead of dropping it silently."""
     environment = os.environ if environment is None else environment
+    profile = _numerics_profile(model)
     requested = (
         []
-        if model in QWEN_NUMERICS_MODELS
+        if profile.qwen_numerics
         else strict_numerics_pending(environment=environment)
     )
     flag = bool(getattr(args, "enable_deterministic_inference", False))
@@ -137,9 +145,9 @@ def validate_numerics_tier(args, *, environment=None, model=None):
         # Nothing was asserted, so nothing can contradict: report and move on.
         return tier
     if tier == "strict":
-        switches = () if model in QWEN_NUMERICS_MODELS else STRICT_NUMERICS_SWITCHES
+        switches = () if profile.qwen_numerics else STRICT_NUMERICS_SWITCHES
         missing = [name for name in switches if name not in requested]
-        if model == "memt-flash" and not enabled(
+        if profile.requires_c4_stable_topk and not enabled(
             "C4_STABLE_TOPK", environment=environment
         ):
             missing.append("MEMT_EXPERIMENT_C4_STABLE_TOPK")
@@ -300,6 +308,24 @@ def validate_query_chunks(args):
             f"{page}; note that DP attention divides the configured budget by "
             "dp_size before this check"
         )
+    if getattr(args, "enable_deterministic_inference", False):
+        choices = {
+            "triton": "SGLANG_TRITON_PREFILL_TRUNCATION_ALIGN_SIZE",
+            "flashinfer": "SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE",
+        }
+        variable = choices.get(getattr(args, "attention_backend", None))
+        if variable:
+            try:
+                alignment = int(
+                    os.environ.get(variable, str(DEFAULT_PREFILL_ALIGNMENT))
+                )
+            except ValueError as error:
+                raise ValueError(f"{variable} must be a positive integer") from error
+            if alignment <= 0 or chunk < alignment:
+                raise ValueError(
+                    f"Strict query chunk budget {chunk} cannot satisfy native "
+                    f"prefill alignment {alignment} ({variable}); use a larger chunk"
+                )
 
 
 def execution_identity(args):
@@ -317,6 +343,8 @@ def execution_identity(args):
     coalescing = config_from_env()
     result = dict(
         graph_backends=backends,
+        native_hicache=enabled("NATIVE_HICACHE"),
+        native_stream_graph=enabled("NATIVE_STREAM_GRAPH"),
         # A memory decode graph is not a single switch: it implies a reader, a
         # query geometry, a selection policy and captured-tensor ownership.
         # Recording them here keeps the run identity self-describing, so an arm

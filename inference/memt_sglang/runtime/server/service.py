@@ -3,6 +3,7 @@
 """Tokenizer-owned leases and worker-confirmed transactions on one server."""
 
 import asyncio
+import os
 from dataclasses import dataclass, field
 from time import monotonic
 from uuid import uuid4
@@ -28,6 +29,7 @@ from memt_sglang.runtime.config import (
     RETIRE_TIMEOUT_SECONDS,
     RuntimeConfig,
 )
+from memt_sglang.runtime.metrics import RuntimeMetrics
 from memt_sglang.runtime.server.fairness import FairAdmission
 
 
@@ -47,6 +49,8 @@ class Session:
     active_internal: str | None = None
     last_query: str | None = None
     cancelled_query: str | None = None
+    owner: str | None = None
+    transaction_reserved: bool = False
 
 
 class SessionService:
@@ -58,6 +62,7 @@ class SessionService:
         dp_size,
         clock=monotonic,
         native_stream_incremental=None,
+        multi_user=None,
     ):
         config = RuntimeConfig.from_hf_config(identity)
         self.channel = channel
@@ -72,16 +77,34 @@ class SessionService:
         self.epoch = uuid4().hex
         self.snapshot_identity = identity.get("snapshot_identity")
         self.memory_encoding = identity.get("memory_encoding")
-        self.fairness = FairAdmission() if config.tenants else None
+        self.multi_user = multi_user
+        self._snapshot_locks = {
+            name: asyncio.Lock() for name in multi_user.users
+        } if multi_user is not None else {}
+        if multi_user is not None:
+            multi_user.validate_deployment(config, dp_size=dp_size)
+            self.fairness = FairAdmission(
+                capacity=multi_user.admission_capacity,
+                max_active_per_tenant=multi_user.max_active_per_user,
+                max_per_tenant=multi_user.max_queue_per_user,
+                max_pending=min(4096, len(multi_user.users) * multi_user.max_queue_per_user),
+                timeout=multi_user.queue_timeout_seconds,
+            )
+        else:
+            self.fairness = FairAdmission() if config.tenants else None
         self._tenant_sessions = dict(config.tenant_sessions)
         self._default_tenant = config.tenant_default_id
         self._admission_permits = {}
+        self.http_metrics = RuntimeMetrics()
+        self.http_cleanup_tasks = set()
 
     async def metrics(self):
         """Collect one runtime snapshot per data-parallel rank."""
         snapshots = [
             await self.channel().call(rank, "metrics") for rank in range(self.dp_size)
         ]
+        if snapshots:
+            snapshots[0]["counters"].update(self.http_metrics.counters())
         if self.fairness is not None and snapshots:
             state = self.fairness.snapshot()
             snapshots[0]["fair_admission"] = state
@@ -98,6 +121,7 @@ class SessionService:
 
     def capabilities(self):
         return {
+            "multi_user": self.multi_user is not None,
             "protocol": HTTP_PROTOCOL,
             "epoch": self.epoch,
             "memory_snapshot": SNAPSHOT_FORMAT,
@@ -114,13 +138,16 @@ class SessionService:
 
     async def _call(self, state, action, session, **payload):
         try:
-            return await self.channel().call(
+            result = await self.channel().call(
                 state.rank,
                 action,
                 session=session,
                 incarnation=state.incarnation,
                 **payload,
             )
+            if state.owner is not None and isinstance(result, dict) and "status" in result:
+                state.transaction_reserved = result["status"] == TransactionStatus.OPEN
+            return result
         except BaseException as error:
             # A correlated negative reply is known. Transport loss/cancellation
             # leaves only this session uncertain until a new fence is acknowledged.
@@ -175,16 +202,32 @@ class SessionService:
             state.memory_read = result["memory_read"]
         return result
 
-    async def control(self, payload):
+    def _authorize(self, session, principal):
+        if self.multi_user is not None:
+            self.multi_user.require_user(principal)
+            state = self.sessions.get(session)
+            if state is None or state.owner != principal.user_id:
+                raise PermissionError("Session access denied")
+
+    async def control(self, payload, *, principal=None):
         if not isinstance(payload, dict):
             raise ValueError("Expected a control object")
+        if self.multi_user is not None:
+            self.multi_user.require_user(principal)
+            if any(k in payload for k in ("owner", "tenant", "tenant_id", "user_id")):
+                raise ValueError("User identity is assigned by authentication")
         self._check_epoch(payload.get("epoch"))
         action = payload.get("action")
         session = payload.get("session")
         validate_session_id(session)
+        if action != "create":
+            self._authorize(session, principal)
+        elif payload.get("source") is not None:
+            validate_session_id(payload["source"])
+            self._authorize(payload["source"], principal)
         match action:
             case "create":
-                return await self._create(payload, session)
+                return await self._create(payload, session, principal=principal)
             case "inspect":
                 return await self._inspect(session, self._state(session))
             case "cancel":
@@ -252,9 +295,13 @@ class SessionService:
         finally:
             state.busy = False
 
-    async def _create(self, payload, session):
+    async def _create(self, payload, session, *, principal=None):
         if session in self.sessions:
             raise SessionError("Session already exists")
+        if self.multi_user is not None and sum(
+            state.owner == principal.user_id for state in self.sessions.values()
+        ) >= principal.max_sessions:
+            raise CapacityError("User session reservation exhausted")
         source = payload.get("source")
         if source is not None:
             validate_session_id(source)
@@ -278,6 +325,12 @@ class SessionService:
             raise CapacityError("Session capacity exhausted")
         retain_kv = payload.get("retain_kv", False)
         validate_boolean(retain_kv, "retain_kv")
+        from memt_sglang.runtime.features import enabled
+
+        if enabled("NATIVE_HICACHE") and retain_kv:
+            raise ValueError(
+                "Native HiCache cannot yet be combined with streaming KV sessions"
+            )
         memory_read = payload.get("memory_read", True)
         validate_boolean(memory_read, "memory_read")
         state = Session(
@@ -285,6 +338,7 @@ class SessionService:
             busy=True,
             retain_kv=retain_kv,
             memory_read=memory_read,
+            owner=principal.user_id if self.multi_user is not None else None,
         )
         self.sessions[session] = state
         if source_state:
@@ -418,7 +472,18 @@ class SessionService:
 
     async def _begin(self, payload, session, state):
         arguments = self._string_arguments(transaction=payload.get("transaction"))
-        return await self._call(state, "begin", session, **arguments)
+        newly_reserved = self.multi_user is not None and not state.transaction_reserved
+        if newly_reserved:
+            if sum(s.transaction_reserved and s.owner == state.owner for s in self.sessions.values()) >= self.multi_user.max_open_transactions_per_user:
+                raise CapacityError("User open transaction limit exhausted")
+            # Hold before yielding to worker RPC; an unknown outcome stays charged.
+            state.transaction_reserved = True
+        try:
+            return await self._call(state, "begin", session, **arguments)
+        except (SessionError, ValueError):
+            if newly_reserved:
+                state.transaction_reserved = False
+            raise
 
     async def _publish(self, payload, session, state):
         arguments = self._string_arguments(transaction=payload.get("transaction"))
@@ -457,6 +522,12 @@ class SessionService:
         )
 
     async def _export(self, payload, session, state):
+        if state.owner is not None:
+            async with self._snapshot_locks[state.owner]:
+                return await self._export_confirmed(payload, session, state)
+        return await self._export_confirmed(payload, session, state)
+
+    async def _export_confirmed(self, payload, session, state):
         arguments = {
             "file": uuid4().hex + ".safetensors"
             if payload.get("file") is None
@@ -466,20 +537,39 @@ class SessionService:
         if payload.get("transaction") is not None:
             arguments["transaction"] = payload["transaction"]
         arguments = self._string_arguments(**arguments)
+        logical_file = arguments["file"]
+        if state.owner is not None:
+            self.multi_user.check_snapshot_capacity(
+                state.owner, logical_file, os.environ.get("MEMT_STATE_DIRECTORY")
+            )
+            arguments["file"] = self.multi_user.snapshot_name(state.owner, logical_file)
         overwrite = validate_boolean(payload.get("overwrite", False), "overwrite")
-        return await self._call(
+        result = await self._call(
             state,
             "export",
             session,
             **arguments,
             overwrite=overwrite,
         )
+        if state.owner is not None:
+            result = {**result, "file": logical_file}
+            if "snapshot_id" in result:
+                result["snapshot_id"] = logical_file
+        return result
 
     async def _import(self, payload, session, state):
         arguments = self._string_arguments(
             **{key: payload.get(key) for key in ("transaction", "file", "encoding")}
         )
-        return await self._call(state, "import", session, **arguments)
+        logical_file = arguments["file"]
+        if state.owner is not None:
+            arguments["file"] = self.multi_user.snapshot_name(state.owner, logical_file)
+        result = await self._call(state, "import", session, **arguments)
+        if state.owner is not None:
+            result = {**result, "file": logical_file}
+            if "snapshot_id" in result:
+                result["snapshot_id"] = logical_file
+        return result
 
     async def _memory_read(self, payload, session, state):
         enabled = validate_boolean(payload.get("enabled"), "enabled")
@@ -490,9 +580,31 @@ class SessionService:
         state.memory_read = enabled
         return result
 
-    async def prepare(self, payload):
+    async def prepare(self, payload, *, principal=None):
         self._check_epoch(payload.get("memt_epoch"))
         request = validate_payload(payload)
+        self._authorize(request.session, principal)
+        if self.multi_user is not None and any(k in payload for k in ("owner", "tenant", "tenant_id", "user_id")):
+            raise ValueError("User identity is assigned by authentication")
+        from memt_sglang.runtime.features import enabled
+
+        if enabled("NATIVE_HICACHE") and any(
+            payload.get(name) is not None
+            for name in (
+                "positional_embed_overrides",
+                "token_type_ids",
+                "lora_path",
+                "lora_id",
+            )
+        ):
+            raise ValueError(
+                "Native HiCache requires fixed native positions and model weights"
+            )
+        if enabled("NATIVE_HICACHE") and payload.get("extra_key") is not None:
+            raise ValueError(
+                "MemT prefix namespaces are assigned by the server; "
+                "extra_key is not supported"
+            )
         state = self._owned(request.session, payload.get("memt_lease"))
         if payload.get("session_params") and not state.retain_kv:
             raise SessionError("Session was not created with retain_kv")
@@ -521,7 +633,8 @@ class SessionService:
         permit = None
         if self.fairness is not None:
             permit = await self.fairness.acquire(
-                self._tenant_sessions.get(request.session, self._default_tenant)
+                state.owner if self.multi_user is not None
+                else self._tenant_sessions.get(request.session, self._default_tenant)
             )
             try:
                 state = self._owned(request.session, payload.get("memt_lease"))
@@ -539,8 +652,9 @@ class SessionService:
             state.active_query = request.rid
             state.active_internal = internal.rid
             state.cancelled_query = None
+        cache_key = None
         try:
-            await self._call(
+            prepared = await self._call(
                 state,
                 "prepare",
                 request.session,
@@ -548,6 +662,28 @@ class SessionService:
                 transaction=payload.get("memt_transaction"),
                 receipt=request.nonce,
             )
+            from memt_sglang.runtime.features import enabled
+
+            if enabled("NATIVE_HICACHE"):
+                from memt_sglang.runtime.session.prefix_cache import cache_namespace
+
+                try:
+                    cache_key = cache_namespace(
+                        self.epoch,
+                        state.rank,
+                        prepared.get("prefix_cache_identity"),
+                        owner=state.owner,
+                        write_nonce=internal.nonce
+                        if request.operation == "commit"
+                        else None,
+                    )
+                except (ValueError, AttributeError):
+                    await self._call(
+                        state, "fence", request.session, request_id=internal.rid
+                    )
+                    raise SessionError(
+                        "Worker did not confirm a valid prefix-cache identity"
+                    )
         except BaseException:
             state.busy = False
             state.active_query = state.active_internal = None
@@ -559,6 +695,8 @@ class SessionService:
         forwarded.pop("memt_transaction", None)
         forwarded.pop("memt_epoch", None)
         forwarded.update(rid=internal.rid, routed_dp_rank=state.rank)
+        if cache_key is not None:
+            forwarded["extra_key"] = cache_key
         if request.operation == "query" and state.retain_kv:
             state.pending_input = list(ids)
             forwarded["input_ids"] = ids[len(state.context_ids) :]

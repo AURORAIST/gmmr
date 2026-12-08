@@ -18,6 +18,7 @@ def complete_host_write(record, operation, *, has_memory):
     if type(has_memory) is not bool:
         raise ValueError("has_memory must be a boolean")
     record.content_version += 1
+    record.content_origin = (record.handle.state_id, record.content_version)
     record.host_version = record.content_version
     record.has_memory = has_memory
     # The first successful write turns a candidate into publishable content.

@@ -10,6 +10,7 @@ logical session count. Check both tiers against their allocation budgets.
 from dataclasses import asdict, dataclass
 
 from memt_sglang.protocol import CapacityError
+from memt_sglang.runtime.layout import page_address_entry_bytes
 from memt_sglang.runtime.state.geometry import head_pages, state_bytes_per_session
 
 GIB = 1 << 30
@@ -118,7 +119,7 @@ def plan_capacity(
     if state_layout == "contiguous":
         aligned = payload
     alignment = physical_slots * (aligned - payload)
-    metadata = physical_slots * pages * 8
+    metadata = physical_slots * pages * page_address_entry_bytes()
     gpu_bytes = physical_slots * aligned + metadata
     return CapacityReport(
         state_bytes_per_session=state_bytes,

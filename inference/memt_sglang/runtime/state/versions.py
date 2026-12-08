@@ -37,6 +37,13 @@ def validate_record(record: StateRecord) -> None:
         or type(record.destination) is not bool
     ):
         raise SessionError("Invalid logical state metadata")
+    origin = record.content_origin
+    if origin is not None and (
+        type(origin) is not tuple
+        or len(origin) != 2
+        or any(type(n) is not int or n < 0 for n in origin)
+    ):
+        raise SessionError("Invalid immutable content identity")
     if record.destination and (record.has_memory or record.host_version is not None):
         raise SessionError("A destination state cannot own confirmed content")
     for lease, version, kind in (

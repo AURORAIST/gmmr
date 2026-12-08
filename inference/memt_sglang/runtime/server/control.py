@@ -164,7 +164,53 @@ class WorkerControl:
         }
 
     def _metrics(self, envelope):
-        return self.runtime.metrics_snapshot()
+        snapshot = self.runtime.metrics_snapshot()
+        pool = getattr(self.scheduler, "req_to_token_pool", None)
+        if pool is not None:
+            snapshot["gauges"].update(
+                memt_native_request_slots_free=pool.available_size(),
+                memt_native_request_slots_total=pool.size,
+            )
+            allocator = getattr(pool, "mamba_allocator", None)
+            if allocator is not None:
+                snapshot["gauges"].update(
+                    memt_native_mamba_slots_free=allocator.available_size(),
+                    memt_native_mamba_slots_total=allocator.size,
+                )
+        from memt_sglang.runtime.features import enabled
+
+        if enabled("NATIVE_HICACHE"):
+            cache = self.scheduler.tree_cache
+            cache.check_hicache_events()
+            mamba_cached = cache.mamba_evictable_size() + cache.mamba_protected_size()
+            snapshot["gauges"].update(
+                memt_native_mamba_slots_cached=mamba_cached,
+                memt_native_prefix_cached_tokens=cache.full_evictable_size()
+                + cache.full_protected_size(),
+                memt_native_hicache_pending=len(cache.ongoing_write_through)
+                + len(cache.ongoing_load_back),
+            )
+            host = cache.mamba_pool_host
+            snapshot["counters"].update(
+                memt_native_hicache_gdn_loads_total=host.loads,
+                memt_native_hicache_gdn_backups_total=host.backups,
+            )
+            snapshot["gauges"].update(
+                memt_native_hicache_gdn_host_payload_bytes=host.payload_bytes,
+                memt_native_hicache_gdn_host_reservation_bytes=host.reservation_bytes,
+                memt_native_hicache_gdn_host_budget_bytes=host.budget_bytes,
+            )
+            snapshot["native_prefix_cache"] = dict(
+                kind=type(cache).__name__,
+                gdn_host_payload_bytes=host.payload_bytes,
+                gdn_host_reservation_bytes=host.reservation_bytes,
+                gdn_host_budget_bytes=host.budget_bytes,
+                gdn_host_loads=host.loads,
+                gdn_host_backups=host.backups,
+                gdn_host_slots_free=host.available_size(),
+                gdn_host_slots_total=host.size,
+            )
+        return snapshot
 
     def _create(self, envelope):
         session = envelope["session"]
@@ -196,6 +242,19 @@ class WorkerControl:
             envelope.get("transaction"),
             receipt=envelope.get("receipt"),
         )
+
+        from memt_sglang.runtime.features import enabled
+
+        if enabled("NATIVE_HICACHE"):
+            from memt_sglang.runtime.session.prefix_cache import cache_identity
+
+            return {
+                **self.sessions.status(envelope["session"]),
+                "memory_read": self.sessions.memory_read[envelope["session"]],
+                "prefix_cache_identity": cache_identity(
+                    self.sessions, envelope["request_id"]
+                ),
+            }
 
     def _fence(self, envelope):
         session = envelope["session"]

@@ -21,7 +21,7 @@ class MemoryRequestMiddleware:
     def __init__(self, app, *, service):
         self.app = app
         self.service = service
-        self._cleanup_tasks = set()
+        self._cleanup_tasks = getattr(service, "http_cleanup_tasks", set())
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -63,8 +63,12 @@ class MemoryRequestMiddleware:
             return messages.pop(0) if messages else await receive()
 
         try:
+            authorization = (
+                {"principal": scope.get("memt.principal")}
+                if getattr(self.service, "multi_user", None) is not None else {}
+            )
             if path == "/memt/control":
-                result = await self.service.control(payload)
+                result = await self.service.control(payload, **authorization)
                 return await self._json(send, 200, result)
             rid = payload.get("rid") if isinstance(payload, dict) else None
             request_ids = rid if isinstance(rid, list) else [rid]
@@ -72,8 +76,21 @@ class MemoryRequestMiddleware:
             if uses_memory and path != "/generate":
                 raise ValueError("MemT RIDs require /generate")
             if not uses_memory:
+                if getattr(self.service, "multi_user", None) is not None and not scope.get("memt.internal_warmup"):
+                    raise PermissionError("Multi-user generation requires an owned memory session")
+                from memt_sglang.runtime.features import enabled
+
+                key = payload.get("extra_key") if isinstance(payload, dict) else None
+                keys = key if isinstance(key, list) else [key]
+                if enabled("NATIVE_HICACHE") and any(
+                    isinstance(k, str) and k.startswith(("memt-query:", "memt-write:"))
+                    for k in keys
+                ):
+                    raise ValueError(
+                        "MemT prefix namespaces are assigned by the server"
+                    )
                 return await self.app(scope, replay, send)
-            request, internal, state, forwarded = await self.service.prepare(payload)
+            request, internal, state, forwarded = await self.service.prepare(payload, **authorization)
         except (ValueError, SessionError, TimeoutError, OSError) as error:
             return await self._exception(send, error)
 
@@ -137,6 +154,7 @@ class MemoryRequestMiddleware:
 
     async def _stream(self, scope, receive, send, request, internal, state):
         """Forward real increments, but hold success until worker retirement."""
+        self._count_http("stream_started")
         decoder = SSEDecoder()
         started = False
         complete = False
@@ -145,7 +163,19 @@ class MemoryRequestMiddleware:
         failure = None
         cumulative_text = ""
         cumulative_ids = []
+        disconnected = False
         incremental = self.service.native_stream_incremental()
+
+        async def observed_receive():
+            nonlocal disconnected
+            message = await receive()
+            if message["type"] == "http.disconnect" and not disconnected:
+                disconnected = True
+                self._count_http("client_disconnected")
+                logger.info(
+                    "MemT stream client disconnected: internal_id=%s", internal.rid
+                )
+            return message
 
         async def capture(message):
             nonlocal started, complete, terminal, done, cumulative_text, cumulative_ids
@@ -218,7 +248,7 @@ class MemoryRequestMiddleware:
         # SGLang's background abort sleeps after the final body. Wait for the
         # body, then fence its RID; observe the unrelated background tail later.
         ended = asyncio.Event()
-        native = asyncio.create_task(self.app(scope, receive, capture))
+        native = asyncio.create_task(self.app(scope, observed_receive, capture))
         try:
             waiter = asyncio.create_task(ended.wait())
             try:
@@ -227,25 +257,53 @@ class MemoryRequestMiddleware:
                 )
             finally:
                 waiter.cancel()
-            if native.done():
-                native.result()
             if not complete or not done or terminal is None:
+                # Cancellation of this child is not cancellation of the HTTP
+                # caller. After a complete body, only the unrelated background
+                # tail remains and its outcome must not revoke generation.
+                if native.done():
+                    if native.cancelled():
+                        self._count_http("native_cancelled")
+                        raise RuntimeError("Native stream cancelled before completion")
+                    native.result()
                 raise ValueError("Incomplete native stream")
+            self._count_http("generation_complete")
         except Exception as error:
             failure = error
+            self._count_http("generation_failed")
+            logger.warning(
+                "MemT stream generation failed: request_id=%s internal_id=%s "
+                "started=%s body_complete=%s done=%s terminal=%s disconnected=%s error=%s",
+                request.rid,
+                internal.rid,
+                started,
+                complete,
+                done,
+                terminal is not None,
+                disconnected,
+                type(error).__name__,
+            )
         except BaseException:
+            self._count_http("caller_cancelled")
             # Unwind native generation before fencing an interrupted request.
             native.cancel()
             await asyncio.wait({native})
             raise
         finally:
             if native.done():
-                if not native.cancelled():
-                    native.exception()
+                self._native_done(
+                    native,
+                    internal_id=internal.rid,
+                    body_complete=complete and done and terminal is not None,
+                )
             else:
                 self._cleanup_tasks.add(native)
                 native.add_done_callback(
-                    partial(self._native_done, internal_id=internal.rid)
+                    partial(
+                        self._native_done,
+                        internal_id=internal.rid,
+                        body_complete=complete and done and terminal is not None,
+                    )
                 )
             try:
                 await self._finish(
@@ -258,8 +316,13 @@ class MemoryRequestMiddleware:
                     and (terminal is not None),
                     result=terminal,
                 )
-            except (ValueError, SessionError, TimeoutError, OSError) as error:
+            except Exception as error:
                 failure = error
+            except asyncio.CancelledError:
+                # _finish owns a shielded retirement task. A caller leaving
+                # here must not cancel or lose that worker fence.
+                self._count_http("caller_cancelled_during_retirement")
+                raise
         if failure is not None:
             if not started:
                 return await self._exception(send, failure)
@@ -280,13 +343,28 @@ class MemoryRequestMiddleware:
                 }
             )
             return
-        await send(
-            {
-                "type": "http.response.body",
-                "body": event(terminal) + event("[DONE]"),
-                "more_body": False,
-            }
-        )
+        try:
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": event(terminal) + event("[DONE]"),
+                    "more_body": False,
+                }
+            )
+        except BaseException:
+            self._count_http("ack_send_failed")
+            logger.warning(
+                "MemT stream acknowledgement send failed: request_id=%s internal_id=%s",
+                request.rid,
+                internal.rid,
+            )
+            raise
+        self._count_http("acknowledged")
+
+    def _count_http(self, outcome):
+        metrics = getattr(self.service, "http_metrics", None)
+        if metrics is not None:
+            metrics.increment("memt_http_lifecycle_events_total", event=outcome)
 
     async def _finish(self, request, internal, state, *, success, result):
         task = asyncio.create_task(
@@ -303,13 +381,32 @@ class MemoryRequestMiddleware:
                 internal_id=internal.rid,
             )
         )
-        await asyncio.shield(task)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            # shield preserves genuine caller cancellation, but a cancelled
+            # child also raises CancelledError. That outcome is unknown, not
+            # evidence that the connected HTTP caller has gone away.
+            if task.cancelled() and not asyncio.current_task().cancelling():
+                state.uncertain = True
+                raise OSError(
+                    "Worker retirement cancelled; recover before reuse"
+                ) from error
+            raise
 
     def _done(self, task, *, session, request_id, internal_id):
         self._cleanup_tasks.discard(task)
         if task.cancelled():
+            self._count_http("retirement_cancelled")
+            logger.warning(
+                "Memory retirement cancelled: session=%s request_id=%s internal_id=%s",
+                session,
+                request_id,
+                internal_id,
+            )
             return
         error = task.exception()
+        self._count_http("retirement_failed" if error is not None else "retired")
         if error is not None:
             # This callback also runs after the HTTP task has been cancelled.
             # Log once here, whether or not a caller can still receive the error.
@@ -321,12 +418,19 @@ class MemoryRequestMiddleware:
                 exc_info=(type(error), error, error.__traceback__),
             )
 
-    def _native_done(self, task, *, internal_id):
+    def _native_done(self, task, *, internal_id, body_complete):
         self._cleanup_tasks.discard(task)
         if task.cancelled():
+            if body_complete:
+                self._count_http("native_tail_cancelled")
+                logger.warning(
+                    "Native stream tail cancelled after complete body: internal_id=%s",
+                    internal_id,
+                )
             return
         error = task.exception()
-        if error is not None:
+        if error is not None and body_complete:
+            self._count_http("native_tail_failed")
             logger.warning(
                 "Native stream tail failed after completion: internal_id=%s",
                 internal_id,
@@ -336,7 +440,9 @@ class MemoryRequestMiddleware:
     @classmethod
     async def _exception(cls, send, error):
         # Check capacity first because CapacityError subclasses SessionError.
-        if isinstance(error, CapacityError):
+        if isinstance(error, PermissionError):
+            status = 403
+        elif isinstance(error, CapacityError):
             # No free session or in-flight commit slot.
             status = 429
         elif isinstance(error, SessionError):

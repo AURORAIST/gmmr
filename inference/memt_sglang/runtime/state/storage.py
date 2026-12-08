@@ -14,7 +14,7 @@ class StateStorage:
         registry = self.registry
         handle = StateHandle(registry._next_state_id)
         registry._next_state_id += 1
-        record = StateRecord(handle)
+        record = StateRecord(handle, content_origin=(handle.state_id, 0))
         registry.records[handle] = record
         try:
             if materialize:
@@ -68,6 +68,10 @@ class StateStorage:
         if original.gpu_slot is None and original.host_slot is None:
             handle = registry.create_empty(materialize=False)
             registry.records[handle].content_version = original.content_version
+            registry.records[handle].content_origin = original.content_origin or (
+                original.handle.state_id,
+                original.content_version,
+            )
             return handle
         handle = registry.create_empty()
         try:
@@ -96,6 +100,10 @@ class StateStorage:
                 destination.host_version = original.content_version
             destination.content_version = original.content_version
             destination.has_memory = original.has_memory
+            destination.content_origin = original.content_origin or (
+                original.handle.state_id,
+                original.content_version,
+            )
         except BaseException as error:
             try:
                 registry.reclaimer.retire(handle)

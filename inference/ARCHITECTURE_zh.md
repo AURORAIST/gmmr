@@ -6,7 +6,7 @@
 2. 60 多个模块分别负责什么、为什么这样分层；
 3. 要改一个功能时应该从哪个文件开始。
 
-先读 [README_zh.md](README_zh.md) 了解启动参数、HTTP 接口和客户端用法。本文说明当前代码结构；§7 记录通用矩阵记忆管理的设计与实施现状。`runtime/matrix/` 已实现通用核心（Contract / Page / Segment / Transaction）与 MemT 适配，A/B/C 三类矩阵共用同一管理核心；MemT 的单 GPU eager 流式执行已验收。SGLang 原生通用状态管理接入进度见 §7.20–7.23：MemT 流式 provider、原生 GDN 驻留 provider 及 GDN 有界 CPU offload 已接通；更多模型和执行模式仍待实施。
+先读 [README_zh.md](README_zh.md) 了解启动参数、HTTP 接口和客户端用法。本文说明当前代码结构；§7 记录通用矩阵记忆管理的设计与实施现状。`runtime/matrix/` 已实现通用核心（Contract / Page / Segment / Transaction）与 MemT 适配，A/B/C 三类矩阵共用同一管理核心；MemT 的单 GPU eager 流式执行已验收。SGLang 原生通用状态管理接入进度见 §7.20–7.25：MemT 流式 provider、原生 GDN 驻留 provider 及 GDN 有界 CPU offload 已接通，活动槽位搬运已完成受控性能对比，HTTP 后台取消传播缺陷已修复；通用接口收敛、更多模型和执行模式仍待实施。
 
 ---
 
@@ -840,6 +840,897 @@ memory saver 和 §7.22 的其他未支持模式。逐层窗口随槽位数增�
 拒绝，不提供任意槽位数下恒定大小的 head/slot 分块，也未加入异步预取。
 跨模型、外部 offload 基线和 E6 硬件轴仍未完成。
 
+### 7.24 受控性能基线与活动槽位搬运
+
+§7.23 的首版每层搬运整个 17 槽窗口，即使只有一个请求也搬运全部槽位。
+本阶段在同一模型、RTX 5090、GPU 32MiB / CPU 512MiB GDN 预算下优化为
+按实际活动槽位搬运；GPU 窗口依然容纳全部槽位，分配仍为 19,501,056 bytes。
+
+`gdn_layer_state` 从后端实际 `ForwardMetadata.mamba_cache_indices` 建立传输
+计划，每个 native forward 只同步读取一次，后续 18 层复用同一计划。`-1` 为
+padding，不搬运；槽 `0` 若被实际引用则作为 dummy 搬运。合法真实槽不得重复，
+索引越界、非整数/非一维、radix 跟踪状态和 forward 中替换元数据都会拒绝。
+相邻槽合为连续 DMA 区间，使用原生物理索引，无索引重映射或 GPU gather。
+H2D/D2H 均只覆盖这些区间，其他 CPU backing 保留原值。每个 forward 重新
+规划，因此之前的 deferred clear/COW 对下一次换入立即可见；异常失效与同步
+lease 语义沿用前一阶段，没有加入第二窗口或异步预取。
+
+诊断新增 `transfer_policy`、`active_slot_layers_copied`、
+`coalesced_ranges_copied`、`metadata_reads` 和 `last_active_slots`。
+`H2D bytes = D2H bytes = 槽位/层计数 × 单层单槽负载`，可直接核对真实搬运量。
+状态审计改为逐层计算活动请求与整池指纹，覆盖 dummy、空闲及非活动槽；
+仍最多保留 128 条记录，启用时不参加性能结论。
+
+性能测试统一使用 MemT 4MiB 窗口，只改变原生 GDN 驻留/全槽 offload/活动槽
+offload。短输入为文档64/查询64 tokens，长输入为2048/4096；每档并发1/4/16，
+每客户端先预热3个周期，每轮16次 commit+publish+query，测量3轮，共864次
+查询。审计关闭，GPU 测量串行执行；NVML 每秒采样并确认无其他 CUDA 计算
+进程。每轮 native 诊断在计时区间外采集；allocator 峰值包含启动和预热，设备
+显存峰值为采样值。吞吐分母包含提交排队和完整周期，不能解读为纯 decode 吞吐。
+
+| 输入 / 并发 | GDN 驻留 tok/s | 全槽 offload tok/s | 活动槽 offload tok/s | 相对全槽提高 |
+| --- | ---: | ---: | ---: | ---: |
+| 短 / 1 | 26.20 | 19.84 | 24.13 | 21.6% |
+| 短 / 4 | 41.71 | 30.81 | 34.73 | 12.7% |
+| 短 / 16 | 40.37 | 33.69 | 37.22 | 10.5% |
+| 长 / 1 | 24.55 | 18.20 | 22.03 | 21.0% |
+| 长 / 4 | 35.56 | 27.80 | 32.41 | 16.6% |
+| 长 / 16 | 35.78 | 29.55 | 32.98 | 11.6% |
+
+表中为三轮中位数，逐轮范围、TTFT/ITL p95、CPU maxrss、CUDA allocator 峰值
+和传输计数见报告。单请求 GDN 双向传输由633.5降为37.3MiB/forward，减少
+94.1%；并发档的实测累计传输减少约84%–88%，也受动态成批次数影响。
+活动槽 offload 相对驻留仍有约8%–17%的吞吐代价，不能称为超越驻留的提速。
+上述为本机受控负载的观测，没有置信区间、显著性或更广模型性能保证。
+
+三种性能路径的 token、文本与 MemT 发布状态精确一致。独立驻留/活动槽
+审计的54次记录也逐项相同，包含全部18层两类状态的活动请求与整池指纹。
+定向测试覆盖稀疏区间、dummy、全padding、重复/非法索引、元数据替换、
+不活动GPU行被污染后的CPU backing保持、COW后下一批次换入和失败后禁止复用。
+另完成192次长输入、48次默认预算和256次并发槽位复用查询，覆盖超限拒绝及
+读查询断流后的会话复用；两种依赖环境各通过464项测试、389个子测试，CUDA
+未跳过。曾有一次默认预算测试在并发16预热阶段缺少SSE成功终止确认，无模型
+异常栈；补充诊断后的复测及256次复用测试未复现，原因尚未定位，保留在报告中，
+不能把复测成功解释为该HTTP中断已被修复。完整回归与失败记录见
+`RSI/.trae/specs/sglang-native-memt-mainline/evidence/a13-gdn-active-slots.json`。
+
+随后可稳定复现的后台取消传播缺陷及其修复见 §7.25；历史单次断流仍不能唯一归因。
+此阶段未扩大可支持模式，未覆盖安装包，仍以固定 SGLang 0.5.16 源码补丁交付。
+通用池接口整理、异步化、外部基线和成本参数重标定仍为后续工作。
+
+### 7.25 流终止确认与请求退休
+
+HTTP 接入原本先捕获原生响应体，等待 worker fence，再向客户端发送成功终止。
+原生 SGLang 的 StreamingResponse 在响应体之后还有后台 abort 清理任务。
+旧实现直接读取整个原生子任务的 `result()`；子任务若在后台被取消，会把
+`CancelledError` 传播为 HTTP 调用方取消，丢失成功终止确认；后台异常也会把已
+完整结束的生成改判失败。该机制已由确定性 CPU 测试复现：修复前三项失败，
+包含完整响应后的后台取消、后台异常，以及响应未完成前子任务取消。
+
+修复区分四个阶段：原生响应体完成、worker 退休确认、ASGI 发送确认、原生后台
+尾部完成。响应体必须同时具备完整 ASGI body、合法 terminal metadata 和
+`[DONE]`；满足后，后台尾部结果仅被观察和记录。成功终止仍严格等待相关 worker
+fence，失败/超时不会返回成功。未完成的原生子任务取消变为明确错误响应；真正
+的 HTTP 调用方取消仍取消原生生成，并保留 shield 持有的退休任务。`http.disconnect`
+只在原生现有 receive 调用上观察，不增加第二个收包消费者，不改变协议门禁。
+另以确定性测试复现并修复退休子任务自行取消的同类传播问题：shield 抛出取消
+时区分子任务取消与 HTTP 调用方取消；前者转为明确失败并标记 uncertain，
+恢复确认前禁止复用，后者继续保留独立退休任务。
+
+调度器控制路径仍先同步 forward stream，再退休准确 RID 并执行原生 abort；
+因此本次没有改变 CUDA 完成、槽位回收或发布算法。新增观测验证原生 request
+槽和 Mamba/GDN 槽在测试结束后全部归还。写请求仍不支持流式输出：执行前取消
+的回执不可发布；写已应用但 HTTP 确认丢失时，候选状态保持私有，已应用回执
+重试不会重复写，只有显式 publish 才切换 Published。worker fence 传输失败会
+保留 uncertain 会话并阻止继续使用，直到 recovery 获得确认。
+
+`/memt/http_diagnostics` 仅返回前端 counters/gauges，不调用 worker，不暴露
+RIDs、会话名、文本、token 或租约。counter 的 event 标签来自固定代码事件；
+前端总计只附到第一份 worker metrics snapshot。诊断包含清理任务数、忙碌和
+uncertain 会话数，以及生成完成/失败、原生尾部取消/异常、调用方取消、已观察
+socket 断开、退休和发送结果。ASGI send 成功不等于网络对端已收到确认。
+
+真实模型验收保持同一 Qwen3.5-0.8B、RTX 5090 和 GDN GPU32MiB/CPU512MiB
+预算。测试专用启动器针对 FastAPI 的 BackgroundTasks 覆写实现，分别注入取消、
+异常及混合故障，并要求日志注入标记和对应诊断计数都为正，避免未注入也通过。
+正常/取消/异常/混合短输入共384次查询，正常/混合长输入的驻留及4MiB窗口共
+192次，另有256次混合故障复用测试。随后补充只读 socket 断开计数，最终版本
+再通过96次混合故障查询；退休子任务取消修复后再通过16次，共944次；主矩阵
+版本的 HTTP 源码单独归档。对照路径
+的输出 token、文本及发布状态精确一致，所有检查的前端任务和原生槽位均清空。
+两种依赖环境各通过486项测试、391个子测试，CUDA 未跳过。
+
+记录见 `RSI/.trae/specs/sglang-native-memt-mainline/evidence/a14-stream-lifecycle.json`。
+本轮是在共享 GPU 上做功能验收，不作性能结论。修复发生在 MemT HTTP 适配层，
+没有修改原生计算内核、checkpoint 或已安装 SGLang 包；注入仅在测试入口启用。
+§7.24 历史那次断流缺少取消细节，不能唯一归因于本次复现路径，也不能由复测
+推断所有断流原因已消除。未新增 GDN 回滚、GPU 内核抢占、跨 provider 原子
+发布或保留 KV 会话的真实模型验收；通用池接口收敛与更广执行模式仍为后续。
+
+### 7.26 独立于模型的逐层状态搬运
+
+原生补丁新增 `mem_cache/state_pool.py`，GDN offload 实际调用该模块完成活动
+槽位规划和 Host/Device 双向搬运。通用核心不导入 MemT、GDN 或模型配置，
+不读取 head、key/value 或卷积公式，也不分配状态张量。
+
+`StateSlotPlan` 显式携带索引空间名、容量和连续范围。适配器声明 padding 与
+dummy 的含义；没有声明时槽 0 也是普通槽，重复使用会拒绝。GDN 明确传入
+padding=-1、dummy=0，保持原有物理槽位语义。计划会校验整数、范围与重复项；
+搬运时再核对索引空间及容量，不能直接把 request/KV 索引当作状态索引。
+
+`LayerStateTransfer` 将多个 `[layer, slot, ...]` CPU 张量绑定到对应的
+`[slot, ...]` 窗口，分别允许不同形状和 dtype。全局层号到本地行通过显式表映射；
+每次搬运前校验所有绑定张量的地址和布局。CUDA 窗口要求 pinned Host，拒绝
+跨 plane 存储别名及布局不匹配。它在调用方的当前 stream 上排入搬运；GDN
+适配器仍持有层租约，并在写回后同步，失败后阻止复用。该接口本身不提供
+预算求解、异步重叠、GPU 抢占或事务回滚。
+
+GDN 的窗口分配、预算票据、一次 forward 一次索引读取、活动范围合并、清零、
+COW 与失败处理沿用原路径。`/server_info` 的 `gdn_offload` 新增
+`pool_transfer_backend="layer_state_transfer_v1"`，用于验证真实执行使用该模块。
+
+验证包含另一组非 GDN 状态：3 个非连续全局层号、7 个槽位、FP64 矩阵、INT16
+向量和 INT32 标量，在 CPU/CUDA 上验证重复窗口使用、稀疏搬运、非活动行不被
+写回及空计划；绑定本身不增加 CUDA 状态分配。错误索引空间、非法层号、容量
+不符和末尾 plane 布局变化均在第一次拷贝前拒绝。真实模型验收记录见
+`RSI/.trae/specs/sglang-native-memt-mainline/evidence/a15-state-pool.json`。
+
+同一 checkpoint 的驻留池、旧 offload 和通用搬运路径各 54 条活动状态/整池
+指纹记录逐项一致。累计 300 次测量查询覆盖短输入、2,048-token 提交、
+4,096-token 查询、并发 1/4/16 和混合后台故障，输出与状态校验通过；全部检查
+的前端任务和原生槽位均清空。GDN GPU 实际分配仍为 18.6MiB，沿用 GPU32MiB/
+CPU512MiB 上限。两种依赖环境各通过 512 项测试、391 个子测试，CUDA 未跳过。
+本轮仅作功能验收，不把旧版性能数据自动归到新路径。
+
+这是通用池接口收敛的第一步。SGLang 原生 `PoolEntry/HostPoolGroup` 面向缓存
+迁移，两侧索引可不同，并包含所有层备份与缓存分配/逐出协议；当前逐层窗口
+不能直接交给其 `backup_from_device_all_layer`。下一阶段须实现独立索引映射和
+完成事件适配，并分别保留缓存状态与 MemT 候选/发布事务的语义。本阶段没有
+修改 HiCache 分配器或扩大原生 provider 的执行模式，模型和 RTX 5090 保持不变。
+
+独立索引与完成所有权的后续桥接见 §7.27。
+
+### 7.27 原生 PoolEntry/HostPoolGroup 桥接
+
+`mem_cache/state_pool_bridge.py` 使用真实原生 `PoolEntry` 和 `HostPoolGroup`
+加载路径，不复制 HiCache 的分配器。`StateSlotMapping` 分别声明两侧索引空间、
+容量和一对一槽位对应，合并两侧都连续的范围；容量、重复目标、命名空间和
+层映射错误在拷贝前拒绝。同一组中的 sidecar 保留各自的索引和层映射。
+
+`LayerStateHostPool` 将已分配的 canonical Host backing 暴露为原生池条目；
+`LayerStatePoolGroup` 继承原生加载方法，并显式增加逐层写回能力。完整原生
+Mamba Host 池继续使用其原有整层备份方法，逐层窗口调用整层备份会拒绝，
+避免把窗口中最后一层的内容误写到全部层。借用的 canonical backing 不提供
+第二套 alloc/free/clear 权威。
+
+`NativePoolTransferBridge` 移植已有 `PageReplicaManager` 与 transfer-ticket 的
+持有、完成、隔离和 drain 规则，调用 owner 提供的 hold/release/validate/drain
+接口。传输、GPU 消费和写回在当前 stream 排序，完成事件确认后才释放所有权。
+未确认任务阻止窗口复用与逐出，迟到票据不能释放新操作；查询/等待/drain
+失败保留所有权，直到确认 drain。错误后的桥接继续拒绝执行，恢复决策留给
+owner；部分写回不被解释为回滚。索引的版本计数也被冻结；inference tensor
+没有版本计数时检查有界索引内容，不能靠重新 prepare 把在途任务重定向。
+
+GDN 已实际通过这一原生组加载与逐层写回，每层完成确认后才复用 GPU 窗口。
+预算、CPU canonical backing、槽位清零/COW 和原生 request allocator 保持原有
+归属；MemT 的候选、写回执和显式 publish 沿用已有事务实现。DMA 完成票据
+不等同于事务提交回执，bridge 不自动发布任何候选。
+
+定向测试使用真实 CPU/CUDA 张量、真实 native group 分发、原生 Mamba Host
+页优先布局与 CUDA 搬运内核，以及现有 SlotAllocator 的 generation/在途保护，
+覆盖不同容量、独立索引、sidecar、非法映射、迟到完成、索引变更和失败隔离。
+真实模型回归记录见
+`RSI/.trae/specs/sglang-native-memt-mainline/evidence/a16-native-pool-bridge.json`。
+
+该桥接提供原生传输协议适配，不自动启用 HiCache controller 的缓存分配、
+前缀共享或缓存逐出策略；这些操作仍由各 owner 声明。当前 GDN 继续关闭
+radix cache，桥接不把 MemT 已发布状态当作原生可共享前缀。新执行模式的兼容
+必须另行验证，不能仅删除 eager/overlap/graph 的启动保护。
+
+本阶段累计 556 次测量查询通过，覆盖长输入、并发 1/4/16、后台故障注入与
+256 次连续槽位复用查询。两种依赖环境各通过 529 项测试、391 个子测试。
+
+### 7.28 原生查询分块与原子提交
+
+复用已有 `query_chunks.install_atomic_commit_guard` 和逐步执行计划，原生
+provider 新增显式 `supports_chunked_prefill` 声明。所有 provider 都声明支持后
+才能启用；MemT 还要求 `MEMT_EXPERIMENT_QUERY_CHUNKS=1`。查询按原生预算
+分块，提交仍以完整输入执行一次 forward，必要时独占一个 prefill 批次。
+写回执与显式 publish 沿用原协议；分块查询不会修改 Published。
+
+流式工作区允许此能力时，chunk 大小和完整提交输入都必须通过原有有界预算
+检查；未因此放宽每请求输入限制或 mixed-chunk 限制。默认不分块。strict
+推理还校验原生 attention 截断对齐：当前 Triton/FlashInfer 默认 4,096 tokens，
+更小的 chunk 启动时拒绝，避免调度器反复返回 OTHER 而长查询永不被准入。
+更改原生对齐环境变量会改变数值配置，本次验收保留默认对齐。
+
+同模型、同 RTX 5090，默认客户端把 8,192-token 文档拆成四次 2,048-token
+写入，并在同一事务中发布；补测另外用 `commit_turns` 验证真正单次
+8,192-token 提交，日志确认其不被查询分块拆开。8,192-token 查询实际按
+4,096-token 分块。驻留和 4MiB 窗口在并发 1/4/16 下与不分块对照的文本、
+token 和 Published 状态指纹一致。全部验收累计 224 次查询，两种依赖
+环境各通过 534 项测试、391 个子测试。GDN GPU32MiB/CPU512MiB 预算保持
+不变；长输入沿用有界 1,280MiB MemT 工作区。这里不声明不同分块下原生
+GDN 临时状态逐位一致；它不属于 MemT Published 状态。
+
+记录见 `RSI/.trae/specs/sglang-native-memt-mainline/evidence/a17-native-query-chunks.json`。
+最初 256-token 分块未满足 strict 对齐，被排除并保留失败日志；数值配置未放宽。
+
+
+### 7.29 原生重叠调度
+
+复用 `decode_overlap` 的阶段开关与原子写边界，原生 provider 显式声明
+`supports_overlap_schedule`，所有 provider 均支持后才能启动。开启需要
+`MEMT_EXPERIMENT_OVERLAP=1` 和 `MEMT_EXPERIMENT_NATIVE_STREAM_OVERLAP=1`；
+只重叠解码时另设 `MEMT_EXPERIMENT_DECODE_ONLY_OVERLAP=1`。
+
+同模型与 RTX 5090，4MiB MemT 窗口、GDN GPU32MiB/CPU512MiB，串行 eager、
+仅解码重叠、预填充与解码均重叠共验证 288 次查询，并发 1/4/16、每档重复两次。
+三者文本、输出 token、Published 指纹一致，取消后会话可复用，关闭后原生槽位
+16/16 归还。每层桥接仍持有租约至完成确认；调度重叠不表示单个 GDN 窗口可被
+并行读写。本轮未验证分块与重叠的组合，也不从共享 GPU 功能测试推导加速比。
+记录见 `RSI/.trae/specs/sglang-native-memt-mainline/evidence/a18-native-overlap.json`。
+
+
+### 7.30 原生 Breakable CUDA Graph（实验能力）
+
+复用现有 `prefill_graph`、`decode_graph` 的 eager 记忆断点、逐次执行计划与
+Graph 所有权逻辑；Qwen 的 `decode_context` 复用 Nemotron 已有的 native split-op
+上下文接口。原生 manager 新增捕获与回放生命周期：捕获不得借用活跃请求，
+实际回放每次重新进入 provider。GDN 解码把 CPU 索引准备、逐层搬运、原生计算与
+写回完成确认置于 eager 断点中；状态搬运不进入 CUDA capture。
+
+所有 provider 必须显式声明 `supports_breakable_graph`。A19 验收单卡、关闭
+overlap、MemT 记忆常驻、GDN 保持有界 CPU offload 的组合；分页窗口的后续
+扩展见 §7.31。查询分块与 Graph、查询分块与 overlap 均在启动时拒绝。捕获 gear 必须显式给定，
+Graph 桥接缓冲计入 provider 预算，再分配 KV；原生激活 Graph 内存由 SGLang 管理。
+
+| 模式 | 显式实验开关 | 本轮捕获 gear | MemT 额外桥接预留 |
+| --- | --- | --- | --- |
+| 预填充 Graph | `MEMT_EXPERIMENT_PREFILL_GRAPH=1` | tokens 64 | 24MiB |
+| 解码 Graph | `MEMT_EXPERIMENT_DECODE_GRAPH=1` | batch 1/4/16 | 72MiB |
+| 两者均启用 | 两个开关 | 上述两组 | 96MiB |
+
+同时传入对应的 `--cuda-graph-config`，backend 为 `breakable`；没有设置的阶段为
+`disabled`。以上数值是六个记忆层在当前 dtype/gear 下的有界预留，不是所有模型
+的常数。测试入口 `tests/integration/native_modes.py --native-mode
+prefill_graph|decode_graph|graphs` 会设置这些配置并检查实际捕获/回放证据。
+
+当前 checkpoint 与 RTX 5090 上，eager/解码 Graph/预填充 Graph/两者均启用，
+并发 1/4/16 共 192 次测量查询的 token、文本和 Published 指纹一致，取消后可复用，
+关闭后槽位归还。追加整池审计与长输入重叠共 16 次测量查询通过：GDN 在 eager
+和 Graph 下各 54 条活动状态及整池指纹精确一致；真正单次 8192-token 提交与
+8192-token 查询在两种重叠模式下均与 eager 一致。两套依赖环境的最终完整回归
+各通过 553 项测试、391 个子测试，未跳过 CUDA 检查。
+
+补测发现 Graph 捕获会改写 canonical dummy 槽位，已通过捕获上下文标识、
+只准 dummy/padding 索引、每层完成确认后恢复 dummy 原值修复。快照仅占单层
+一个槽位，复用既有 CPU scratch 预算；未增加 GPU/Host 上限，不复制整池。
+44 项相关 CPU/CUDA/能力测试通过，并重新跑完以上完整回归与 HTTP 验收。
+此处验证的是列出的配置，不代表所有模式组合或模型均已支持。
+
+单服务与整卡占用需分开：已测短请求 eager 的 PyTorch 分配峰值约 2.64–2.87GiB，
+2048-token 提交/4096-token 查询约 2.94–3.17GiB，8192-token 单次提交与查询
+约 3.19–3.36GiB；当前短输入 Graph 验收约 2.90GiB。CUDA 驱动与上下文等
+非 PyTorch 分配不在这些数值内。这不是最小部署显存测量，也不能把同时运行的
+其他服务占用当成本服务需求。GDN GPU 状态实际仍为 18.6MiB、上限 32MiB；
+长输入使用的 1,280MiB MemT 工作区只在对应配置显式启用。
+
+记录见 `RSI/.trae/specs/sglang-native-memt-mainline/evidence/a19-native-graphs.json`。
+受控性能入口 `tests/integration/native_benchmark.py` 复用原有 HTTP 测量，默认在运行前
+要求无其他 GPU 进程，运行中检测外来进程并使受控性能判据失效，不终止其他任务。
+当前 GPU 共享但有足够空闲显存，功能验收已在其他任务保持运行时完成。
+共享 GPU 的吞吐/延迟不作为受控性能对比。A20 记录的是当时的性能缺口；
+后续显式探索扫描与当前成本重标定见 §7.33，外部基线和硬件轴仍暂缓。
+
+### 7.31 有界分页窗口与 Breakable Graph
+
+`MEMT_EXPERIMENT_NATIVE_STREAM_GRAPH=1` 要求原生
+`STATE_PROVIDER_STREAM_GRAPH_API_VERSION=1`，在原有 eager 记忆断点复用窗口、
+租约、页表和事务执行器。骨干捕获，MemT/GDN 记忆计算与搬运留在 eager 断点，
+没有复制另一套记忆实现。有限 gear 的桥接票据在流式工作区票据之外独立预留，
+二者均先于 KV 规划扣除；原生激活图内存仍归 SGLang 管理。
+
+当前同模型/5090 验收包括 eager、decode Graph、prefill Graph、两者开启的
+4MiB 对照 192 次查询；512KiB/1MiB/2MiB/4MiB 全图窗口扫描追加 192 次；
+真正单次 8192-token 提交和查询追加 4 次，日志确认 8192-token prefill 实际图
+回放。共 388 次测量查询的文本、token 和 Published 状态精确一致，取消后可复用。
+长输入对照保持完整轮次的原生 KV 语义，不拿四个独立 2048-token 提交冒充
+一次 8192-token 提交。
+
+在 `inference/` 内使用补丁后的原生源码重跑短输入验收：
+
+```bash
+PYTHONPATH=. python tests/integration/native_modes.py \
+  --checkpoint /models/MemT-Qwen3.5-0.8B-Initial \
+  --sglang-python-path /path/to/sglang/python \
+  --state-provider-mode native --enable-gdn-state-provider --gdn-state-offload \
+  --native-mode graphs --window-graphs --arms 512K 1M 2M 4M \
+  --concurrency 1 4 16 --requests 16 --repeats 1 \
+  --document-tokens 64 --prompt-tokens 64 --max-tokens 8 \
+  --check-cancellation --native-round-stats --output /tmp/memt-window-graphs
+```
+
+该入口设置 prefill gear 64、decode gear 1/4/16。长输入须另设
+`--prefill-graph-tokens 8192 --whole-document-commit --document-tokens 8192
+--prompt-tokens 8192 --hbm-bytes 1342177280 --matrix-max-tokens 8192
+--max-prefill-tokens 8192 --prefill-max-requests 16 --context-length 16384`；
+这是显式有界的大工作区，不沿用 16MiB 短输入预算。
+
+不支持分页记忆算子本身进入 `MemoryDecodeGraph` 捕获；HiCache+Graph、
+query chunks+Graph、overlap+Graph 和多 rank 均不在当前支持组合内。
+记录见 `evidence/a21-window-graphs.json`，早期精确来源与最终交付来源分别存档。
+
+### 7.32 原生 HiCache 与事务安全的前缀共享
+
+当前真实路径是原生 `UnifiedRadixCache` 的 KV+MAMBA 混合池。
+`CanonicalGDNHostPool` 复用原生 Host allocator、`HostPoolGroup` 和 controller
+的锁、完成确认及 LRU。它按原有 `StateSlotMapping` 在独立索引空间搬运选定的
+GDN checkpoint，校验布局、预算和活动状态；canonical CPU 恢复完成后才允许
+逐层装入 GPU 窗口，并在 CPU deferred COW/clear 前等待原生恢复完成。
+MemT 矩阵继续由原 provider 管理，不在 HiCache 中复制一套分配器。
+
+worker 在 prepare 确认中给出 Published 内容来源和读取开关，前端结合 epoch/rank
+生成查询缓存命名空间。克隆继承不可变来源，允许安全共享；确认的写入、导入、
+发布及 reset 改变内容来源，读取开关改变也会隔离缓存。候选提交使用内部私有
+nonce，在原生匹配和插入入口都拒绝复用；abort 保留旧 Published 身份。
+旧身份由原生 LRU 有界逐出。caller 不能覆盖保留前缀，影响前缀计算但当前身份
+未覆盖的 embedding override、token type ids 和 LoRA 在准入前拒绝。
+
+显式开启 `MEMT_EXPERIMENT_NATIVE_HICACHE=1`，并传入：
+
+```text
+--enable-hierarchical-cache --enable-gdn-state-hicache
+--max-mamba-cache-size 16 --mamba-radix-cache-strategy no_buffer --page-size 1
+--hicache-size 1 --hicache-mem-layout page_first --hicache-io-backend kernel
+--gdn-hicache-host-bytes 536870912
+```
+
+同时需要原生 provider、GDN offload 和有界 MemT 窗口。已测 GDN 基础预算仍为
+GPU 32MiB、canonical Host 512MiB，GPU 实际 18.6MiB；额外 GDN HiCache
+预算为 512MiB，含 payload、scratch 和索引元数据的预留为 526,439,232 bytes。
+KV HiCache 的 `--hicache-size 1` 是原生整数十进制 GB，并按页舍入；这两份
+额外 CPU 缓存不能算进原 canonical Host 的 512MiB 后又声称预算未增加。
+Host 分配前还检查系统可用 RAM 和原生 reserve。16 个 Mamba 槽的该配置把
+原生活跃请求上限降为 5；客户端并发 16 测试包含排队，不表示 16 路 GPU 同时执行。
+
+260 次测量查询（含 eager 对照及 60 次缓存协议查询）通过。验证实际 prefix hit、
+克隆共享、20 个冷前缀压迫后的 Host 恢复、候选隔离、abort、publish、读取关闭
+及 reset；协议记录 72 次逐层 slot load、31 次完整 checkpoint backup。
+8192-token 单次提交/查询在客户端并发 1/4/16 下与相同轮次边界的 eager 基线
+输出和 Published 指纹精确一致。取消、拒绝和关闭后无 MemT 活跃资源或待处理
+搬运；原生 cache 保留项有明确所有者，验收 `free + cached == total`。
+
+可重跑 `tests/integration/prefix_cache_http.py --cache-control hicache` 的协议测试，
+或 `native_modes.py --native-mode hicache` 的并发/长输入测试，其他参数沿用 §7.31
+入口，去掉 `--window-graphs`。当前仅接受单卡串行 eager/full prefill、`no_buffer`、
+内建缓存、page-first 布局；测试使用 kernel IO。外部存储、自定义 radix backend、
+HiCache 与 Graph/overlap/query chunks、保留 KV 会话均被拒绝。
+
+A22 阶段原依赖/补丁依赖各通过 566 项测试、391 个子测试，无 CUDA 跳过。17 个
+原生补丁文件可从 pinned 原始文件干净应用，并逐字节匹配已测隔离源码；安装的
+SGLang 文件没有修改。报告、完整来源哈希和失败尝试记录见
+`evidence/a22-native-hicache.json` 与 `evidence/e22-hicache/`。
+
+### 7.33 当前实现的窗口扫描与成本重标定
+
+用户选择实施窗口性能、HiCache、分页 Graph，外部基线暂缓。固定当前模型、
+RTX 5090、strict、KV 65,536 tokens，测试 resident/512KiB/1MiB/2MiB/4MiB、
+客户端并发 1/4/16、每格三轮各 16 周期：单次 2048-token 提交后查询 4096-token
+prompt，最多生成 8 tokens。720 次测量查询的文本、token、Published 指纹与
+resident 精确一致，重复轮次一致，工作区不超显式 1280MiB 上限。
+
+| 窗口 | C=1 token/s | C=4 token/s | C=16 token/s |
+| --- | ---: | ---: | ---: |
+| resident | 10.9 | 16.0 | 22.7 |
+| 512KiB | 7.5 | 9.4 | 9.3 |
+| 1MiB | 11.0 | 17.5 | 12.9 |
+| 2MiB | 10.3 | 13.5 | 15.1 |
+| 4MiB | 10.7 | 21.6 | 22.4 |
+
+这是共享 GPU 下三轮中位数，**不是受控加速比或最优性结论**。其他任务负载
+随时间变化，部分窗口甚至高于 resident，不能归因于窗口算法。完整轮次范围、
+合并样本的 TTFT/ITL p95 和周期 p95/p99 见 `a23-window-scan.json`；每格仅
+48 个查询，尾延迟是描述统计，不是生产 p99 保证。独立图保存为
+`e23-window-scan/window-scan.png` 和 `.svg`。
+
+完整 HTTP 源码哈希在三次驱动间一致。首驱动完成前三个臂后，其他 SGLang
+任务临时占满 GPU，2MiB 启动的预算校验拒绝；只补剩余 2MiB/4MiB，保留首驱动
+失败状态和完整轮次来源，未停止其他任务，也未混入此前源码切换的排除数据。
+最终 native-only 补充检查仅拒绝不支持的缓存入口，没有修改前向算子，并经两套
+完整回归覆盖。
+
+当前六个记忆层另做 25 格、375 次测量 forward 的轮转标定。20 个 streaming
+格的实际 N(W) 全部命中预测，四档加权 stage/forward 为 33.6/16.8/8.4/6.0。
+有效拟合 `T−T_res = 1.626ms × N + 0.949ms`，RMSE 2.868ms；留一窗口
+误差为 4.86%/0.06%/17.60%/27.46%。这是含同步/指纹开销且受共享负载影响的
+有效斜率，不能继续沿用旧 0.63–0.68ms 常数、≤8% 外推或硬件无关性主张。
+本轮完成探索扫描和重标定数据；受控性能/W* 判据、更强模型证据仍需空闲 GPU
+复测，同 checkpoint 外部基线按用户要求暂缓，硬件轴不改变。
+
+记录见 `evidence/a23-window-scan.json`；所有新证据均限制在上述模型、配置、
+输入长度与有限运行次数，不等同于 SGLang 上游默认支持或任意模型的通用保证。
+
+### 7.34 负载分离、Host 恢复扇出与 checkpoint 拷贝优化
+
+`e5_http.py` 和 `native_benchmark.py` 在原有默认 `mixed` 外增加 `query_only`
+与 `commit_only`。三者复用同一租约、提交、发布、SSE、状态指纹和关闭检查，
+不复制服务实现。纯查询先在计时外写入一次种子，每轮验证 Published 指纹不变，
+实测 forward 指标不得出现 commit；纯写入不发 query，输出 token 数为零，
+主指标为实际提交的 input token/s。所有负载还报告周期 req/s、分阶段分位数和
+样本数；小于 1000 个请求的 p99 明确标为描述统计。
+
+`--slo-query-ms` 约束查询完成耗时，`--slo-commit-ms` 约束写入排队到发布完成的
+耗时。SLO goodput 按满足所有适用约束的完整周期数除以墙钟计算；未设置适用
+SLO 时返回空值。不把首 token 延迟替代完整查询耗时，不忽略写入排队成本。
+
+原生 `no_buffer` 只保留相应执行位置的 recurrent checkpoint。重复相同完整
+prompt 不保证命中：缓存位置可能已经超过下一次请求所需的严格前缀。预热改为
+`prompt[:-1]`、只采样一个不参与后续 forward 的输出 token，使 checkpoint 留在
+严格前缀上；实际测量仍使用完整原 prompt 和原输出长度。所有额外预热在计时外，
+baseline/candidate 执行同样准备。`--cache-phase hot` 要求每次测量实际命中；
+`prewarmed` 则保留预算压力下的真实热/冷/混合分类，不把预热意图当作命中结果。
+
+长前缀的 KV+Mamba Host 恢复暴露了原桥接缺陷：原生 Mamba 组件会把同一
+Host checkpoint 同时恢复到缓存节点与请求私有槽。原 `StateSlotMapping` 双边
+唯一要求错误拒绝该操作，导致 scheduler 退出。新增不可变 `read_source` 声明：
+
+| 操作 | `read_source` | 可重复的一侧 | 必须唯一的一侧 |
+| --- | --- | --- | --- |
+| 默认兼容映射 | `None` | 无 | Host 和 Device |
+| 恢复 H→D | `host` | Host 只读源 | Device 写目标 |
+| 备份 D→H | `device` | Device 只读源 | Host 写目标 |
+
+边界、索引类型、dummy、布局、活动状态及锁仍保留；方向性映射不能反向执行。
+Host 传输复用原生 allocator、节点锁和完成确认，源复用不变成多个写者。
+测试包含 CPU/CUDA、多 plane、不同 dtype、非法目标碰撞和逐位内容检查。
+功能修复同步应用到对照基线；不把旧基线崩溃算作候选的性能收益。
+
+checkpoint 备份原来逐层提交 CPU `copy_`。Host 为 page-first 布局时，候选按
+连续映射区间选择 checkpoint 或 layer 方向：每个 plane 的调用数为
+`min(区间槽数, 层数)`，不大于原先的层数；不做 `.contiguous()` 或分配完整副本。
+对当前单槽 checkpoint，18 层 × 2 planes 的 36 次调用降为 2 次。较大批次不能
+仅据调用数宣称加速；原始配对数据、被否决的整段转置候选和端到端对照分别保存。
+
+固定 seed 的正式重复入口：
+
+```bash
+PYTHONPATH=. python tools/paired_memory_benchmark.py \
+  --output /tmp/memt-paired \
+  --baseline-sglang-python /path/to/corrected-baseline/python \
+  --candidate-sglang-python /path/to/candidate/python \
+  --pairs 5 --checkpoint /models/MemT-Qwen3.5-0.8B-Initial \
+  --arms 4M --workload mixed --concurrency 1 4 16 --requests 256 --repeats 1 \
+  --max-running-requests 5 --mamba-cache-slots 16 --port 30175
+```
+
+加 `--dry-run` 只保存交替 AB/BA 计划与事前模板哈希。运行时逐次检查源码、
+模型/精度、输入长度、KV、原生活跃容量和布局；配对重复取每轮中位数，不把同轮
+请求当成多个独立实验。单侧中位数下界使用二项分布的精确顺序统计量；共享 GPU、
+缺失时延或内容不一致均不能通过计时门禁。该入口只报告计时子集，质量、p99、
+资源、持续运行和上游集成门禁仍需各自完成。
+
+本轮代码及验收原始数据位于 `evidence/e25-workload-optimization/`；更早试验
+保留为中间候选，最终结果以相同功能修复后的 A/B 源码快照为准。模型、单卡及
+固定 seed 不变，未启动多卡或多 seed 扫描。
+
+最终 15 个配置覆盖自然查询、预热查询、纯写入、混合周期及 4096-token 长查询，
+各有修复基线/优化版/关闭 HiCache 三臂，并发 1/4/16，共 720 个测量周期：
+576 次查询、288 次提交周期（混合周期同时属于两类）。补充协议验证 34 次查询、
+容量验证 48 次查询，总计 658 次测量查询；适用的 token、文本和 Published 指纹
+均精确一致。两套依赖环境各通过 625 项测试、391 个子测试，无 CUDA 跳过。
+
+单线程 CPU、当前 18 层几何，七组交替配对的 checkpoint 备份微基准：
+
+| 槽数 | 旧复制中位数 | 新复制中位数 | 耗时变化 |
+| --- | ---: | ---: | ---: |
+| 1 | 0.998ms | 0.764ms | 降低 23.5% |
+| 4 | 5.693ms | 5.344ms | 降低 6.1% |
+| 16 | 23.845ms | 23.893ms | 增加 0.2%，无明确收益 |
+
+这是共享 Host、pageable 源的 CPU 微基准；生产源是 pinned，不能当作 HTTP
+加速比。单槽的配对改善中位数为 22.5%，七组均为正；16 槽的配对区间包含零。
+共享 GPU 端到端数据仍有收益与退化观测，不能宣称所有指标优于基线。
+
+不扩大 GDN GPU 32MiB、canonical CPU 512MiB、额外 GDN HiCache 512MiB
+预算，显式 `--mamba-cache-slots 25 --max-running-requests 16` 已验证原生准入
+上限由 5 提高到 8；客户端并发 16 仍含排队。物理 GDN 状态 GPU 占用由
+18.6MiB 增至 26.9MiB，canonical payload+scratch 为 536,207,360 bytes，额外
+GDN HiCache 预留为 536,208,192 bytes，分别不超过其 512MiB 上限。
+这利用了原预算内的余量，不能称为物理占用不变；25 槽是本模型的已测配置，
+A25 当时尚未实现自动规划；后续实现和当前验收见 §7.35。26 槽已被既有预算检查拒绝。
+生产 launcher 对应参数为 `--max-mamba-cache-size 25`；
+`--mamba-cache-slots` 是验收驱动中转交该参数的开关。
+
+最终交付的 17 个 native 文件可从 pinned 基线干净应用并逐字节匹配已测源码。
+汇总见 `evidence/a25-workload-optimization.json`。受控五组配对、正式 p99、
+完整质量/持续运行矩阵、HiCache+Graph 和主分支迁移仍是后续门禁。
+
+### 7.35 原生 GDN 自动容量规划
+
+`--gdn-state-auto-capacity` 是默认关闭的原生 SGLang 开关，要求已启用 GDN
+provider 和有界 offload。它在 `KVCacheConfigurator._handle_max_mamba_cache`
+分配之前计算容量，再复用原生请求准入、KV 预算扣除及池初始化流程。此规划
+直接读取原生 conv/temporal 形状、数据类型、本 rank 层数及缓存槽位比例，
+没有把当前模型的 25 槽写成默认值；仍只交付当前支持的单 GPU 模式。
+
+设每槽每层所有状态平面字节之和为 B、GDN 层数为 L、真实槽数为 S，规划约束为：
+
+- canonical CPU 权威状态及一层 COW 工作区共 `(L+1)*(S+1)*B` bytes；
+- GPU 每个状态平面按 2MiB 保守取整后求和，不超过 GDN HBM 预算和剩余可分配显存；
+- 启用 HiCache 时，独立 L2 预算至少覆盖一个 `L*B` checkpoint、`(S+1)*B`
+  工作区及 32 bytes 元数据；完整 L2 池仍由原有有界分配器规划。
+
+`S+1` 包含原生 dummy 槽。规划器通过单调约束的二分搜索找最大可行 S；
+预算连一个请求所需槽位都容不下时，在分配前报出具体限制来源。
+不开前缀缓存时 S 不超过请求上限，避免分配无法使用的额外槽。
+开启缓存时，物理槽位利用声明预算容纳缓存，活跃请求仍按原生比例和 KV 容量
+限制。显式 `--max-mamba-cache-size` 在自动模式下是硬上限；不开自动模式时
+保持原先的精确手动容量及超限拒绝行为。
+
+`/server_info.internal_states[].gdn_offload.capacity_plan` 返回实际槽数、原生
+槽位比例、状态侧请求上限、预算限制来源和分配计划。状态侧上限不等于吞吐量，
+实际调度还可能受 KV 容量限制；GPU/CPU 预算也不包括权重、KV 和 MemT 工作区。
+当前模型、5090 及 32MiB/512MiB/512MiB 三项 GDN 预算不变，已自动得到
+25 槽、状态侧准入上限 8；同容量手动对照的输出、token 与 Published 状态精确
+一致。关闭缓存时自动得到 16 槽、准入 16；显式 16 槽上限下得到准入 5。
+这将原默认缓存配置的准入从 5 提至 8（增加 60%），物理状态显存仍由
+18.6MiB 增至 26.9MiB，没有把容量变化当作吞吐量提升。
+
+重跑使用 `tests/integration/native_benchmark.py --native-mode hicache
+--auto-gdn-capacity`，其他模型路径、原生补丁路径和输入参数与 §7.34 相同。
+`--mamba-cache-slots` 仍只属于验收驱动，对应转发原生 `--max-mamba-cache-size`。
+逐出协议读取实际 canonical/L2 容量，分别验证从 L2 恢复和两级逐出后重新
+计算。25 个真实槽、26 个 L2 checkpoint 的配置下，24 个冷前缀触发真实 Host
+恢复计数增长；29 个新前缀则逐出两级缓存，随后重算与恢复路径输出精确一致。
+完整逐出后，事务隔离检查先重新预热严格较短的前缀；不能要求已丢失的缓存
+继续命中，也不能用同长输入末状态作为 `no_buffer` 的可复用 checkpoint。
+
+验收含查询、写入、混合、长输入、手动上限和无缓存六类手动/自动对照，每类
+并发 1/4/16，共 12 组配置、576 个测量周期（480 次查询、192 次写入周期）；
+补充恢复/逐出/事务协议 138 次查询，总计 618 次。两套完整回归各通过
+672 项测试、391 个子测试，CUDA 无跳过；17 文件交付补丁干净应用并逐字节
+匹配锁定运行时。共享 GPU 数据没有建立受控 HTTP 提速结论。
+
+并行聊天仍在修改实验目录，因此本轮指定
+`/home/ustc1958/lxy/RSI/.sglang-native-e26-validated/patched/python`
+为已验收原生路径；当前交付的 `sglang-state-provider.patch` 与此副本一致。
+另一个目录中的双缓冲改动保留在 A27 实验快照中，未纳入本轮交付。
+矩阵源码快照在 `e26-auto-capacity/validated-source/`，最终协议源码在
+`e26-auto-capacity/protocol-source/`；两者生产代码、native 和配置哈希相同，
+仅逐出协议驱动随后修正。失败尝试分别保留，未替换为通过记录。
+
+原始证据在 `evidence/e26-auto-capacity/`，汇总见
+`evidence/a26-auto-capacity.json`；受控性能、完整质量/长稳矩阵、HiCache+Graph
+及上游主分支迁移仍是独立后续工作。
+
+### 7.36 单窗口批量完成确认
+
+`--gdn-offload-transfer-mode stream_ordered` 是显式启用的原生 GDN 搬运模式，
+默认仍为 `synchronous`。生产 launcher 和原生 `ServerArgs` 均接受此参数；
+验收驱动对应 `--gdn-transfer-mode stream_ordered`。模式要求原生 GDN provider、
+有界 offload 和更新补丁的 `GDN_STREAM_ORDERED_API_VERSION=1`。
+
+此模式沿用 `PoolEntry`、`HostPoolGroup`、已有桥接与单个 GPU 状态窗口。
+`NativePoolTransferBatch` 在整个前向期间保留原生桥接租约，按同一 CUDA 流依次
+提交各层 H2D、原生状态内核和 D2H。下一次窗口使用在 GPU 上排在上一次写回
+之后，CPU 不必逐层等待；其他所有者、CPU 槽位改写和逐出仍受到租约阻止。
+
+完成事件记录在最后一次 GDN 状态写回后，避免覆盖后续无关的 attention/lm_head
+计算。前向结束时确认该事件，再释放租约；部分批次在结束时记录事件。原生
+provider 管理器逆序结束 GDN 和 MemT，GDN 完成失败会向后传递 `success=False`。
+事件确认前不会通过本批次释放状态。流、索引代际、布局或绑定变化会拒绝继续；
+异常时排空原始流，排空失败则保留隔离租约并要求 worker 重启。
+拒绝加入已被其他传输占用的桥接时，不能中止对方租约，已有对应回归测试。
+
+Graph 捕获阶段继续逐层完成并恢复 dummy 槽；正常回放可批量确认。
+当前 18 个 GDN 层的正常前向，桥接 CPU 完成等待由 18 次降至 1 次。
+这是 **GDN 桥接**的计数，不包含元数据复制、MemT 或其他原生同步。
+不新增 GPU 状态窗口、搬运 backing 或 gather，不改变状态 dtype 与原生物理槽号；
+批次元数据按层数有界。完整双窗口在同一 32MiB 预算下按实际布局计算只能容纳
+13 个真实槽、缓存准入 4，未采用该方案。该数字是预算估算，不是双窗口性能测量。
+
+A27 保持当前 checkpoint、5090 和 GDN 32MiB/512MiB/512MiB 上限。
+启用 HiCache 时仍为 25 槽、准入 8、实际 GPU 状态分配 26.9MiB；
+无缓存时仍为 16 槽、准入 16、实际分配 18.6MiB。
+验证查询、写入、混合、长输入、无缓存、独立 Graph、query chunks 与 overlap
+八类模式的串行完成/批量完成对照；HiCache+Graph 组合仍按既有能力检查拒绝。
+
+最终 16 组配置共 768 个测量周期（672 次查询、288 次写入周期）；
+追加事务/逐出协议 138 次、审计查询 8 次和驻留对照 48 次，
+共 866 次模型查询，适用的输出/token/Published 状态精确一致。
+内部审计的 54 条记录包含活动槽与整池（含 dummy/空闲槽）GDN 指纹，均精确一致。
+原始/补丁两套依赖环境各 695 项测试和 391 个子测试通过，CUDA 无跳过。
+17 文件补丁干净应用并匹配最终原生副本，权重/tokenizer/config 的九份 SHA256 与 A25 相同。
+
+附加的一万次复用检查使用当前 checkpoint 的真实 GDN 几何和 pinned CPU/CUDA
+搬运，每轮轮换槽位、等待完成后清零，再执行下一轮；逐层检查所有非 dummy
+状态及边界无残留租约。它验证搬运对象长期复用，不替代完整 HTTP/质量长稳矩阵。
+算子微基准使用两个独立池做五组交替配对，报告两池总占用；单模式相对基线的
+GPU 状态占用不变。共享 GPU/Host 数据保留所有收益和退化，不建立端到端因果
+提速、正式 p99 或全指标通过结论。
+
+正式配对驱动新增 `--baseline-transfer-mode` 与 `--candidate-transfer-mode`，
+会核对实际原生池模式并继续检查相同有效容量、预算、输出和来源。已保存四类
+负载的五组交替 A/B dry-run 计划，每格 1024 请求，尚未执行；共享 GPU 预检
+仍拒绝正式性能通过，不能把规划成功当作测量通过。
+
+本轮原生运行目录为
+`/home/ustc1958/lxy/RSI/.sglang-native-e27-ordered/patched/python`，
+生产及驱动冻结副本位于 `evidence/e27-ordered-transfers/candidate-source/inference/`。
+共享实验目录中的双缓冲工作保留，未合入本次补丁。
+原始证据见 `evidence/e27-ordered-transfers/`，汇总为
+`evidence/a27-ordered-transfers.json`。
+
+### 7.37 HiCache 与 Breakable Graph 组合
+
+A28 在现有原生 HiCache 与 Breakable Graph 之上增加显式组合能力：
+`--enable-gdn-hicache-graph`，能力标记为 `STATE_PROVIDER_HICACHE_GRAPH_API_VERSION=1`。
+要求 GDN provider、有界 offload、原生 HiCache、至少一个 breakable 阶段及原有
+MemT Graph 能力开关。只支持单 GPU、串行 full prefill、`no_buffer`、
+`page_first`/`kernel` 和进程内 CPU L2；overlap、query chunks、full Graph、
+外部存储与其他未经支持的组合继续在启动时拒绝。默认配置保持原有门禁。
+
+对照参考目录 `infra/MemT-1.0/inference` 后，复用已移植的 live token 长度、
+绝对位置、RID 与前缀元数据保护、logits 输出桥接和 Graph 张量所有权。
+缓存命中后 prefill 可能只剩一个 token，捕获档位须覆盖该形状；未覆盖形状仍由
+原有 eager 回退处理。查询继续使用 Published 内容/读取策略命名空间，
+Candidate 写入不匹配、不插入缓存、不回放查询图，发布与失效顺序不变。
+
+provider 管理器在 live runner 成功返回、所有 provider 完成后记录
+`graph_replays_completed` 和 `graph_replay_keys`，分别区分 prefill/decode；
+每阶段最多保留 128 个形状，额外形状只累计 overflow。捕获次数不能充当回放
+次数，该观测不增加 CUDA 同步。完整 HTTP 结果和内部 GDN 指纹另行核对。
+
+短输入 prefill 档位为 `[1,2,4,8,16,32,64]`，decode 为 `[1,4,8]`；
+长输入增加 4096 档。现有预算契约为每个捕获档位预留有界 MemT 工作区，
+两阶段组合短/长输入额外预留分别为 240/432MiB；原生骨干图的实际内存另报。
+GDN 32MiB GPU、512MiB canonical CPU、512MiB L2 上限保持不变，
+25 个真实槽、准入 8、状态实际 GPU 26.9MiB 和 65536-token KV 容量保持一致。
+HiCache KV L2 另设 `--hicache-size 1`（十进制 GB）。长输入 eager 与 Graph
+两臂均使用 `mem_fraction_static=0.8`，短输入仍 0.7；这是相同的规划设置，
+未扩大显式 KV/状态上限。总 GPU 内存随图工作区增加，不能声明完全不变。
+
+复现组合入口（在 `inference/`，使用本轮更新补丁的隔离原生副本）：
+
+```bash
+python tests/integration/native_benchmark.py \
+  --checkpoint /home/ustc1958/lxy/RSI/models/MemT-Qwen3.5-0.8B-Initial \
+  --sglang-python-path /home/ustc1958/lxy/RSI/.sglang-native-e28-hicache-graphs/patched/python \
+  --native-mode hicache_graphs --window-graphs --auto-gdn-capacity \
+  --gdn-transfer-mode stream_ordered --max-running-requests 16 \
+  --arms 4M --concurrency 1 4 16 --requests 16 --repeats 1 \
+  --workload query_only --cache-phase prewarmed --length short \
+  --allow-shared-gpu --output /tmp/memt-hicache-graphs
+```
+
+仅 prefill/decode 对应 `hicache_prefill_graph`/`hicache_decode_graph`。
+上述共享 GPU 参数仅用于功能复现；正式性能应移除该参数并通过隔离预检。
+`paired_memory_benchmark.py` 增加每臂独立的 `--baseline-window-graphs` 与
+`--candidate-window-graphs`，可用 eager HiCache 对照组合，避免把图开关错误地
+传给基线。已保存五类负载的五组 AB/BA、每格 1024 请求计划，未启动正式测量。
+
+最终 13 组配置、39 个并发测量格共 624 周期（528 次查询、192 次写入周期）；
+补充 eager/Graph 有序搬运/Graph 同步搬运三组缓存协议 219 次查询、
+内部状态审计 12 次、断流后同会话复用 3 次，共 762 次完整查询，另有 3 次主动断流。
+1-token 热后缀、4096-token 冷 prefill 与 decode 均有真实成功回放记录。
+CPU 恢复、两级逐出后重算、clone、读取开关、reset、import/abort/publish
+与 eager 的适用输出/token/Published 状态精确一致；导入 Candidate 在发布前不可见。
+每组内部审计 54 条活动槽和整池 GDN 指纹精确一致，含 dummy/空闲槽。
+两套依赖环境各 711 项测试、391 子测试通过，CUDA 无跳过。
+17 文件补丁干净应用并逐字节匹配原生副本，九份权重/tokenizer/config 哈希
+与 A25/A27 相同。源码在主矩阵和补充协议前后均一致。
+
+所有吞吐/时延数据保留改善与退化，属于共享资源探索结果；未达到正式 p99、
+受控五组显著性、全指标优于基线、质量/完整 HTTP 长稳或上游 main-ready 判据。
+完整证据在 `evidence/e28-hicache-graphs/`，汇总为
+`evidence/a28-hicache-graphs.json`。原生运行路径为
+`/home/ustc1958/lxy/RSI/.sglang-native-e28-hicache-graphs/patched/python`。
+
+### 7.38 四槽搬运复测与微基准噪声控制
+
+A27 曾报告 `stream_ordered` 在 4 个活动槽时比 `synchronous` 慢约 9%。A29 使用
+同一 18 层 GDN 几何、32MiB/512MiB 预算和两个独立池复测，并加入一个与基线完全
+相同的 `synchronous_control` 池作为 A/A 噪声基线。每轮 15 个 block、每臂 3 次
+前向，统计每个 block 的 ordered/sync 比值中位数及 bootstrap 区间。
+
+| 活动槽 | ordered/sync 中位数 | 95% 区间 | A/A 噪声区间 |
+| --- | ---: | --- | --- |
+| 1 | 0.95 | [0.93, 1.06] | [0.93, 1.07] |
+| 4 | 0.86 | [0.74, 1.09] | [0.90, 1.60] |
+| 8 | 0.84 | [0.70, 1.06] | [0.83, 1.17] |
+| 16 | 0.87 | [0.76, 1.05] | [0.90, 0.99] |
+
+共享 GPU 下两个完全相同基线的比值可偏离到 1.60，已经大于 A27 报告的 +9%；
+因此四槽退化不能复现，没有修改生产搬运代码的依据。后续两次独立复测在 4 槽
+分别得到 0.965 和 1.119（31-block，A/A [0.99, 1.46]）：三次结果随宿主负载
+翻转，说明该差异由共享 GPU 干扰主导。仅 8 槽的 31-block 复测以 0.861 超过
+其 A/A 下界，仍属探索性结论。所有档位都不足以支持正式 p50/p95/p99 或
+受控加速比；后者仍需独占 GPU。
+复测驱动为 `tests/integration/transfer_benchmark.py`，包含 A/A 对照与
+`regression_beyond_aa_noise` 判定；原始结果见 `evidence/e29-transfer-recheck/`，
+汇总为 `evidence/a29-transfer-recheck.json`。A27 的五组原始数据保留，不改写。
+
+随后用同一补丁、`eager`、4M、自动容量、`query_only`/`prewarmed`/短输入、
+并发 1/4、每格 32 请求，跑了 5 组交替 A/B 的 HTTP 级对比。`stream_ordered`
+相对 `synchronous` 在 10 个预注册指标中 8 个达到 ≥20%：tokens/s 在并发 1/4
+分别提高 52.7%/36.5%，周期与查询 p95 降低 24.7%–29.7%，未观察到指标退化；
+并发 1 的 TTFT p95 与并发 4 的 ITL p95 未达 20%。该运行仍是共享 GPU（外部
+计算进程占用 79%），且每格仅 32 请求，`paired_timing_subset_passed=false`，
+因此生产默认保持 `synchronous`。原始数据见 `evidence/e30-http-transfer-paired/`，
+汇总为 `evidence/a30-http-transfer-paired.json`；正式改默认前需独占 GPU 和
+更大样本复验。
+
+### 7.39 服务端多用户身份、所有权与有界准入
+
+A31 将已有可信多 session 竞争实验补充为真正按凭证授权的 HTTP 多用户入口。
+模型与 RTX 5090 保持不变，沿用原生 provider、GDN/HiCache、MemT 有界页池、
+WorkerSessions 事务和完成回执。新增模块 `runtime/server/multiuser.py` 不导入模型，
+不会为每个用户复制模型权重或单独创建 GPU 状态窗口。
+
+身份分为三个独立权限域：用户仅能调用自己的 `/memt/control`、`/generate`
+与公共能力查询；operator 只读聚合诊断 `/memt/identity`、`/memt/metrics`、
+`/memt/http_diagnostics`、`/memt/multi_user`、`/server_info`；原生启动预热仅在
+回调执行期间持有临时凭证，允许 `/model_info` 与普通 warmup generation。
+`/health` 保留无身份的就绪探测。其他路由/方法、未带会话的用户生成、重复
+Authorization 和客户端伪造 owner/tenant/user_id 均拒绝。内部预热复制 ServerArgs，
+不改变外部共享 API key，成功或失败都撤销临时凭证；无需修改 SGLang 包。
+
+服务器在创建前登记 owner，之后先检查 owner 再检查 lease；inspect、cancel、
+recover、clone 的 source 和生成 RID 都包含在这一约束内。不存在与其他用户
+持有的 session 返回相同访问拒绝。默认 session ID 使用客户端 UUID，服务内
+全局唯一；关闭/恢复继续沿用既有 incarnation/epoch 和 worker fence。
+
+| 资源 | 策略默认值 | A31 实测配置 |
+| --- | --- | --- |
+| 用户 session 预留 | 每用户显式配置，总和不得超过全局 session 上限 | 8 用户 × 2，合计 16 |
+| generation 准入 | 全局 8，每用户 2 | 全局 8，每用户 1 |
+| generation 排队 | 每用户 64、全局最多 4096，超时 30 秒 | 每用户 8，超时 30 秒 |
+| 整个 HTTP 生命周期 | 每用户 active + queue 个请求，入口先限数再读 body | 每用户最多 9 |
+| HTTP body | 每请求最多 1MiB，可显式配置至 16MiB | 1MiB |
+| 开放事务 | 每用户 1，不超过全局事务容量 | 每用户 1，全局 2 |
+| 持久快照 | 每用户最多 16 个 | 每用户 2 个 |
+
+沿用 FairAdmission 的租户内 FIFO、租户间轮转与 aging，增加每用户 active 上限，
+已占满自身配额的队列不会挡住其他用户。quantum 是包含 worker 结束确认的完整
+generation；不提供 token 级抢占或墙钟 SLO。事务在 begin RPC 前占用配额，
+已知拒绝释放，丢失确认则保留占用，直到 fence/recover 证实结果；一用户无法
+用多个 session 占满两个实验事务槽。429 要求调用方退避，不自动重放写入。
+
+HiCache 命名空间在 Published 内容/读取策略/epoch/rank 之外加入认证 owner。
+同用户 clone 仍可共享，跨用户默认不共享；用户不能指定原生 extra_key。
+快照逻辑名映射到用户散列前缀，同名文件互不影响；提交别人的物理文件名也
+重新进入自己的命名空间。快照计数从磁盘恢复，每用户 export 锁覆盖完整 RPC，
+避免并发越过配额。返回客户端的仍为逻辑文件名；候选 import/publish/abort
+沿用现有事务协议，普通 HTTP 用户没有文件系统访问权。
+
+生成策略与客户端凭证的例子（文件应由 operator 持有，用户只分发自己的 token）：
+
+```python
+import hashlib, json, os, secrets
+
+keys = {name: secrets.token_urlsafe(32) for name in ("operator", "alice", "bob")}
+policy = {
+    "operator_token_sha256": hashlib.sha256(keys["operator"].encode()).hexdigest(),
+    "users": [
+        {"id": name, "token_sha256": hashlib.sha256(keys[name].encode()).hexdigest(),
+         "max_sessions": 2}
+        for name in ("alice", "bob")
+    ],
+    "admission_capacity": 4, "max_active_per_user": 1,
+    "max_queue_per_user": 8, "max_open_transactions_per_user": 1,
+    "max_snapshots_per_user": 2, "max_request_bytes": 1048576,
+    "queue_timeout_seconds": 30,
+}
+for filename, value in (("user-policy.json", policy), ("user-keys.json", keys)):
+    fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(value, stream, indent=2)
+```
+
+在现有启动命令上增加 `--multi-user-config /secure/user-policy.json`，并确保
+全局 session 上限至少 4、native 请求容量至少 4；客户端为每个用户分别建立
+`NativeClient(url, api_key=keys["alice"])`。策略在启动时读取，更新凭证需要重启。
+原生 `--api-key`/`--admin-api-key`、多 tokenizer、DP>1 和旧静态 tenant-session
+配置与此模式互斥，避免不同身份入口或资源归属混用。
+
+当前资源隔离提供用户级逻辑配额与有界队列，物理 KV/GDN/Host 仍为全局共享池，
+没有每用户 HBM/KV 字节硬分区。历史 TenantPool 的静态字节账本尚未接入动态
+认证用户归属；OIDC/IdP、账号生命周期、多前端协调和授权跨用户共享也未实现。
+关闭多用户模式时继续使用原有可信部署接口，已保存 feature-off 对照。
+
+实测对照为可信 Graph、认证 eager、认证 HiCache＋Graph，保持同模型、seed 42、
+状态预算、25 个真实 GDN 槽、准入 8 和 65536-token KV。MemT 仍用 16MiB/512MiB
+预算、4MiB 窗口、72 个 managed token 与 `prefill_max_requests=1`；Graph 另有
+240MiB 有界工作区，GDN 仍为 32MiB/512MiB/512MiB，KV L2 另为十进制 1GB。
+客户端并发 16 包含排队，不能当作 16 个同时活跃的原生请求。
+
+三组共 678 次完整查询（认证 452、可信对照 226）、51 次模型写入、3 次主动断流，
+9 个主测量格共 288 次查询。68 次预期访问/配额拒绝单列，不算有效请求失败。
+每用户 Published/clone/import 状态与对照精确一致；大用户 16 次对其他用户各
+2 次的非均衡到达全部完成。跨用户压力后每组确认 36 次 GDN 层恢复，超过两级
+容量后缓存未命中但输出精确重算；取消后可复用同用户会话，关闭后无残留租约、
+事务、排队和状态。新增专项 59 项通过，双环境各 771 项/391 子测试、CUDA 无跳过。
+
+固定八位代号探针在三个模式下均为 memory-on 0/8、memory-off 0/8，均完整结束，
+输出相同的 `88888888`。该失败不能靠状态指纹通过来替代，应继续定位固定
+checkpoint 的记忆编码、写入、读取及训练能力；本轮没有修改权重、tokenizer 或
+硬件。共享 GPU 的吞吐/延迟仅作探索，未通过正式 p99、完整长稳和质量门禁。
+早期压力 fixture、输入准入与启动预热的失败尝试均保留。最终源码和原始证据
+位于 `evidence/e31-multiuser/`，汇总见 `evidence/a31-multiuser.json`。
+
+### 7.40 固定 Initial checkpoint 的召回根因与质量门禁
+
+A32 保持当前权重、tokenizer、模型与 RTX 5090 不变，定位 A31 八位代号召回
+0/8 的原因。CPU 只读审计将当前 `memory.safetensors` 的全部 36 个参数，与
+`training/vendor/memt_nano_hf/modeling_memt.py` 中 MemTMemory 按 seed 42 的
+新初始化结果逐张量比较，**36/36 bitwise 相同**。构建器
+`training/memt_training/train/export.py` 的 `memory=None` 分支正是这一初始化路径。
+这是参数内容证据，不能仅凭 `Initial` 名称、checkpoint ID 或“已加载”来推断训练状态。
+
+独立启动串行 native eager correctness server，关闭 HiCache/Graph，固定八个
+用户事实。五个独立控制各 8 次，共 40 次查询与 8 次模型写入：
+
+| 控制 | 记忆读取 | 问题是否携带原文 | 代号召回 |
+| --- | --- | --- | --- |
+| empty | 开，状态为空 | 否 | 0/8 |
+| stored_off | 关，已有非零状态 | 否 | 0/8 |
+| stored_on | 开，已有非零状态 | 否 | 0/8 |
+| full_history_control | 关 | 是，显式原文回放 | 8/8 |
+| reimported_on | 开，快照重新导入 | 否 | 0/8 |
+
+所有回答完整结束。原始 token 与客户端解析均保存，质量门禁仅为固定代号探针，
+全文回放成功不能计作潜在记忆成功。八个用户的六层 Published 张量均非零且互异，
+查询前后指纹相同；六层 Reader 残差与真实 o_proj 输入增量均非零，关闭读取与
+空状态均精确为零。开读取使首 token 的 log-probability 改变，但未改变错误答案；
+导入同一快照后全部 token 概率精确复现。空状态与关闭读取的概率也精确一致。
+
+对 user 0 捕获的同一组 normalized hidden inputs，使用独立 HF MemTMemory.forward
+在 CPU 上分别计算六层 Writer 和 Reader。Writer 相对 L2 误差约 0.27%，Reader
+约 0.4%，均低于既有训练/原生对齐的 5% 阈值。这是 BF16 数值一致性检查，
+不是逐位相等或召回质量通过。实际注入与概率变化证据排除了本探针中的
+“没有写入”“读取开关失效”“残差未注入”和“仅输出解析错误”等解释。
+
+当前结论是：服务链路按所检查语义执行，固定 checkpoint 的记忆参数保持初始化，
+未验证出有用的个人代号召回能力。窗口、缓存、Graph、队列或调大 gate 都不能
+作为训练证据。本轮没有训练、改写参数或拼接原文来声称修复潜在记忆。
+要学习记忆语义需单独训练记忆参数，这会改变 checkpoint，超出当前冻结约束。
+
+新增只读工具和独立质量门禁：
+
+```bash
+PYTHONPATH=. python tools/check_memory_initialization.py \
+  --checkpoint /home/ustc1958/lxy/RSI/models/MemT-Qwen3.5-0.8B-Initial \
+  --reference-root .. --output /tmp/memt-initialization.json
+
+PYTHONPATH=. python tests/integration/memory_recall_diagnosis.py \
+  --checkpoint /home/ustc1958/lxy/RSI/models/MemT-Qwen3.5-0.8B-Initial \
+  --sglang-python-path /home/ustc1958/lxy/RSI/.sglang-native-e28-hicache-graphs/patched/python \
+  --users 8 --output /tmp/memt-recall-diagnosis
+
+PYTHONPATH=. python tools/check_memory_flow_reference.py \
+  --checkpoint /home/ustc1958/lxy/RSI/models/MemT-Qwen3.5-0.8B-Initial \
+  --probe /tmp/memt-recall-diagnosis --reference-root .. \
+  --output /tmp/memt-hf-alignment.json
+```
+
+初始化审计若不匹配，只报告 `training_unverified`，不自动判定“已训练”。
+`tools/memory_quality_gate.py` 要求五个控制的每个用户均有完整结果，缺失/重复
+样本、截断、其他用户代号或仅全文回放成功都无法通过 latent recall 门禁。
+本次 threshold=1.0，潜在记忆质量仍为失败，项目整体继续 in_progress。
+
+测试用 `recall_probe_server.py` 仅在专门诊断进程安装观察器及私有 probe route，
+正常 launcher 没有该接口。诊断会同步 GPU，不能测性能。标量环最多 4096 条，
+捕获最多 128 文件/256MiB payload；本次实际 2208 条层事件、36 文件、约 8.2MiB
+捕获 payload，另保留首用户 FP32 Published 快照。全部诊断控制使用同一有界
+64MiB MemT 工作区、4MiB 窗口、256 managed token、Host 512MiB，单请求运行；
+模型/GDN 存储及原生 KV 预算分别记录，不能与 A31 并发性能直接比较。
+
+17 项新增门禁测试通过，原始/补丁两环境各 788 项测试及 391 子测试，CUDA
+无跳过。九份模型/tokenizer/config SHA256 与 A31 相同，普通执行路径没有改变。
+原始证据与冻结源码在 `evidence/e32-recall-diagnosis/`，汇总为
+`evidence/a32-recall-diagnosis.json`。
+
 ## 8. 使用方式
 
 ### 8.1 启动与自检
@@ -1034,6 +1925,12 @@ python tests/integration/residency_regression.py \
 python tests/integration/rank_cuda_regression.py \
     --checkpoint /models/MemT-Qwen3.5-0.8B-Initial --state-layout paged \
     --output /tmp/memt-paged-rank.json
+
+# GDN 状态窗口搬运配对微基准：含相同基线的 A/A 噪声对照
+python tests/integration/transfer_benchmark.py \
+    --native-python /path/to/patched/python \
+    --state-report /path/to/results.json --blocks 15 \
+    --output /tmp/memt-transfer-benchmark.json
 ```
 
 上述分页集成分别通过 108 项批次张量对比、46 项 LRU 张量对比和双 rank 控制一致性/故障恢复验证。双 rank 使用 Gloo 元数据集合通信与真实 Memory CUDA 内核，未验证完整 SGLang TP 模型前向。Page / Segment 后续阶段见 §7.8。

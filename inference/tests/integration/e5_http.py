@@ -79,6 +79,17 @@ def native_round_snapshot(args):
     ]
 
 
+def check_http_idle(args):
+    deadline = time.monotonic() + 10
+    while True:
+        value = NativeClient(args.url)._http("/memt/http_diagnostics", None)
+        if not any(value["gauges"].values()):
+            return value
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"HTTP cleanup/lease state did not drain: {value}")
+        time.sleep(0.05)
+
+
 def metric(values, name):
     return sum(value for key, value in values.items() if key.split("{")[0] == name)
 
@@ -137,7 +148,7 @@ def launch(args, arm, state_directory, log):
         "--context-length",
         str(args.context_length),
         "--mem-fraction-static",
-        "0.35",
+        str(getattr(args, "mem_fraction_static", 0.7)),
         "--random-seed",
         "42",
         "--dtype",
@@ -277,7 +288,17 @@ def stream_query(url, session, lease, ids, max_tokens):
         or result["meta_info"].get("finish_reason", {}).get("type")
         not in {"stop", "length"}
     ):
-        raise RuntimeError("Query stream lacked successful terminal acknowledgement")
+        meta = result.get("meta_info", {}) if result is not None else {}
+        detail = dict(
+            done=done,
+            token_events=len(arrivals),
+            completion_tokens=meta.get("completion_tokens"),
+            finish_reason=meta.get("finish_reason"),
+        )
+        raise RuntimeError(
+            "Query stream lacked successful terminal acknowledgement: "
+            + json.dumps(detail)
+        )
     # A count jump is observable only as a group; never invent per-token arrivals.
     single_token = counts == list(range(1, counts[-1] + 1))
     intervals = [(b - a) * 1000 for a, b in zip(arrivals, arrivals[1:])]
@@ -290,6 +311,7 @@ def stream_query(url, session, lease, ids, max_tokens):
         "text": result["text"],
         "output_ids": result.get("output_ids", []),
         "finish_reason": result["meta_info"]["finish_reason"],
+        "cached_tokens": result["meta_info"].get("cached_tokens"),
     }
 
 
@@ -358,21 +380,34 @@ def check_rejections(args, identity):
 
 def exercise(args, client, session, document_ids, prompt_ids, permits, cycles, index):
     records = []
+    workload = getattr(args, "workload", "mixed")
     with client.lease(session) as lease:
         for cycle in range(cycles):
             started = time.perf_counter()
-            with permits:
-                admitted = time.perf_counter()
-                # Includes begin, write acknowledgement and publication over HTTP.
-                client.commit(session, document_ids, lease=lease)
+            admitted = started
+            if workload != "query_only":
+                with permits:
+                    admitted = time.perf_counter()
+                    # Includes begin, write acknowledgement and publication over HTTP.
+                    client.commit(session, document_ids, lease=lease)
             published = time.perf_counter()
-            record = stream_query(args.url, session, lease, prompt_ids, args.max_tokens)
+            record = (
+                stream_query(args.url, session, lease, prompt_ids, args.max_tokens)
+                if workload != "commit_only"
+                else dict(ttft_ms=None, query_ms=None, tokens=0,
+                          single_token_events=None, itl_ms=[], text=None,
+                          output_ids=[], finish_reason=None, cached_tokens=None)
+            )
             record.update(
                 client=index,
                 cycle=cycle,
-                commit_queue_ms=(admitted - started) * 1000,
-                commit_ms=(published - admitted) * 1000,
-                cycle_ttft_ms=(published - started) * 1000 + record["ttft_ms"],
+                query_executed=workload != "commit_only",
+                commit_executed=workload != "query_only",
+                committed_tokens=len(document_ids) if workload != "query_only" else 0,
+                commit_queue_ms=(admitted - started) * 1000 if workload != "query_only" else 0,
+                commit_ms=(published - admitted) * 1000 if workload != "query_only" else 0,
+                cycle_ttft_ms=(published - started) * 1000 + record["ttft_ms"]
+                if workload != "commit_only" else None,
                 cycle_ms=(time.perf_counter() - started) * 1000,
             )
             records.append(record)
@@ -459,20 +494,53 @@ def check_cancellation(args, formatting, directory):
         client.close(session)
 
 
-def summarize(records, wall):
+def summarize(records, wall, *, query_slo_ms=None, commit_slo_ms=None):
+    queries = [r for r in records if r.get("query_executed", True)]
+    commits = [r for r in records if r.get("commit_executed", True)]
     intervals = [value for r in records for value in r["itl_ms"]]
-    return {
+    def quantile(rows, key, p):
+        return percentile([r[key] for r in rows], p) if rows else None
+    result = {
         "requests": len(records),
+        "query_requests": len(queries),
+        "commit_cycles": len(commits),
         "tokens": sum(r["tokens"] for r in records),
+        "committed_tokens": sum(r.get("committed_tokens", 0) for r in records),
         "wall_s": wall,
+        "cycles_per_s": len(records) / wall,
         "tokens_per_s": sum(r["tokens"] for r in records) / wall,
-        "all_single_token_events": all(r["single_token_events"] for r in records),
-        "query_ttft_ms_p50": statistics.median(r["ttft_ms"] for r in records),
-        "query_ttft_ms_p95": percentile([r["ttft_ms"] for r in records], 0.95),
-        "cycle_ttft_ms_p95": percentile([r["cycle_ttft_ms"] for r in records], 0.95),
-        "commit_ms_p95": percentile([r["commit_ms"] for r in records], 0.95),
+        "commit_tokens_per_s": sum(r.get("committed_tokens", 0) for r in records) / wall,
+        "all_single_token_events": all(r["single_token_events"] for r in queries) if queries else None,
+        "query_ttft_ms_p50": statistics.median(r["ttft_ms"] for r in queries) if queries else None,
+        "query_ttft_ms_p95": quantile(queries, "ttft_ms", .95),
+        "cycle_ttft_ms_p95": quantile(queries, "cycle_ttft_ms", .95),
+        "commit_ms_p95": quantile(commits, "commit_ms", .95),
         "itl_ms_p95": percentile(intervals, 0.95) if intervals else None,
+        "prefix_hit_queries": sum((r.get("cached_tokens") or 0) > 0 for r in queries),
+        "prefix_cache_metadata_queries": sum(r.get("cached_tokens") is not None for r in queries),
+        "cached_tokens": sum(r.get("cached_tokens") or 0 for r in queries),
     }
+    for label, rows, field in [("query", queries, "query_ms"), ("cycle", records, "cycle_ms"), ("commit", commits, "commit_ms")]:
+        for p in [.50, .95, .99]:
+            result[f"{label}_ms_p{round(p * 100)}"] = quantile(rows, field, p)
+    result["p99_sample_status"] = {
+        "query": "sufficient" if len(queries) >= 1000 else "descriptive_only" if queries else "not_applicable",
+        "commit": "sufficient" if len(commits) >= 1000 else "descriptive_only" if commits else "not_applicable",
+    }
+    has_slo = (bool(queries) and query_slo_ms is not None) or (bool(commits) and commit_slo_ms is not None)
+    result["slo_goodput_cycles_per_s"] = sum(
+        (not r.get("query_executed", True) or query_slo_ms is None or r["query_ms"] <= query_slo_ms)
+        and (not r.get("commit_executed", True) or commit_slo_ms is None or r["commit_queue_ms"] + r["commit_ms"] <= commit_slo_ms)
+        for r in records
+    ) / wall if has_slo else None
+    result["observed_prefix_cache_state"] = (
+        "not_applicable" if not queries
+        else "unobserved" if result["prefix_cache_metadata_queries"] != len(queries)
+        else "cold" if result["prefix_hit_queries"] == 0
+        else "hot" if result["prefix_hit_queries"] == len(queries)
+        else "mixed"
+    )
+    return result
 
 
 def state_hash(client, session, directory, encoding):
@@ -498,8 +566,29 @@ def state_hash(client, session, directory, encoding):
     return digest
 
 
+def seed_query_state(client, session, document, permits):
+    """Query-only setup is explicit and outside measured writes and wall time."""
+    with permits, client.lease(session) as lease:
+        client.commit(session, document, lease=lease)
+
+
+def warm_query_prefix(args, client, session, prompt):
+    """no_buffer needs a checkpoint strictly before the last input token.
+
+    One output token is sampled but never forwarded, leaving the recurrent
+    checkpoint at this strict prefix. Warming the full prompt with many output
+    tokens instead checkpoints past the prefix needed by an identical request.
+    """
+    if len(prompt) < 2:
+        raise ValueError("Hot-prefix setup needs at least two input tokens")
+    with client.lease(session) as lease:
+        for _ in range(args.warmup_cycles):
+            stream_query(args.url, session, lease, prompt[:-1], 1)
+
+
 def run_level(args, arm, level, directory, formatting):
     permits = threading.Semaphore(2)
+    query_only = getattr(args, "workload", "mixed") == "query_only"
     # Each worker has its own client and persistent session; no concurrent reuse.
     clients, sessions, records, hashes = [], [], [], []
     colors = (
@@ -546,6 +635,14 @@ def run_level(args, arm, level, directory, formatting):
             clients.append(client)
             sessions.append(client.create_session(f"e5-{uuid4().hex}"))
         with ThreadPoolExecutor(max_workers=level) as pool:
+            def seed_all():
+                futures = [pool.submit(seed_query_state, client, session, document, permits)
+                           for client, session, document in zip(clients, sessions, documents)]
+                for future in futures:
+                    future.result()
+
+            if query_only:
+                seed_all()
             # Warm the actual concurrency and memory path, not just two chats.
             futures = [
                 pool.submit(
@@ -567,6 +664,17 @@ def run_level(args, arm, level, directory, formatting):
                 if not args.continuous or repeat == 0:
                     for client, session in zip(clients, sessions):
                         client.reset(session)
+                    if query_only:
+                        seed_all()
+                if query_only and args.cache_phase in {"hot", "prewarmed"}:
+                    warm = [pool.submit(warm_query_prefix, args, client, session, prompt)
+                            for client, session in zip(clients, sessions)]
+                    for future in warm:
+                        future.result()
+                before_hashes = (
+                    [state_hash(c, s, directory, formatting.encoding) for c, s in zip(clients, sessions)]
+                    if query_only else None
+                )
                 before_raw, before = get_metrics(args.url)
                 native_before = native_round_snapshot(args)
                 started = time.perf_counter()
@@ -598,11 +706,13 @@ def run_level(args, arm, level, directory, formatting):
                     if key.startswith("memt_forward_total{")
                     and re.search(r'commits="[1-9][0-9]*"', key)
                 )
-                if metric(delta, "memt_forward_tokens_total") <= 0 or commits <= 0:
-                    raise RuntimeError("Measured load did not execute MemT commits")
+                if metric(delta, "memt_forward_tokens_total") <= 0:
+                    raise RuntimeError("Measured load did not execute MemT forwards")
+                if (query_only and commits != 0) or (not query_only and commits <= 0):
+                    raise RuntimeError("Measured write count contradicts workload")
                 if WINDOWS[arm] and (
                     metric(delta, "memt_ledger_h2d_bytes") <= 0
-                    or metric(delta, "memt_ledger_d2h_bytes") <= 0
+                    or (not query_only and metric(delta, "memt_ledger_d2h_bytes") <= 0)
                     or metric(after, "memt_matrix_gpu_window_bytes") != WINDOWS[arm]
                 ):
                     raise RuntimeError("Window path was not exercised as configured")
@@ -616,11 +726,20 @@ def run_level(args, arm, level, directory, formatting):
                     arm=arm,
                     concurrency=level,
                     repeat=repeat,
-                    **summarize(samples, wall),
+                    **summarize(samples, wall, query_slo_ms=args.slo_query_ms,
+                                commit_slo_ms=args.slo_commit_ms),
                     metrics_delta=delta,
                     metrics_after=after,
                     samples=samples,
                 )
+                if query_only:
+                    after_hashes = [state_hash(c, s, directory, formatting.encoding)
+                                    for c, s in zip(clients, sessions)]
+                    if after_hashes != before_hashes:
+                        raise RuntimeError("Read-only workload changed published state")
+                    record["query_state_unchanged"] = True
+                    record["published_before"] = before_hashes
+                    record["published_after"] = after_hashes
                 records.append(record)
                 if native_before is not None:
                     record["native_before"] = native_before
@@ -632,8 +751,9 @@ def run_level(args, arm, level, directory, formatting):
                     json.dumps(record, indent=2) + "\n"
                 )
                 print(
-                    f"{arm} c={level} r={repeat}: {record['tokens_per_s']:.1f} tok/s, "
-                    f"TTFT p95={record['query_ttft_ms_p95']:.1f} ms, "
+                    f"{arm} c={level} r={repeat}: {record['tokens_per_s']:.1f} output tok/s, "
+                    f"commit={record['commit_tokens_per_s']:.1f} input tok/s, "
+                    f"TTFT p95={record['query_ttft_ms_p95']} ms, "
                     f"ITL p95={record['itl_ms_p95']}",
                     flush=True,
                 )
@@ -726,6 +846,7 @@ def repeat_consistency(arms):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mem-fraction-static", type=float, default=0.7)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--port", type=int, default=30101)
@@ -744,8 +865,13 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--warmup-cycles", type=int, default=1)
     parser.add_argument("--native-round-stats", action="store_true")
+    parser.add_argument("--check-http-lifecycle", action="store_true")
     parser.add_argument("--requests", type=int, default=32)
     parser.add_argument("--max-tokens", type=int, default=24)
+    parser.add_argument("--workload", choices=["mixed", "query_only", "commit_only"], default="mixed")
+    parser.add_argument("--cache-phase", choices=["natural", "hot", "prewarmed"], default="natural")
+    parser.add_argument("--slo-query-ms", type=float)
+    parser.add_argument("--slo-commit-ms", type=float)
     parser.add_argument("--document-tokens", type=int, default=0)
     parser.add_argument("--prompt-tokens", type=int, default=0)
     parser.add_argument("--hbm-bytes", type=int, default=HBM)
@@ -779,6 +905,11 @@ def main():
     args.checkpoint = args.checkpoint.resolve()
     args.output = args.output.resolve()
     args.url = f"http://127.0.0.1:{args.port}"
+    if args.cache_phase != "natural" and args.workload != "query_only":
+        parser.error("Hot-prefix setup applies only to query_only workloads")
+    for threshold in [args.slo_query_ms, args.slo_commit_ms]:
+        if threshold is not None and (not math.isfinite(threshold) or threshold <= 0):
+            parser.error("SLO limits must be finite positive milliseconds")
     if min(args.requests, args.repeats, args.max_tokens, args.warmup_cycles) < 1 or any(
         c not in {1, 4, 16} or args.requests % c for c in args.concurrency
     ):
@@ -819,8 +950,19 @@ def main():
         "continuous": args.continuous,
         "max_running_requests": args.max_running_requests,
         "commit_permits": 2,
+        "workload": args.workload,
+        "cache_phase": args.cache_phase,
+        "slo_query_ms": args.slo_query_ms,
+        "slo_commit_ms": args.slo_commit_ms,
+        "primary_throughput_metric": "commit_tokens_per_s" if args.workload == "commit_only" else "tokens_per_s",
+        "query_seed_and_hot_warmup_excluded_from_measurement": args.workload == "query_only",
+        "hot_warmup_policy": "strict_input_prefix_one_sampled_token"
+        if args.cache_phase in {"hot", "prewarmed"} else None,
+        "output_equivalence_applicable": args.workload != "commit_only",
         "metric_definitions": {
-            "tokens_per_s": "server completion tokens / full commit+publish+query wall time",
+            "tokens_per_s": "actual output tokens / measured workload wall time; zero for commit-only",
+            "commit_tokens_per_s": "published input tokens / measured workload wall time; setup seeds excluded",
+            "slo_goodput": "cycles meeting configured query completion and commit queue+publish SLOs / measured wall time",
             "query_ttft": "query HTTP send to first token event",
             "cycle_ttft": "commit queue + commit+publish + query TTFT",
             "itl": "arrival gaps only when every event advances exactly one token",
@@ -832,6 +974,7 @@ def main():
         "rejection_checks": {},
         "cancellation_checks": {},
         "native_state_reports": {},
+        "http_diagnostics": {},
     }
     for arm in args.arms:
         print(f"Starting {arm}", flush=True)
@@ -895,6 +1038,23 @@ def main():
                                 "Native GDN provider did not bind its pool"
                             )
                     raw, metrics = get_metrics(args.url)
+                    if args.check_http_lifecycle:
+                        result["http_diagnostics"][arm] = check_http_idle(args)
+                        raw, metrics = get_metrics(args.url)
+                        for kind in ("request", "mamba"):
+                            capacity = metric(
+                                metrics, f"memt_native_{kind}_slots_total"
+                            )
+                            free = metric(metrics, f"memt_native_{kind}_slots_free")
+                            cached = (
+                                metric(metrics, "memt_native_mamba_slots_cached")
+                                if kind == "mamba"
+                                else 0
+                            )
+                            if capacity and free + cached != capacity:
+                                raise RuntimeError(
+                                    f"Native {kind} ownership mismatch: free={free}, cached={cached}, capacity={capacity}"
+                                )
                     (args.output / f"{arm}-closed.prom").write_text(raw)
                     for name in (
                         "memt_sessions",
@@ -905,6 +1065,25 @@ def main():
                     ):
                         if metric(metrics, name):
                             raise RuntimeError(f"Resources remain after close: {name}")
+                except BaseException as error:
+                    try:
+                        http_state = NativeClient(args.url)._http(
+                            "/memt/http_diagnostics", None
+                        )
+                    except Exception as diagnostic_error:
+                        http_state = dict(unavailable=repr(diagnostic_error))
+                    (args.output / f"{arm}-failure.json").write_text(
+                        json.dumps(
+                            dict(
+                                error=repr(error),
+                                server_returncode=process.poll(),
+                                http_diagnostics=http_state,
+                            ),
+                            indent=2,
+                        )
+                        + "\n"
+                    )
+                    raise
                 finally:
                     stop(process)
         result["comparisons"] = compare(result["arms"])

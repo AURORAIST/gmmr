@@ -47,35 +47,30 @@ def load_chat_format(
     can override thinking for an individual turn.
     """
     from memt_sglang.client.parsers import DeepSeekResponseParser, QwenResponseParser
+    from memt_sglang.models.common.capabilities import declared_capabilities
     from memt_sglang.models.common.hf_config import memt_model
 
     path = Path(path).resolve(strict=True)
     config = json.loads((path / "config.json").read_text())
     model = memt_model(config)
-    if model not in {
-        "memt-nano",
-        "memt-flash",
-        "memt-pro",
-        "memt-qwen2-adapted",
-        "memt-qwen35-adapted",
-    }:
+    profile = declared_capabilities(model)
+    if profile is None:
         raise ValueError("Expected a MemT-1.0-Nano, Flash or Pro model directory")
     if chat_encoding_spec not in {"auto", None, "dsv4"}:
         raise ValueError(f"Unsupported chat_encoding_spec: {chat_encoding_spec!r}")
-    if model in {"memt-nano", "memt-pro", "memt-qwen2-adapted", "memt-qwen35-adapted"}:
+    if not profile.supports_deepseek_encoding:
         if deepseek_encoder is not None or chat_encoding_spec == "dsv4":
             raise ValueError("DeepSeek encoding requires MemT-1.0-Flash")
-        format_type = (
-            NemotronChatFormat
-            if model == "memt-pro"
-            else Qwen2AdaptedChatFormat
-            if model == "memt-qwen2-adapted"
-            else QwenChatFormat
-        )
+        format_type = globals()[profile.chat_format]
         chat_format = format_type(
             tokenizer, model_config=config, chat_template_kwargs=chat_template_kwargs
         )
-        return chat_format, QwenResponseParser(
+        parser_type = (
+            QwenResponseParser
+            if profile.chat_parser == "qwen"
+            else DeepSeekResponseParser
+        )
+        return chat_format, parser_type(
             tokenizer, eos_token_ids=chat_format.eos_token_ids
         )
     if chat_encoding_spec is None:

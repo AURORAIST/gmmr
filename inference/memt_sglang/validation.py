@@ -6,8 +6,13 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import asdict
+from importlib import import_module
 from pathlib import Path
 
+from memt_sglang.models.common.capabilities import (
+    capabilities_for,
+    declared_capabilities,
+)
 from memt_sglang.models.common.hf_config import memt_model
 from memt_sglang.runtime.config import RuntimeConfig
 
@@ -51,37 +56,6 @@ DISALLOWED_SERVER_FLAGS = (
     "enable_lora",
     "enable_hierarchical_cache",
 )
-MODEL_SERVER_VALUES = {
-    "memt-qwen35-adapted": {
-        "enable_dp_attention": (False,),
-        "dp_size": (1,),
-        "tp_size": (1,),
-        "kv_cache_dtype": ("auto", "bfloat16"),
-        "mamba_ssm_dtype": ("float32",),
-    },
-    "memt-qwen2-adapted": {
-        "enable_dp_attention": (False,),
-        "dp_size": (1,),
-        "tp_size": (1,),
-        "kv_cache_dtype": ("auto", "bfloat16"),
-    },
-    # Pro requires DP1 and FP32 Mamba SSM state; its memory integration has no
-    # DP-attention path. Enforced before model load, like the Nano/Flash entries.
-    "memt-pro": {
-        "enable_dp_attention": (False,),
-        "dp_size": (1,),
-        "kv_cache_dtype": ("auto", "bfloat16"),
-        "mamba_ssm_dtype": ("float32",),
-    },
-    "memt-nano": {
-        "enable_dp_attention": (False,),
-        "kv_cache_dtype": ("auto", "bfloat16"),
-    },
-    "memt-flash": {
-        "enable_dp_attention": (True,),
-        "kv_cache_dtype": ("auto", "fp8_e4m3"),
-    },
-}
 DETERMINISTIC_SERVER_VALUES = {
     "disable_custom_all_reduce": True,
     "enforce_disable_flashinfer_allreduce_fusion": True,
@@ -93,20 +67,14 @@ DETERMINISTIC_SERVER_VALUES = {
 def validate_model_config(config):
     """Return the MemT family and validated memory configuration."""
     model = memt_model(config)
-    if model == "memt-qwen2-adapted":
-        from memt_sglang.models.qwen2.config import parse_memory_config
-    elif model == "memt-qwen35-adapted":
-        from memt_sglang.models.qwen35.config import parse_memory_config
-    elif model == "memt-nano":
-        from memt_sglang.models.qwen.config import parse_memory_config
-    elif model == "memt-flash":
-        from memt_sglang.models.deepseek.config import parse_memory_config
-    elif model == "memt-pro":
-        from memt_sglang.models.nemotron.config import parse_memory_config
-    else:
+    profile = declared_capabilities(model)
+    if profile is None:
         raise ValueError(
             "Only MemT-1.0-Nano, MemT-1.0-Flash and MemT-1.0-Pro configs are supported"
         )
+    parse_memory_config = getattr(
+        import_module(profile.memory_config_module), "parse_memory_config"
+    )
     return model, parse_memory_config(config)
 
 
@@ -142,7 +110,7 @@ def _validate_query_coalescing_layout(args, model):
     on the MoE split that was validated, not on ep != tp layouts.
     """
     tp, dp, ep = args.tp_size, args.dp_size, args.ep_size
-    if model == "memt-nano":
+    if capabilities_for(model).coalescing_layout == "broadcast":
         return
     if not (args.enable_dp_attention and dp >= 2 and tp == dp and ep == tp):
         raise ValueError(
@@ -185,19 +153,88 @@ def validate_server_args(
             raise ValueError(
                 "Query coalescing cannot be combined with native prefill delay"
             )
+    from memt_sglang.runtime.features import enabled
+
+    native_hicache = enabled("NATIVE_HICACHE", environment=environment)
+    if native_hicache:
+        import math
+
+        from memt_sglang.models.common.state_provider import native_state_api
+
+        api = native_state_api()
+        if api is None or getattr(api, "STATE_PROVIDER_HICACHE_API_VERSION", None) != 1:
+            raise ValueError(
+                "HiCache requires the native cache-capable state-provider patch"
+            )
+        if not capabilities_for(model).supports_native_hicache:
+            raise ValueError("Native HiCache currently supports the Qwen3.5 adaptation")
+        if not all(
+            getattr(args, flag, False)
+            for flag in [
+                "enable_hierarchical_cache",
+                "enable_gdn_state_provider",
+                "gdn_state_offload",
+                "enable_gdn_state_hicache",
+            ]
+        ):
+            raise ValueError(
+                "HiCache requires the explicit GDN provider/offload/cache adapters"
+            )
+        if not (
+            args.max_mamba_cache_size is None
+            and getattr(args, "gdn_state_auto_capacity", False)
+        ) and (
+            type(args.max_mamba_cache_size) is not int or args.max_mamba_cache_size < 1
+        ):
+            raise ValueError("Native HiCache requires bounded max_mamba_cache_size or explicit GDN auto capacity")
+        if args.chunked_prefill_size != -1 or not args.disable_overlap_schedule:
+            raise ValueError("Native HiCache requires serialized full prefill")
+        if getattr(args, "mamba_radix_cache_strategy", None) != "no_buffer":
+            raise ValueError("Native HiCache requires no_buffer state tracking")
+        if args.hicache_storage_backend is not None:
+            raise ValueError("Native HiCache supports in-process L2 only")
+        if (
+            not math.isfinite(args.hicache_size)
+            or args.hicache_size <= 0
+            or type(args.gdn_hicache_host_bytes) is not int
+            or args.gdn_hicache_host_bytes <= 0
+        ):
+            raise ValueError("HiCache requires explicit finite KV and GDN host budgets")
+        if args.page_size != 1 or args.hicache_mem_layout not in [
+            "page_first",
+            "page_first_direct",
+        ]:
+            raise ValueError(
+                "Native HiCache requires page size one and page-first layout"
+            )
+        for phase in ["prefill", "decode"]:
+            graph = args.cuda_graph_config
+            item = graph[phase] if isinstance(graph, dict) else getattr(graph, phase)
+            backend = item["backend"] if isinstance(item, dict) else item.backend
+            if backend != "disabled" and (
+                backend != "breakable"
+                or not getattr(args, "enable_gdn_hicache_graph", False)
+                or getattr(api, "STATE_PROVIDER_HICACHE_GRAPH_API_VERSION", None) != 1
+            ):
+                raise ValueError("HiCache graph execution requires the explicit native combination capability")
     for name, expected in REQUIRED_SERVER_VALUES.items():
+        if name == "disable_radix_cache" and native_hicache:
+            expected = False
         if getattr(args, name) != expected:
             raise ValueError(f"MemT requires {name}={expected!r}")
     for name, supported in SUPPORTED_SERVER_VALUES.items():
         if getattr(args, name) not in supported:
             raise ValueError(f"MemT requires {name} in {supported!r}")
     for name in DISALLOWED_SERVER_FLAGS:
+        if name == "enable_hierarchical_cache" and native_hicache:
+            continue
         if getattr(args, name):
             raise ValueError(f"MemT does not support {name}")
-    for name, supported in MODEL_SERVER_VALUES[model].items():
+    profile = capabilities_for(model)
+    for name, supported in profile.server_values.items():
         if getattr(args, name) not in supported:
             raise ValueError(f"{model} requires {name} in {supported!r}")
-    if model == "memt-flash" and args.tp_size != args.dp_size:
+    if profile.require_tp_eq_dp and args.tp_size != args.dp_size:
         raise ValueError(
             "MemT-1.0-Flash requires attention TP=1 (DP attention with tp_size == dp_size)"
         )
@@ -209,13 +246,9 @@ def validate_server_args(
     if json.loads(args.json_model_override_args) != {"memt_runtime": runtime}:
         raise ValueError("Engine overrides differ from the validated runtime config")
     environment = os.environ if environment is None else environment
-    if model == "memt-pro":
-        for key, expected in (
-            ("SGLANG_MAMBA_SSM_DTYPE", "float32"),
-            ("SGLANG_MAMBA_CONV_DTYPE", "bfloat16"),
-        ):
-            if environment.get(key, expected) != expected:
-                raise ValueError(f"Pro requires {key}={expected}")
+    for key, expected in profile.required_environment.items():
+        if environment.get(key, expected) != expected:
+            raise ValueError(f"Pro requires {key}={expected}")
     if environment.get("SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES", "0").lower() not in (
         "0",
         "false",

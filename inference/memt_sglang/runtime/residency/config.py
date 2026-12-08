@@ -1,5 +1,14 @@
 """Explicit Host residency capacity and its supported serving envelope."""
 
+# Parallel dimensions that must all be one for a single GPU rank.
+SINGLE_RANK_FIELDS = ("tp_size", "ep_size", "dp_size", "pp_size", "nnodes")
+
+
+def require_single_rank(args, *, reason):
+    """Reject multi-rank layouts until the caller implements them."""
+    if any(getattr(args, name, 1) != 1 for name in SINGLE_RANK_FIELDS):
+        raise ValueError(f"{reason} requires one GPU rank")
+
 
 def gpu_slot_capacity(config):
     """Physical GPU slots are authoritative; logical sessions may exceed them."""
@@ -69,16 +78,43 @@ def validate_residency_server(args, config):
     from memt_sglang.runtime.features import enabled
 
     if config.matrix_hbm_bytes:
-        if any(getattr(args, name, 1) != 1 for name in ("tp_size", "ep_size", "dp_size", "pp_size", "nnodes")):
-            raise ValueError("Page streaming currently requires one GPU rank")
-        if not args.disable_overlap_schedule or enabled("MEMORY_DECODE_GRAPH"):
-            raise ValueError("Page streaming requires serialized eager Memory execution")
+        require_single_rank(args, reason="Page streaming currently")
+        if not args.disable_overlap_schedule:
+            from memt_sglang.models.common.state_provider import native_state_api
+            from memt_sglang.runtime.features import validate_overlap
+
+            api = native_state_api()
+            if (
+                not enabled("NATIVE_STREAM_OVERLAP")
+                or api is None
+                or getattr(api, "STATE_PROVIDER_STREAM_OVERLAP_API_VERSION", None) != 1
+            ):
+                raise ValueError(
+                    "Page streaming overlap requires its explicit native capability"
+                )
+            validate_overlap(args)
+        if enabled("MEMORY_DECODE_GRAPH"):
+            raise ValueError(
+                "Page streaming requires serialized eager Memory execution"
+            )
         for name in ("prefill", "decode"):
             graph = args.cuda_graph_config
             phase = graph[name] if isinstance(graph, dict) else getattr(graph, name)
             backend = phase["backend"] if isinstance(phase, dict) else phase.backend
             if backend != "disabled":
-                raise ValueError("Page streaming requires prefill and decode graph backends disabled")
+                from memt_sglang.models.common.state_provider import native_state_api
+
+                api = native_state_api()
+                if (
+                    backend != "breakable"
+                    or not enabled("NATIVE_STREAM_GRAPH")
+                    or api is None
+                    or getattr(api, "STATE_PROVIDER_STREAM_GRAPH_API_VERSION", None)
+                    != 1
+                ):
+                    raise ValueError(
+                        "Page streaming graph backends require the explicit native window graph capability"
+                    )
     if not config.host_state_capacity:
         return
 

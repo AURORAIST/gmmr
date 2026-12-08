@@ -18,6 +18,7 @@ import torch
 
 from memt_sglang import require_sglang
 from memt_sglang.runtime.config import RuntimeConfig, decision_log_directory
+from memt_sglang.runtime.layout import page_address_entry_bytes
 from memt_sglang.runtime.residency.config import (
     gpu_slot_capacity,
     validate_residency_server,
@@ -195,10 +196,11 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
             from memt_sglang.runtime.state.geometry import head_pages
 
             pages, _, aligned = head_pages(shapes)
+            address_bytes = pages * page_address_entry_bytes()
             if config.state_layout == "paged":
-                budget_session_bytes = aligned + pages * 8
+                budget_session_bytes = aligned + address_bytes
             else:
-                budget_session_bytes += pages * 8
+                budget_session_bytes += address_bytes
             budget = calculate_budget(
                 free_gib=free_before,
                 pre_model_load_gib=self.pre_model_load_memory,

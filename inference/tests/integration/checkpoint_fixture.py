@@ -1,4 +1,4 @@
-"""Real memory blocks loaded from a local trained checkpoint for GPU regression."""
+"""Local checkpoint blocks for kernel regression; training/recall require separate evidence."""
 
 import json
 

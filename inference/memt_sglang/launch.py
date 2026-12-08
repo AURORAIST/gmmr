@@ -159,6 +159,8 @@ def prepare(argv):
         help="physical page backing only; both choices use matrix execution (default: paged)",
     )
     parser.add_argument("--json-model-override-args", default="{}")
+    parser.add_argument("--multi-user-config", default=os.environ.get("MEMT_MULTI_USER_CONFIG"),
+                        help="Operator-owned JSON policy with per-user credential digests and bounded admission")
     parser.add_argument("--config", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -167,6 +169,9 @@ def prepare(argv):
     parser.add_argument("--enable-gdn-state-provider", action="store_true")
     parser.add_argument("--gdn-state-provider-audit", action="store_true")
     parser.add_argument("--gdn-state-offload", action="store_true")
+    parser.add_argument("--gdn-state-auto-capacity", action="store_true")
+    parser.add_argument("--enable-gdn-hicache-graph", action="store_true")
+    parser.add_argument("--gdn-offload-transfer-mode", choices=["synchronous", "stream_ordered"], default="synchronous")
     parser.add_argument("--gdn-offload-hbm-bytes", type=int, default=32 << 20)
     parser.add_argument("--gdn-offload-host-bytes", type=int, default=512 << 20)
     parser.add_argument(
@@ -198,6 +203,9 @@ def prepare(argv):
     raw = (path / "config.json").read_bytes()
     config = json.loads(raw)
     model, memory_config = validate_model_config(config)
+    from memt_sglang.models.common.capabilities import capabilities_for
+
+    profile = capabilities_for(model)
     capacity_overrides = {
         key: getattr(options, key)
         for key in (
@@ -221,6 +229,14 @@ def prepare(argv):
     runtime = validate_runtime_config(
         config, json.loads(options.json_model_override_args), capacity_overrides
     )
+    options.multi_user_policy = None
+    if options.multi_user_config:
+        from memt_sglang.runtime.server.multiuser import MultiUserPolicy
+
+        options.multi_user_policy = MultiUserPolicy.load(options.multi_user_config)
+        options.multi_user_policy.validate_deployment(RuntimeConfig(**runtime))
+        if any(v.split("=", 1)[0] in {"--api-key", "--admin-api-key"} for v in rest):
+            raise ValueError("Use multi-user credentials without native shared API keys")
     if runtime["matrix_hbm_bytes"] and not runtime["matrix_window_bytes"]:
         from memt_sglang.runtime.state.geometry import streaming_window_bytes
 
@@ -285,7 +301,7 @@ def prepare(argv):
         for phase in ("prefill", "decode")
     }
     options.flash_prefill_intent = None
-    if model == "memt-flash":
+    if profile.flash_prefill:
         rest, graph, options.flash_prefill_intent = _flash_prefill_config(rest, graph)
     engine = [
         "--model-path",
@@ -294,7 +310,7 @@ def prepare(argv):
         "127.0.0.1",
         "--chunked-prefill-size",
         "-1",
-        "--disable-radix-cache",
+        *([] if enabled("NATIVE_HICACHE") else ["--disable-radix-cache"]),
         *([] if any(overlap_phases()) else ["--disable-overlap-schedule"]),
         "--cuda-graph-config",
         json.dumps(graph),
@@ -307,7 +323,7 @@ def prepare(argv):
         or "--enable-deterministic-inference" in engine
         or (
             os.environ.get("MEMT_NUMERICS", "auto") == "auto"
-            and model in {"memt-qwen2-adapted", "memt-qwen35-adapted"}
+            and profile.strict_numerics_by_default
         )
     )
     if strict_requested:
@@ -315,7 +331,7 @@ def prepare(argv):
             raise ValueError("fast conflicts with --enable-deterministic-inference")
         if "--enable-deterministic-inference" not in engine:
             engine.append("--enable-deterministic-inference")
-        if model == "memt-flash":
+        if profile.requires_c4_stable_topk:
             # The DSV4 switches are only read by the patched dependency; stock
             # 0.5.16 ignores them and rejects its own dsv4 attention backend
             # under deterministic inference, so this tier ships with the patch.
@@ -327,13 +343,13 @@ def prepare(argv):
                 ("MOE_COMBINE_FP32", "1"),
             ):
                 os.environ.setdefault("SGLANG_DSV4_" + name, value)
-    if model == "memt-flash":
+    if profile.enable_dp_attention:
         engine.append("--enable-dp-attention")
-    if model == "memt-pro" and not any(
+    if profile.launch_mamba_ssm_dtype and not any(
         value == "--mamba-ssm-dtype" or value.startswith("--mamba-ssm-dtype=")
         for value in rest
     ):
-        engine.extend(["--mamba-ssm-dtype", "float32"])
+        engine.extend(["--mamba-ssm-dtype", profile.launch_mamba_ssm_dtype])
     if options.deterministic_communication:
         if "--disable-custom-all-reduce" not in engine:
             engine.append("--disable-custom-all-reduce")
@@ -341,6 +357,14 @@ def prepare(argv):
     from memt_sglang.models.common.state_provider import native_state_api
 
     state_api = native_state_api(options.state_provider_mode)
+    if options.enable_gdn_hicache_graph:
+        if not options.gdn_state_offload or state_api is None or getattr(state_api, "STATE_PROVIDER_HICACHE_GRAPH_API_VERSION", None) != 1:
+            raise RuntimeError("HiCache Graph requires bounded GDN offload and the updated native combination patch")
+        engine.append("--enable-gdn-hicache-graph")
+    if options.gdn_offload_transfer_mode != "synchronous" and not options.gdn_state_offload:
+        raise ValueError("GDN stream-ordered transfers require --gdn-state-offload")
+    if options.gdn_state_auto_capacity and not options.gdn_state_offload:
+        raise ValueError("GDN auto capacity requires --gdn-state-offload")
     if options.gdn_state_offload:
         options.enable_gdn_state_provider = True
     if options.enable_gdn_state_provider or options.gdn_state_provider_audit:
@@ -363,6 +387,16 @@ def prepare(argv):
                 raise RuntimeError(
                     "GDN offload requires the updated native offload patch"
                 )
+            if options.gdn_offload_transfer_mode != "synchronous":
+                transfer_api = import_module("sglang.srt.model_executor.gdn_offload")
+                if getattr(transfer_api, "GDN_STREAM_ORDERED_API_VERSION", None) != 1:
+                    raise RuntimeError("GDN stream-ordered transfers require the updated native patch")
+                engine.extend(["--gdn-offload-transfer-mode", options.gdn_offload_transfer_mode])
+            if options.gdn_state_auto_capacity:
+                capacity_api = import_module("sglang.srt.model_executor.gdn_offload")
+                if getattr(capacity_api, "GDN_AUTO_CAPACITY_API_VERSION", None) != 1:
+                    raise RuntimeError("GDN auto capacity requires the updated native capacity patch")
+                engine.append("--gdn-state-auto-capacity")
             engine.extend(
                 [
                     "--gdn-state-offload",
@@ -400,6 +434,7 @@ def prepare(argv):
         "config_sha256": hashlib.sha256(raw).hexdigest(),
         "gdn_offload": {
             "enabled": options.gdn_state_offload,
+            "transfer_mode": options.gdn_offload_transfer_mode if options.gdn_state_offload else None,
             "hbm_budget_bytes": options.gdn_offload_hbm_bytes,
             "host_budget_bytes": options.gdn_offload_host_bytes,
             "implementation_sha256": hashlib.sha256(
@@ -486,6 +521,13 @@ def prepare(argv):
         identity["state_capacity"]["pinned_staging_bytes"] = (
             2 * runtime["matrix_buffers"] * runtime["matrix_window_bytes"]
         )
+    if options.multi_user_policy is not None:
+        identity["multi_user"] = {
+            "enabled": True, "users": len(options.multi_user_policy.users),
+            "session_reservations": sum(p.max_sessions for p in options.multi_user_policy.users.values()),
+            "admission_capacity": options.multi_user_policy.admission_capacity,
+            "max_active_per_user": options.multi_user_policy.max_active_per_user,
+        }
     return options, engine, identity
 
 
@@ -597,28 +639,14 @@ def bootstrap(*, worker=True, replay_observer=None):
     """
     require_sglang()
     model = os.environ["MEMT_SGLANG_MODEL"]
-    if model == "memt-qwen2-adapted":
-        from memt_sglang.models.qwen2.hf_config import register_qwen2_config
+    from importlib import import_module
 
-        register_qwen2_config()
-    elif model == "memt-qwen35-adapted":
-        from memt_sglang.models.qwen35.hf_config import register_qwen35_config
+    from memt_sglang.models.common.capabilities import declared_capabilities
 
-        register_qwen35_config()
-    elif model == "memt-nano":
-        from memt_sglang.models.qwen.hf_config import register_qwen_config
-
-        register_qwen_config()
-    elif model == "memt-flash":
-        from memt_sglang.models.deepseek.hf_config import register_deepseek_config
-
-        register_deepseek_config()
-    elif model == "memt-pro":
-        from memt_sglang.models.nemotron.hf_config import register_nemotron_config
-
-        register_nemotron_config()
-    else:
+    profile = declared_capabilities(model)
+    if profile is None:
         raise ValueError("Invalid MemT worker model")
+    getattr(import_module(profile.hf_config_module), profile.register_function)()
     from memt_sglang.models.common.loader import install_model_loader
 
     install_model_loader()
@@ -631,7 +659,7 @@ def bootstrap(*, worker=True, replay_observer=None):
             emit=emit_graph_stats,
         )
     request = os.environ.get("MEMT_FLASH_PREFILL_REQUEST")
-    if worker and model == "memt-flash" and request:
+    if worker and profile.flash_prefill and request:
         from memt_sglang.runtime.execution.flash_prefill import (
             FlashPrefillIntent,
             install_native_worker,
@@ -691,7 +719,10 @@ def resolve_mhc_prewarm(model, chunked_prefill_size):
     an unconditional write earlier in main() used to override both the native
     default and an explicit setting before this decision ran.
     """
-    if model != "memt-flash" or chunked_prefill_size != -1:
+    from memt_sglang.models.common.capabilities import declared_capabilities
+
+    profile = declared_capabilities(model)
+    if profile is None or not profile.flash_prefill or chunked_prefill_size != -1:
         return
     if os.environ.get(MHC_PREWARM, "").strip() not in ("", "1"):
         # The user already disabled it; leaving their value alone keeps the
@@ -749,6 +780,10 @@ def main(argv=None):
     from memt_sglang.runtime.server.http import install_http
 
     args = prepare_server_args(engine)
+    if options.multi_user_policy is not None:
+        options.multi_user_policy.validate_deployment(
+            RuntimeConfig(**identity["memt_runtime"]), dp_size=args.dp_size, server_args=args
+        )
     from memt_sglang.runtime.state.workspace import streaming_admission
 
     identity["streaming_admission"] = streaming_admission(
@@ -789,25 +824,29 @@ def main(argv=None):
     from memt_sglang.models.common.snapshot_identity import snapshot_identity
 
     model_path = Path(options.model_path).expanduser().resolve()
+    from memt_sglang.models.common.capabilities import declared_capabilities
+
+    profile = declared_capabilities(identity["model"])
     tokenizer = AutoTokenizer.from_pretrained(
         model_path,
         local_files_only=True,
         trust_remote_code=False,
-        tokenizer_type="deepseek_v4" if identity["model"] == "memt-flash" else None,
+        tokenizer_type=profile.tokenizer_type,
     )
     identity["snapshot_identity"] = snapshot_identity(
         json.loads((model_path / "config.json").read_text()), tokenizer
     )
-    identity["memory_encoding"] = {
-        "memt-qwen2-adapted": "qwen2-text-raw-v1",
-        "memt-qwen35-adapted": "qwen-text-raw-v1",
-        "memt-nano": "qwen-text-raw-v1",
-        "memt-flash": "deepseek-v4-native-raw-v1",
-        "memt-pro": "nemotron-text-raw-v1",
-    }[identity["model"]]
+    identity["memory_encoding"] = profile.snapshot_codec
     os.environ["MEMT_HF_SNAPSHOT_IDENTITY"] = identity["snapshot_identity"]
     os.environ["MEMT_MEMORY_ENCODING"] = identity["memory_encoding"]
-    install_http(http_server, identity, dp_size=args.dp_size)
+    install_http(http_server, identity, dp_size=args.dp_size, multi_user=options.multi_user_policy)
+    launch_options = {}
+    if options.multi_user_policy is not None:
+        from functools import partial
+
+        launch_options["execute_warmup_func"] = partial(
+            options.multi_user_policy.run_native_warmup, http_server._execute_server_warmup
+        )
     try:
         # 0.5.16 Engine forwards the scheduler callback through its DP controller.
         http_server.launch_server(
@@ -815,6 +854,7 @@ def main(argv=None):
             init_tokenizer_manager_func=init_tokenizer,
             run_scheduler_process_func=run_scheduler,
             run_detokenizer_process_func=run_detokenizer,
+            **launch_options,
         )
     finally:
         kill_process_tree(os.getpid(), include_parent=False)

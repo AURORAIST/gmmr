@@ -26,15 +26,6 @@ import json
 MAX_BUCKETS = 256
 _OVERFLOW = "overflow"
 
-_fallback_reasons = frozenset(
-    {
-        "memt_query_veto",
-        "over_max_gear",
-        "below_padding_factor",
-        "native_veto_other",
-    }
-)
-
 _phases = {name: {} for name in ("prefill", "decode")}
 _overflow = {name: 0 for name in ("prefill", "decode")}
 _enabled = False

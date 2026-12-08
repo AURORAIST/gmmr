@@ -5,6 +5,7 @@ import resource
 from dataclasses import dataclass
 
 from memt_sglang.protocol import CapacityError
+from memt_sglang.runtime.layout import host_staging_max_bytes
 from memt_sglang.runtime.state.geometry import StateGeometry
 
 logger = logging.getLogger(__name__)
@@ -26,7 +27,9 @@ class HostPoolConfig:
         staging = self.staging_bytes
         if staging is None:
             # Backing is pageable; only a bounded window is pinned for transfers.
-            staging = (min(64 << 20, self.max_bytes) // 4) * 4
+            staging = (
+                min(host_staging_max_bytes(), self.max_bytes) // 4
+            ) * 4
         if type(staging) is not int or staging < 0 or staging % 4 != 0:
             raise ValueError("HostPoolConfig.staging_bytes must align to FP32 elements")
         if staging > self.max_bytes:

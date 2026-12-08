@@ -71,6 +71,7 @@ def complete_write(record: StateRecord, operation: StateOperation, *, has_memory
     if type(has_memory) is not bool:
         raise ValueError("has_memory must be a boolean")
     record.content_version += 1
+    record.content_origin = (record.handle.state_id, record.content_version)
     record.gpu_version = record.content_version
     record.has_memory = has_memory
     record.destination = False

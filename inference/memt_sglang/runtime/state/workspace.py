@@ -16,9 +16,22 @@ def streaming_admission(args, runtime):
             "Streaming workspace requires mixed native prefill/decode disabled"
         )
     if getattr(args, "chunked_prefill_size", -1) != -1:
-        raise ValueError(
-            "Streaming atomic commits require chunked prefill disabled; enlarge the bounded workspace instead"
-        )
+        from memt_sglang.models.common.state_provider import native_state_api
+        from memt_sglang.runtime.features import validate_query_chunks
+
+        validate_query_chunks(args)
+        api = native_state_api()
+        if (
+            api is None
+            or getattr(api, "STATE_PROVIDER_CHUNKED_PREFILL_API_VERSION", None) != 1
+        ):
+            raise ValueError(
+                "Streaming query chunks require the chunk-capable native state API"
+            )
+        if args.chunked_prefill_size > limit:
+            raise ValueError(
+                "Query chunk budget exceeds the bounded streaming workspace"
+            )
     if (
         min(
             runtime.max_sessions_per_rank,

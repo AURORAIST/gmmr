@@ -8,6 +8,8 @@ terminal leaf. Clones retain one root; unchanged subtrees retain their identity.
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
+from memt_sglang.runtime.layout import metadata_base_bytes, metadata_page_bytes
+
 
 def metadata_budget_bytes(page_capacity):
     """Conservative CPU allowance for bounded indices, records and diagnostics.
@@ -16,7 +18,7 @@ def metadata_budget_bytes(page_capacity):
     Include node/edge/reference maps and retained candidate paths, plus bounded
     ledger/event history. This is a reservation, not measured tensor payload.
     """
-    return (16 << 20) + page_capacity * (128 << 10)
+    return metadata_base_bytes() + page_capacity * metadata_page_bytes()
 
 
 @dataclass(frozen=True, eq=False, slots=True)

@@ -7,3 +7,6 @@ __pycache__/
 # Ad-hoc diagnostics stay out of source and reviews; promote maintained tools explicitly.
 tools/diagnostics/*
 !tools/diagnostics/README.md
+
+# Paired-benchmark outputs are regenerated per run; evidence lives under .trae/specs.
+benchmark_results_*/

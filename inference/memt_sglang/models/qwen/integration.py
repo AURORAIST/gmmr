@@ -2,6 +2,8 @@
 
 """Projection hooks preserve native attention, GDN pools and TP collectives."""
 
+from contextlib import contextmanager
+
 from memt_sglang.models.common.hooks import MemoryHooks
 
 
@@ -46,6 +48,40 @@ class QwenMemoryHooks(MemoryHooks):
                     eager_memory(self._inject(index))
                 )
             )
+
+    @contextmanager
+    def decode_context(self, batch):
+        """Supply the native Mamba/GDN split-op context during decode graph execution.
+
+        SGLang 0.5.16 sets this context for prefill but not breakable decode.
+        The Mamba operator itself and its cache updates remain native.
+        """
+        from sglang.srt.model_executor.model_runner_components.layer_setup import (
+            compute_attention_and_moe_layers,
+        )
+        from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+            get_tc_piecewise_forward_context,
+            set_tc_piecewise_forward_context,
+        )
+
+        if get_tc_piecewise_forward_context() is not None:
+            yield
+            return
+        if not hasattr(self, "_decode_layers"):
+            self._decode_layers = compute_attention_and_moe_layers(self.model.model)
+        attention, moe, fusions, indexers, companions = self._decode_layers
+        with set_tc_piecewise_forward_context(
+            batch,
+            attention,
+            None,
+            moe,
+            fusions,
+            dsa_indexers=indexers,
+            mha_companion_layers=companions,
+            num_tokens=len(batch.input_ids),
+            raw_num_tokens=len(batch.input_ids),
+        ):
+            yield
 
     def _prepare(self, index, layer):
         def hook(module, args, kwargs):

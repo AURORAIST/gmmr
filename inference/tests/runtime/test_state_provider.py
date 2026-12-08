@@ -2,6 +2,7 @@
 
 import ast
 import hashlib
+import importlib
 import importlib.metadata
 import importlib.util
 import json
@@ -39,6 +40,24 @@ def load_patched(tmp_path_factory):
     api = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = api
     spec.loader.exec_module(api)
+    path = root / "python/sglang/srt/mem_cache/state_pool.py"
+    spec = importlib.util.spec_from_file_location("native_state_pool_test", path)
+    pools = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = pools
+    spec.loader.exec_module(pools)
+    api.state_pool_module = pools
+    path = root / "python/sglang/srt/mem_cache/state_pool_bridge.py"
+    spec = importlib.util.spec_from_file_location("native_state_pool_bridge_test", path)
+    bridge = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = bridge
+    # Retain native imports outside patch.dict: unloading/reimporting Triton's
+    # C extension by restoring all of sys.modules is not supported.
+    importlib.import_module("sglang.srt.mem_cache.memory_pool_host")
+    from unittest.mock import patch
+
+    with patch.dict(sys.modules, {"sglang.srt.mem_cache.state_pool": pools}):
+        spec.loader.exec_module(bridge)
+    api.state_pool_bridge_module = bridge
     path = root / "python/sglang/srt/model_executor/gdn_state_provider.py"
     if path.exists():
         previous = sys.modules.get("sglang.srt.model_executor.state_provider")

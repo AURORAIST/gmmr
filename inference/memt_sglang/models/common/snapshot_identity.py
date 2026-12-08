@@ -6,6 +6,7 @@ import hashlib
 import json
 from copy import deepcopy
 
+from memt_sglang.models.common.capabilities import declared_capabilities
 from memt_sglang.models.common.hf_config import memt_model
 
 
@@ -13,16 +14,11 @@ def snapshot_identity(config, tokenizer):
     """Match HF Session._state_identity without importing checkpoint model code."""
     fields = deepcopy(config if isinstance(config, dict) else config.to_dict())
     model = memt_model(fields)
-    if model == "memt-qwen2-adapted":
-        backbone = fields["backbone_configs"]
-        codec = "qwen2-text-raw-v1"
-    elif model in {"memt-nano", "memt-qwen35-adapted"}:
-        backbone = fields["backbone_configs"]
-        codec = "qwen-text-raw-v1"
-    elif model == "memt-pro":
-        backbone = fields["backbone_configs"]
-        codec = "nemotron-text-raw-v1"
-    elif model == "memt-flash":
+    profile = declared_capabilities(model)
+    if profile is None:
+        raise ValueError("Unsupported HF memory identity")
+    codec = profile.snapshot_codec
+    if profile.snapshot_uses_transformers_defaults:
         from transformers import DeepseekV4Config
 
         # HF adds inherited defaults before hashing config.to_dict(). Reproduce
@@ -41,9 +37,8 @@ def snapshot_identity(config, tokenizer):
                 "memt",
             }
         }
-        codec = "deepseek-v4-native-raw-v1"
     else:
-        raise ValueError("Unsupported HF memory identity")
+        backbone = fields["backbone_configs"]
     identity = {
         "backbone": backbone,
         "memt": fields["memt"],

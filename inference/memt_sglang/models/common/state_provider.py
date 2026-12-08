@@ -36,6 +36,8 @@ def register_native_state(hooks):
 
 
 class MemTStateProvider:
+    supports_breakable_graph = True
+
     def __init__(self, hooks, api):
         self.hooks, self.api = hooks, api
         self.runtime = self.manager = None
@@ -44,8 +46,13 @@ class MemTStateProvider:
     def plan(self, runner):
         from memt_sglang.runtime.config import RuntimeConfig
         from memt_sglang.runtime.features import enabled
+        from memt_sglang.runtime.layout import (
+            graph_buffer_granularity_bytes,
+            page_address_entry_bytes,
+        )
         from memt_sglang.runtime.residency.config import (
             gpu_slot_capacity,
+            require_single_rank,
             validate_residency_server,
         )
         from memt_sglang.runtime.state.geometry import (
@@ -57,40 +64,90 @@ class MemTStateProvider:
         self.shapes = dict(self.hooks.model.memt_state_shapes)
         validate_residency_server(runner.server_args, self.config)
         args = runner.server_args
-        if any(
-            getattr(args, name, 1) != 1
-            for name in (
-                "tp_size",
-                "ep_size",
-                "dp_size",
-                "pp_size",
-                "nnodes",
-            )
-        ):
-            raise ValueError("MemT native provider currently requires one GPU rank")
-        if not args.disable_overlap_schedule:
+        require_single_rank(args, reason="MemT native provider currently")
+        if not args.disable_overlap_schedule and not enabled("NATIVE_STREAM_OVERLAP"):
             raise ValueError(
                 "MemT native provider requires serialized eager scheduling"
             )
-        if getattr(args, "chunked_prefill_size", -1) != -1 or getattr(
-            args, "enable_mixed_chunk", False
-        ):
-            raise ValueError(
-                "MemT native provider requires atomic prefill without mixed chunks"
-            )
+        from memt_sglang.runtime.features import validate_query_chunks
+
+        if getattr(args, "chunked_prefill_size", -1) != -1:
+            validate_query_chunks(args)
+            if not args.disable_overlap_schedule:
+                raise ValueError(
+                    "Native query chunks with overlap are not yet validated"
+                )
+        if getattr(args, "enable_mixed_chunk", False):
+            raise ValueError("MemT native provider does not support mixed chunks")
+        graph_bytes = 0
+        graph_requested = False
         for name in ("prefill", "decode"):
             graph = args.cuda_graph_config
             phase = graph[name] if isinstance(graph, dict) else getattr(graph, name)
             backend = phase["backend"] if isinstance(phase, dict) else phase.backend
             if backend != "disabled":
-                raise ValueError(
-                    "MemT native provider requires graph backends disabled"
-                )
+                if getattr(args, "chunked_prefill_size", -1) != -1:
+                    raise ValueError(
+                        "Native query chunks with graphs are not yet validated"
+                    )
+                if not enabled(name.upper() + "_GRAPH"):
+                    raise ValueError(
+                        "Native graphs require the existing eager memory break hooks"
+                    )
+                if backend != "breakable" or self.config.host_state_capacity:
+                    raise ValueError(
+                        "Native breakable graphs currently require resident MemT state"
+                    )
+                if not args.disable_overlap_schedule:
+                    raise ValueError("Native graphs require serialized scheduling")
+                if (
+                    getattr(
+                        self.api, "STATE_PROVIDER_BREAKABLE_GRAPH_API_VERSION", None
+                    )
+                    != 1
+                ):
+                    raise RuntimeError(
+                        "Native graphs require the graph-capable state-provider patch"
+                    )
+                if self.config.matrix_hbm_bytes:
+                    if (
+                        not enabled("NATIVE_STREAM_GRAPH")
+                        or getattr(
+                            self.api, "STATE_PROVIDER_STREAM_GRAPH_API_VERSION", None
+                        )
+                        != 1
+                    ):
+                        raise ValueError(
+                            "Native window graphs require explicit streaming graph capability"
+                        )
+                gears = phase.get("bs") if isinstance(phase, dict) else phase.bs
+                if (
+                    not isinstance(gears, (list, tuple))
+                    or not gears
+                    or any(type(n) is not int or n <= 0 for n in gears)
+                    or len(set(gears)) != len(gears)
+                ):
+                    raise ValueError(
+                        "Native graph state requires explicit finite capture gears"
+                    )
+                granularity = graph_buffer_granularity_bytes()
+                for block in self.hooks.blocks.values():
+                    itemsize = next(block.parameters()).element_size()
+                    graph_bytes += sum(
+                        2
+                        * (
+                            (n * block.value_dim * itemsize + granularity - 1)
+                            // granularity
+                        )
+                        * granularity
+                        for n in gears
+                    )
+                graph_requested = True
         if getattr(runner, "post_capture_kv_active", False):
             raise ValueError(
                 "MemT native provider does not support post-capture KV resizing"
             )
-        if enabled("MEMORY_DECODE_GRAPH") or enabled("QUERY_CHUNKS"):
+        if enabled("MEMORY_DECODE_GRAPH"):
             raise ValueError(
                 "MemT native provider currently supports atomic eager forwards"
             )
@@ -103,7 +160,7 @@ class MemTStateProvider:
             aligned
             if self.config.state_layout == "paged"
             else state_bytes_per_session(self.shapes)
-        ) + pages * 8
+        ) + pages * page_address_entry_bytes()
         reservation = (
             self.config.matrix_hbm_bytes
             or (
@@ -112,7 +169,35 @@ class MemTStateProvider:
             )
             * per_session
         )
-        return self.api.StateProviderPlan("memt", reservation)
+        capabilities = {}
+        if graph_requested:
+            capabilities.update(
+                supports_breakable_graph=True, graph_buffer_bytes=graph_bytes
+            )
+            reservation += graph_bytes
+        self.graph_buffer_bytes = graph_bytes
+        if not args.disable_overlap_schedule:
+            from memt_sglang.runtime.features import validate_overlap
+
+            validate_overlap(args)
+            if (
+                getattr(self.api, "STATE_PROVIDER_STREAM_OVERLAP_API_VERSION", None)
+                != 1
+            ):
+                raise RuntimeError(
+                    "Native overlap requires the overlap-capable state-provider patch"
+                )
+            capabilities["supports_overlap_schedule"] = True
+        if enabled("QUERY_CHUNKS"):
+            if (
+                getattr(self.api, "STATE_PROVIDER_CHUNKED_PREFILL_API_VERSION", None)
+                != 1
+            ):
+                raise RuntimeError(
+                    "Native query chunks require the chunk-capable state-provider patch"
+                )
+            capabilities["supports_chunked_prefill"] = True
+        return self.api.StateProviderPlan("memt", reservation, **capabilities)
 
     def initialize(self, runner):
         import torch
@@ -157,6 +242,12 @@ class MemTStateProvider:
 
     def begin_forward(self, batch):
         self.runtime.begin(batch)
+
+    def begin_graph_forward(self, batch):
+        # Existing decode replay hooks own the fresh runtime.begin/finish pair.
+        # Capture has no live MemT sessions; prefill serving keeps eager begin.
+        if self.runtime.plan is not None:
+            raise RuntimeError("Graph replay must not enter an active MemT step")
 
     def end_forward(self, success):
         if self.runtime.plan is not None:

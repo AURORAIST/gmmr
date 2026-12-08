@@ -32,7 +32,8 @@ def fingerprint(tensor):
     return hashlib.sha256(host.view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
-def run_arm(name, blocks, shapes, hidden, *, warmup=False):
+def run_arm(name, blocks, shapes, hidden, *, warmup=False,
+            defer_output_fingerprints=False):
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.synchronize()
@@ -65,7 +66,7 @@ def run_arm(name, blocks, shapes, hidden, *, warmup=False):
     sessions = runtime.worker_sessions
     for user in ("a", "b", "c"):
         sessions.create(user)
-    results, latencies = {}, []
+    results, latencies, gpu_latencies = {}, [], []
     sequence = 0
 
     def slot(user):
@@ -96,6 +97,11 @@ def run_arm(name, blocks, shapes, hidden, *, warmup=False):
             else f"memt|{user}|query|{nonce}"
         )
         sessions.prepare(rid, transaction)
+        outputs = []
+        if defer_output_fingerprints:
+            gpu_start = torch.cuda.Event(enable_timing=True)
+            gpu_end = torch.cuda.Event(enable_timing=True)
+            gpu_start.record()
         started = time.perf_counter()
         runtime.begin(batch([rid], [len(hidden)]))
         try:
@@ -104,14 +110,23 @@ def run_arm(name, blocks, shapes, hidden, *, warmup=False):
                     len(hidden), block.value_dim, dtype=hidden.dtype, device="cuda"
                 )
                 runtime.run_layer(layer, hidden, output, block)
-                results[f"output/{sequence}/{layer}"] = fingerprint(output)
+                if defer_output_fingerprints:
+                    outputs.append((layer, output))
+                else:
+                    results[f"output/{sequence}/{layer}"] = fingerprint(output)
             runtime.finish(True)
         except BaseException:
             if runtime.plan is not None:
                 runtime.finish(False)
             raise
+        if defer_output_fingerprints:
+            gpu_end.record()
         torch.cuda.synchronize()
         latencies.append(time.perf_counter() - started)
+        if defer_output_fingerprints:
+            gpu_latencies.append(gpu_start.elapsed_time(gpu_end))
+            for layer, output in outputs:
+                results[f"output/{sequence}/{layer}"] = fingerprint(output)
         sessions.fence(user)
         sequence += 1
 
@@ -165,6 +180,11 @@ def run_arm(name, blocks, shapes, hidden, *, warmup=False):
         fixed_host_budget=HOST,
         fits_fixed_hbm=allocated_peak <= HBM,
         latencies_seconds=latencies,
+        timing_scope=(
+            "forward_wall_excludes_output_fingerprint" if defer_output_fingerprints
+            else "forward_wall_includes_output_fingerprint"
+        ),
+        gpu_stream_elapsed_ms=gpu_latencies,
         p95_seconds=float(np.percentile(latencies, 95)),
         p99_seconds=float(np.percentile(latencies, 99)),
         forwards_per_second=len(latencies) / sum(latencies),

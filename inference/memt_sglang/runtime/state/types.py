@@ -30,6 +30,7 @@ class StateRecord:
     handle: StateHandle
     gpu_slot: PhysicalSlotLease | None = None
     content_version: int = 0
+    content_origin: tuple[int, int] | None = None
     has_memory: bool = False
     host_slot: PhysicalHostSlotLease | None = None
     gpu_version: int | None = None

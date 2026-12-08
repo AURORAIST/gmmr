@@ -18,13 +18,15 @@ from functools import wraps
 
 logger = logging.getLogger(__name__)
 PREFIX = "MEMT_EXPERIMENT_QUERY_COALESCE_"
+DEFAULT_TARGET_REQUESTS = 4
+DEFAULT_TARGET_TOKENS = 4096
 
 
 @dataclass(frozen=True)
 class CoalescingConfig:
     wait_ms: float
-    target_requests: int = 4
-    target_tokens: int = 4096
+    target_requests: int = DEFAULT_TARGET_REQUESTS
+    target_tokens: int = DEFAULT_TARGET_TOKENS
 
     def __post_init__(self):
         if not math.isfinite(self.wait_ms) or self.wait_ms <= 0:
@@ -41,8 +43,8 @@ def config_from_env():
         return None
     return CoalescingConfig(
         wait_ms,
-        int(os.environ.get(PREFIX + "REQUESTS", "4")),
-        int(os.environ.get(PREFIX + "TOKENS", "4096")),
+        int(os.environ.get(PREFIX + "REQUESTS", str(DEFAULT_TARGET_REQUESTS))),
+        int(os.environ.get(PREFIX + "TOKENS", str(DEFAULT_TARGET_TOKENS))),
     )
 
 
