@@ -56,9 +56,9 @@ class GroupSnapshot:
     def close(self) -> None:
         if self.closed:
             return
-        self.closed = True
         for snapshot in self._snapshots:
             snapshot.close()
+        self.closed = True
 
     def __enter__(self):
         if self.closed:
@@ -77,6 +77,11 @@ class GroupTransaction(Transaction):
         super().__init__(group.runtime, handle)
         self.group = group
         self._prepared = None
+
+    def _ensure_open(self, *, for_rollback=False):
+        super()._ensure_open(for_rollback=for_rollback)
+        if self._prepared is not None and not for_rollback:
+            raise RuntimeError("GroupTransaction is already staged")
 
     def commit(self):
         with self.runtime._metadata_lock:
@@ -113,16 +118,16 @@ class GroupTransaction(Transaction):
             if self._closed:
                 return
             prepared = self._prepared
-            if prepared is not None:
+            if prepared is not None and not self._published:
                 # Keep the transaction attached if cleanup fails so the caller
                 # can retry rollback; never silently report a successful abort.
                 self._discard_prepared(prepared)
                 self._prepared = None
+            self._close()
             try:
                 self.group._transactions.remove(self)
             except ValueError:
                 pass
-            self._close()
 
 
 class GroupHandle:
@@ -155,10 +160,8 @@ class GroupHandle:
         return GroupTransaction(self, handle)
 
     def _abort_staged(self) -> None:
-        for transaction in self._transactions:
-            transaction._discard_prepared(transaction._prepared)
-            transaction._close()
-        self._transactions.clear()
+        for transaction in tuple(self._transactions):
+            transaction.rollback()
 
     def commit(self) -> GroupCommitResult:
         runtime = self.runtime
@@ -172,6 +175,8 @@ class GroupHandle:
                     members=dict(current.members),
                     changed_pages=0,
                 )
+            if any(tx._published for tx in self._transactions):
+                raise RuntimeError("Group has pending cleanup; rollback to release resources only")
             current = runtime.group_store.get(self.group_id)
             seen = set()
             try:
@@ -205,6 +210,7 @@ class GroupHandle:
                 parent_group_id=self.group_id,
                 members=members,
             )
+            journal_committed = False
             try:
                 if runtime._durability is not None and prepared_items:
                     runtime._durability.record(
@@ -218,6 +224,7 @@ class GroupHandle:
                         manifests=[prepared.manifest for _, prepared in prepared_items],
                         groups=(new_record,),
                     )
+                    journal_committed = True
                 # The member baselines were validated above, still under the
                 # metadata lock, so this publish only fails if the group root
                 # moved for a reason no other writer can cause.
@@ -229,27 +236,30 @@ class GroupHandle:
                     raise runtime._fail_closed_after_journal(
                         f"group {self.group_id}"
                     )
-            except Exception:
-                crashed = runtime._durability_crashed()
-                for transaction, prepared in prepared_items:
-                    if crashed:
-                        transaction._release_pending_best_effort(
-                            prepared.page_versions
-                        )
-                    else:
-                        transaction._discard_prepared(transaction._prepared)
-                for transaction in self._transactions:
-                    transaction._close()
-                self._transactions.clear()
+            except BaseException as error:
+                uncertain = journal_committed or runtime._durability_crashed()
+                if uncertain:
+                    runtime._durability.crashed = True
+                    for transaction, prepared in prepared_items:
+                        transaction._published = True
+                        transaction._prepared = None
+                        transaction._release_pending_best_effort(prepared.page_versions)
+                    error.add_note("Group journal decision may be durable; reopen before retrying")
+                try:
+                    self._abort_staged()
+                except BaseException as cleanup:
+                    error.add_note(f"Group cleanup remains incomplete: {cleanup}")
                 raise
 
-            runtime._maybe_durable_checkpoint()
+            # Mark every member non-abortable before any cleanup can fail.
+            for transaction, prepared in prepared_items:
+                transaction._published = True
+                transaction._prepared = None
             errors = []
+            runtime._maybe_durable_checkpoint()
+            if runtime._durability_crashed():
+                errors.append("post-publication checkpoint failed; reopen storage")
             changed_pages = 0
-            # The group root is published: no rollback path may reach these
-            # staged Transactions from here on, or it would delete data the new
-            # root references.
-            self._transactions = []
             for transaction, prepared in prepared_items:
                 changed_pages += prepared.changed_pages
                 errors.extend(
@@ -257,6 +267,8 @@ class GroupHandle:
                         [page.page_version_id for page in prepared.page_versions]
                     )
                 )
+                if transaction._closed:
+                    self._transactions.remove(transaction)
             return GroupCommitResult(
                 group_id=self.group_id,
                 generation=new_record.generation,
