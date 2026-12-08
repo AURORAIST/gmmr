@@ -65,13 +65,68 @@ def test_failure_after_first_page_forces_rollback():
         np.testing.assert_array_equal(h.read(), original)
 
 
-def test_geometry_change_rejected_before_staging():
+class PreservePolicy:
+    def validate_output(self, descriptor):
+        pass
+
+    def read_regions(self, output):
+        return ()
+
+    def workspace_bytes(self, output):
+        return 0
+
+
+def preserve_kernel(inputs, output, workspace, tile, stream, transition):
+    output.fill(99)
+    for i, region in enumerate(transition.preserve):
+        for relative, view in inputs.fragments_for(i):
+            slices = tuple(slice(a + s - base, b + s - base)
+                           for a, b, s, base in zip(relative.starts, relative.stops,
+                                                    region.starts, tile.output.starts))
+            output[slices] = view
+
+
+@pytest.mark.parametrize("shape,page,epoch", [((10,), (2,), 0),
+                                             ((7,), (2,), 0),
+                                             ((8,), (4,), 1),
+                                             ((0,), (2,), 0),
+                                             ((9,), (2,), 0)])
+def test_geometry_update_preserves_old_snapshot(shape, page, epoch):
     d = MatrixDescriptor("float32", (8,), (2,), LayoutDescriptor("c", (0,), 0))
-    target = MatrixDescriptor("float32", (10,), (2,), d.layout)
-    with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=64)) as rt:
-        h = rt.create_matrix(d, np.arange(8, dtype=np.float32))
+    target = MatrixDescriptor("float32", shape, page, LayoutDescriptor("c", (0,), epoch))
+    original = np.arange(8, dtype=np.float32)
+    expected = np.full(shape, 99, dtype=np.float32)
+    expected[:min(shape[0], 8)] = original[:min(shape[0], 8)]
+    with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=128)) as rt:
+        h = rt.create_matrix(d, original)
         with h.snapshot() as old, h.begin_transaction() as tx:
             p = compile_snapshot_update(UpdateSpec(target, fill_new=True), h, old)
-            with pytest.raises(NotImplementedError, match="geometry"):
-                stage_update(tx, UpdateAdmission(p, Policy()), lambda *args: None)
-            assert not tx._staged_pages.keys()
+            stage_update(tx, UpdateAdmission(p, PreservePolicy()), preserve_kernel)
+            assert h.descriptor() == d
+            np.testing.assert_array_equal(h.read(), original)
+            tx.commit()
+            assert h.descriptor() == target
+            np.testing.assert_array_equal(h.read(), expected)
+            np.testing.assert_array_equal(h.read(snapshot=old), original)
+
+
+def test_relayout_failure_does_not_publish_new_descriptor():
+    d = MatrixDescriptor("float32", (8,), (2,), LayoutDescriptor("c", (0,), 0))
+    target = MatrixDescriptor("float32", (8,), (4,), LayoutDescriptor("c", (0,), 1))
+    original = np.arange(8, dtype=np.float32)
+    with Runtime.open(device="cpu", budget=ResourceBudget(device_bytes=128)) as rt:
+        h = rt.create_matrix(d, original)
+        with h.snapshot() as old, h.begin_transaction() as tx:
+            p = compile_snapshot_update(UpdateSpec(target), h, old)
+
+            def kernel(inputs, output, workspace, tile, stream, transition):
+                if tile.coordinate == (1,):
+                    raise ValueError("injected relayout failure")
+                preserve_kernel(inputs, output, workspace, tile, stream, transition)
+
+            with pytest.raises(ValueError, match="injected"):
+                stage_update(tx, UpdateAdmission(p, PreservePolicy()), kernel)
+            with pytest.raises(RuntimeError, match="must roll back"):
+                tx.commit()
+        assert h.descriptor() == d
+        np.testing.assert_array_equal(h.read(), original)
