@@ -452,7 +452,7 @@ class Runtime:
             self.group_store.put(record)
             bound = []
             try:
-                if self._durability is not None and not self._durability.crashed:
+                if self._durability is not None:
                     # Journal before the in-memory binding: recovery derives the
                     # object -> group mapping from the Group record itself.
                     self._durability.record(
@@ -872,7 +872,17 @@ class Runtime:
             if group_id is not None:
                 group_record = self.group_store.get(group_id)
             for object_id in object_ids:
-                self.object_store.get(object_id)
+                record = self.object_store.get(object_id)
+                if record.group_id != group_id or (
+                    group_record is not None and object_id not in group_record.members
+                ):
+                    raise GroupBoundObjectError(
+                        f"object {object_id} does not belong to deletion group {group_id}"
+                    )
+            if group_record is not None:
+                for member_id in group_record.members:
+                    if self.object_store.get(member_id).group_id != group_id:
+                        raise DataCorruption("inconsistent group membership before deletion")
 
             if self._durability is not None:
                 self._durability.record(
