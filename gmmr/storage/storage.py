@@ -18,6 +18,22 @@ from ..core.metadata import PageVersion
 from ..core.region import Region
 
 
+def _fsync_directory(path: Path) -> None:
+    """Persist directory-entry changes on POSIX filesystems.
+
+    Fsyncing a newly written file does not make its name durable across a
+    power loss; the containing directory must also be synced after create or
+    rename. Windows does not expose the same directory-fsync contract here.
+    """
+    if os.name != "posix":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def content_checksum(array: np.ndarray) -> str:
     contiguous = np.ascontiguousarray(array)
     return sha256(memoryview(contiguous).cast("B") if contiguous.nbytes else b"").hexdigest()
@@ -500,6 +516,10 @@ class DiskStore:
                 pack.writer.flush()
                 os.fsync(pack.writer.fileno())
             pack.writer.close()
+            if self.durable:
+                # The journal may reference this pack immediately after seal.
+                # Persist the directory entry as well as the payload bytes.
+                _fsync_directory(self.packs_directory)
 
     def release_pack(self, pack):
         with self._pack_lock:
@@ -646,6 +666,7 @@ class DiskStore:
             temporary_path.replace(final_path)
             if self.durable:
                 self._fsync_path(final_path)
+                _fsync_directory(self.pages_directory)
         finally:
             temporary_path.unlink(missing_ok=True)
 
@@ -821,12 +842,16 @@ class DiskStore:
         if not self.durable:
             return
         with self._pack_lock:
+            flushed_pack = False
             for pack in self._packs.values():
                 writer = pack.writer
                 if writer is None or getattr(writer, "closed", True):
                     continue
                 writer.flush()
                 os.fsync(writer.fileno())
+                flushed_pack = True
+            if flushed_pack:
+                _fsync_directory(self.packs_directory)
 
     @staticmethod
     def _extent_info(file_name: str, extent: "PackExtent") -> dict:
@@ -983,6 +1008,10 @@ class DiskStore:
                     if self.durable:
                         os.fsync(replacement.writer.fileno())
                     replacement.writer.close()
+                    if self.durable:
+                        # Recovery must be able to open the replacement name
+                        # before the relocation record makes it authoritative.
+                        _fsync_directory(self.packs_directory)
                     if self.extent_recorder is not None:
                         # From here on the journal may reference the replacement
                         # pack, so it must survive a failure in this block.
