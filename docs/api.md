@@ -184,6 +184,31 @@ never imports an adapter module.
 
 ## Experimental
 
+### Adapter update execution
+
+::: gmmr.adapters.UpdateOperator
+
+::: gmmr.adapters.UpdateExecutionOptions
+
+::: gmmr.adapters.UpdateResult
+
+::: gmmr.adapters.build_update_operator
+
+::: gmmr.adapters.UpdateSpec
+
+::: gmmr.adapters.PageTransition
+
+::: gmmr.adapters.BoundSource
+
+::: gmmr.adapters.ReadRegion
+
+::: gmmr.adapters.PageOutputDecomposition
+
+::: gmmr.adapters.PageTilePlan
+
+::: gmmr.adapters.TileScratch
+
+
 The names below are usable for kernel development and debugging. They may change
 in a minor release; changes are announced in `CHANGELOG.md`.
 
