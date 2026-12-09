@@ -126,7 +126,8 @@ def execute_update(runtime, handle, operator, *, sources=(), options=None,
                     SuccessorHint.for_update(bound, successor_regions))
             if options.protected_window:
                 from .completion import stage_protected_update
-                report = stage_protected_update(tx, admission, kernel, stream=stream)
+                report = stage_protected_update(tx, admission, kernel, stream=stream,
+                                                options=options, successor_hint=hint)
             else:
                 report = stage_update(
                     tx, admission, kernel, stream=stream, schedule=options.schedule,

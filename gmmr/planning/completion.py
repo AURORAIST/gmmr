@@ -4,13 +4,16 @@ Payload limits are managed bytes, not filesystem preallocation. Metadata limits
 count registered identities and declared staging entries, not Python heap bytes.
 The window is one actual allocation from the existing DevicePool.
 """
-from contextlib import nullcontext
+from contextlib import ExitStack, closing, nullcontext
+from dataclasses import dataclass
 
 import numpy as np
 
 from .._internal import host_window
-from ..errors import ResourceBudgetExceeded
+from ..errors import DeviceOutOfMemory, ResourceBudgetExceeded
+from ..device.pinned_staging import PinnedHostStagingPool
 from ..execution.page_output_executor import TileInputs
+from ..execution.page_output_plan import PagePlanSummary
 
 
 class CompletionReservation:
@@ -88,37 +91,66 @@ class CompletionReservation:
 
 
 class ProtectedWindow:
-    """Real, reusable DevicePool extent; never adopted as a resident candidate."""
-    def __init__(self, runtime, size, *, alignment=None):
+    """A real reusable allocation, never transferred to residency."""
+    def __init__(self, runtime, size, *, alignment=None, optional=False):
+        self.runtime = runtime
         self.pool = runtime.device_pool
-        self.buffer = runtime.device_residency.allocate_workspace_buffer(
-            size, owner="protected-execution-window", alignment=alignment)
+        allocate = self.pool.allocate if optional else runtime.device_residency.allocate_workspace_buffer
+        self.buffer = allocate(size, owner="protected-execution-window", alignment=alignment)
         self.lease = None
+        self.hot = []
+        self.staging = []
+        self.optional = self.output_lease = None
         self.unknown_transfer = False
+        self.tile = None
+        self.hits = 0
+        self.adoptable = 0
 
     def fence(self):
         if self.unknown_transfer:
             self.pool._synchronize_device_after_event_error()
             self.unknown_transfer = False
-        if self.lease is not None:
-            self.lease.close(wait=True)
-            if self.pool.has_lease(self.lease.lease_id):
-                self.pool.reap(wait=True)
-            if self.pool.has_lease(self.lease.lease_id):
-                raise RuntimeError("protected window completion is unconfirmed")
-            self.lease = None
+        for name in ("output_lease", "lease"):
+            lease = getattr(self, name)
+            if lease is not None:
+                lease.close(wait=True)
+                if self.pool.has_lease(lease.lease_id):
+                    self.pool.reap(wait=True)
+                if self.pool.has_lease(lease.lease_id):
+                    raise RuntimeError("protected window completion is unconfirmed")
+                setattr(self, name, None)
+        while self.hot:
+            lease = self.hot[-1]
+            lease.close(wait=True)
+            self.runtime.device_residency.reap(wait=True)
+            if self.pool.has_lease(lease._device_lease.lease_id):
+                raise RuntimeError("resident input retirement is unconfirmed")
+            self.hot.pop()
+
+    def _release_tile(self):
+        self.fence()
+        while self.staging:
+            self.staging[-1].close()
+            self.staging.pop()
+        if self.optional is not None:
+            self.optional.close()
+            self.optional = None
+        self.tile = None
 
     def close(self):
-        self.fence()
+        self._release_tile()
         self.buffer.close()
         if self.pool.has_allocation(self.buffer.allocation_id, self.buffer.generation):
             self.pool.reap(wait=True)
         if self.pool.has_allocation(self.buffer.allocation_id, self.buffer.generation):
             raise RuntimeError("protected window still owns an allocation")
 
-    def execute(self, tx, plan, tile, kernel, transition, stream):
-        """Cold, blocking transfers, one stream; kernel contract is unchanged."""
+    def launch(self, tx, plan, tile, kernel, transition, stream, *, transfer=None):
+        if self.tile is not None:
+            raise RuntimeError("protected slot is occupied")
+        self.tile = tile
         cursor = 0
+
         def place(size, alignment):
             nonlocal cursor
             alignment = max(alignment, self.pool.alignment)
@@ -129,14 +161,25 @@ class ProtectedWindow:
                 raise ResourceBudgetExceeded("Tile exceeds protected window")
             return start
 
-        # DeviceBuffer's blocking copies require no active DeviceLease.
-        # Any failed transfer is conservatively fenced before freeing W.
         offsets = []
+        manager = self.runtime.device_residency
+        if transfer is not None:
+            self.lease = self.buffer.lease(owner="protected-tile")
         for page in tile.input_pages:
-            if 4 * page.byte_length > host_window(tx.runtime):
-                raise ResourceBudgetExceeded("protected input exceeds pageable Host window")
             offset = place(page.byte_length, np.dtype(page.dtype).alignment)
             binding = plan.sources[page.source]
+            with self.runtime._metadata_lock:
+                version = binding.handle._resolve_page_version(page.coordinate, binding.snapshot)
+                if version.page_version_id != page.page_version_id:
+                    raise RuntimeError("input PageVersion differs from plan")
+                hot = manager.try_lease_valid(version)
+            if hot is not None:
+                self.hot.append(hot)
+                self.hits += 1
+                offsets.append((offset, hot))
+                continue
+            if 4 * page.byte_length > host_window(tx.runtime):
+                raise ResourceBudgetExceeded("protected input exceeds pageable Host window")
             with binding.handle.lease_page(page.coordinate, snapshot=binding.snapshot,
                                            owner="protected-window-read") as page_lease:
                 if page_lease.page_version_id != page.page_version_id:
@@ -145,17 +188,33 @@ class ProtectedWindow:
                 if (data.nbytes != page.byte_length or data.shape != page.region.shape
                         or data.dtype != np.dtype(page.dtype)):
                     raise RuntimeError("input Page differs from plan")
-                self.unknown_transfer = True
-                self.buffer.write(data, relative_offset=offset)
-                self.unknown_transfer = False
+                if transfer is None:
+                    self.unknown_transfer = True
+                    self.buffer.write(data, relative_offset=offset)
+                    self.unknown_transfer = False
+                else:
+                    staging = transfer.inputs.acquire()
+                    self.staging.append(staging)
+                    staging.write_array(data)
+                    self.lease.retain_until_complete(staging)
+                    self.lease.copy_from_host_async(staging.host_buffer, page.byte_length,
+                                                    transfer.h2d, relative_offset=offset)
             del data
-            offsets.append(offset)
-        out_offset = place(tile.output_bytes, np.dtype(tx.descriptor.dtype).alignment)
+            offsets.append((offset, None))
+        self.out_offset = place(tile.output_bytes, np.dtype(tx.descriptor.dtype).alignment)
         scratch_offset = place(tile.workspace_bytes, 1) if tile.workspace_bytes else None
-        self.lease = self.buffer.lease(owner="protected-tile")
-        views = tuple(self.lease.view(page.dtype, page.region.shape, offset)
-                      for page, offset in zip(tile.input_pages, offsets))
-        output = self.lease.view(tx.descriptor.dtype, tile.output.shape, out_offset)
+        if self.lease is None:
+            self.lease = self.buffer.lease(owner="protected-tile")
+        if tx.runtime.retain_backed_outputs:
+            self.optional = manager.try_optional_output(tile.output_bytes,
+                                                        alignment=np.dtype(tx.descriptor.dtype).alignment)
+            if self.optional is not None:
+                self.output_lease = self.optional.lease(owner="optional-output")
+        out_lease = self.output_lease or self.lease
+        out_offset = 0 if self.output_lease is not None else self.out_offset
+        views = tuple(hot.view() if hot is not None else self.lease.view(page.dtype, page.region.shape, offset)
+                      for page, (offset, hot) in zip(tile.input_pages, offsets))
+        output = out_lease.view(tx.descriptor.dtype, tile.output.shape, out_offset)
         scratch = (None if scratch_offset is None else
                    self.lease.view("uint8", (tile.workspace_bytes,), scratch_offset))
         context = nullcontext()
@@ -166,23 +225,134 @@ class ProtectedWindow:
             if torch.device(stream.device) != device:
                 raise ValueError("protected window stream device mismatch")
             context = torch.cuda.stream(stream)
-        with context, self.lease.use_on(stream):
+        if transfer is not None:
+            self.lease.wait_on(stream)
+        with context, ExitStack() as uses:
+            uses.enter_context(self.lease.use_on(stream))
+            if self.output_lease is not None:
+                uses.enter_context(self.output_lease.use_on(stream))
+            for hot in self.hot:
+                uses.enter_context(hot.use_on(stream))
             if kernel(TileInputs(views, tile), output, scratch, tile, stream, transition) is not None:
                 raise TypeError("Page kernel must write into output and return None")
+        if transfer is not None:
+            self.readback = transfer.outputs.acquire()
+            self.staging.append(self.readback)
+            out_lease.retain_until_complete(self.readback)
+            out_lease.wait_on(transfer.d2h)
+            out_lease.copy_to_host_async(self.readback.host_buffer, tile.output_bytes,
+                                         transfer.d2h, relative_offset=out_offset)
+
+    def finish(self, tx, *, transfer=None):
+        tile = self.tile
         self.fence()
-        self.unknown_transfer = True
-        raw = self.buffer.read(tile.output_bytes, relative_offset=out_offset)
-        self.unknown_transfer = False
-        tx._put_staged_page(tile.coordinate, np.frombuffer(raw, dtype=tx.descriptor.dtype).reshape(tile.output.shape))
+        if transfer is None:
+            self.unknown_transfer = True
+            source = self.optional or self.buffer
+            raw = source.read(tile.output_bytes, relative_offset=0 if self.optional is not None else self.out_offset)
+            self.unknown_transfer = False
+            payload = np.frombuffer(raw, dtype=tx.descriptor.dtype).reshape(tile.output.shape)
+        else:
+            payload = self.readback._numpy_view(tx.descriptor.dtype, tile.output.shape, tile.output_bytes)
+        receipt = tx._put_staged_page(tile.coordinate, payload)
+        del payload
+        if self.optional is not None and tx._retain_backed_output(tile.coordinate, self.optional, receipt):
+            self.optional = None
+            self.adoptable += 1
+        self._release_tile()
+
+    def execute(self, tx, plan, tile, kernel, transition, stream):
+        self.launch(tx, plan, tile, kernel, transition, stream)
+        self.finish(tx)
 
 
-def stage_protected_update(tx, admission, kernel, *, stream=None):
-    """First bounded single-slot implementation, only fixed full-Page writes.
+class _ProtectedPlanning:
+    """Local budget carved from already reserved Runtime metadata entries."""
+    def __init__(self, tile_entries, credits):
+        self.tile_entries = tile_entries
+        self.credits = credits
+        self.used = 0
 
-    Reserves real storage entitlement and registered metadata before launch.
-    Tile planning entries are also reserved; Host transfer scratch is checked,
-    not physically reserved.
-    """
+    def reserve(self, count):
+        if self.used + count > self.credits:
+            return False
+        self.used += count
+        return True
+
+    def release(self, count):
+        if not 0 <= count <= self.used:
+            raise RuntimeError("protected planning reservation mismatch")
+        self.used -= count
+
+
+class _ProtectedExecution:
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.windows = []
+        self.inputs = self.outputs = None
+        self.h2d = self.d2h = None
+        self.extra_entries = 0
+
+    def close(self):
+        while self.windows:
+            self.windows[-1].close()
+            self.windows.pop()
+        self.close_staging()
+        if self.extra_entries:
+            self.runtime._release_planning_entries(self.extra_entries)
+            self.extra_entries = 0
+
+    def close_staging(self):
+        for name in ("inputs", "outputs"):
+            pool = getattr(self, name)
+            if pool is not None:
+                pool.close()
+                setattr(self, name, None)
+
+    def open_staging(self, max_input, max_inputs, max_output, stream):
+        runtime = self.runtime
+        cuda = runtime.device_pool.device.startswith("cuda")
+        size = 2 * (max_input * max_inputs + max_output)
+        if cuda:
+            if size > runtime.budget.pinned_bytes:
+                return False
+            import torch
+            device = torch.device(runtime.device_pool.device)
+            if stream is not None and torch.device(stream.device) != device:
+                raise ValueError("protected window stream device mismatch")
+            self.h2d = torch.cuda.Stream(device=device)
+            self.d2h = torch.cuda.Stream(device=device)
+        elif stream is not None:
+            raise ValueError("CPU protected pipeline does not accept a stream")
+        elif size + 4 * max(max_input, max_output) > host_window(runtime):
+            return False
+        try:
+            if max_inputs:
+                self.inputs = PinnedHostStagingPool(max_input, slots=2 * max_inputs, pin_memory=cuda,
+                                                    device=runtime.device_pool.device)
+            self.outputs = PinnedHostStagingPool(max_output, slots=2, pin_memory=cuda,
+                                                 device=runtime.device_pool.device)
+        except (RuntimeError, MemoryError):
+            self.close_staging()
+            return False
+        return True
+
+
+@dataclass(frozen=True)
+class ProtectedExecutionReport(PagePlanSummary):
+    depth: int
+    schedule: str
+    resident_hits: int
+    retained_outputs: int
+    fallback_reason: str | None = None
+
+
+def stage_protected_update(tx, admission, kernel, *, stream=None, options=None, successor_hint=None):
+    """Reserve required W first; add optional slot and scheduling only before launch."""
+    from ..adapters.update import UpdateExecutionOptions
+    from .update_scheduler import iter_update_candidates
+
+    options = UpdateExecutionOptions(protected_window=True) if options is None else options
     runtime = tx.runtime
     spec = admission.bound.geometry.spec
     if (spec.target != tx.base_descriptor or spec.sparse or spec.fill_new
@@ -194,31 +364,90 @@ def stage_protected_update(tx, admission, kernel, *, stream=None):
         try:
             summary = admission.preflight()
             if not summary.tile_count:
-                return summary
-            # All page sizes and offsets are validated before any kernel starts.
-            # Input reads are blocking, at most one materialized Page at a time.
-            tile_entries = 0
+                return ProtectedExecutionReport(0, 0, 0, 0, 0, 0, options.schedule, 0, 0)
+            tile_entries = per_plan = max_inputs = max_input = 0
             alignment = max(runtime.device_pool.alignment, np.dtype(spec.target.dtype).alignment)
-            for tile in admission.iter_tiles():
-                tile_entries = max(tile_entries, len(tile.reads) + 2 * len(tile.input_pages) + len(tile.fragments))
+            for transition, plan in admission.iter_page_plans():
+                tile = plan.tile(transition.coordinate)
+                entries = len(tile.reads) + 2 * len(tile.input_pages) + len(tile.fragments)
+                tile_entries = max(tile_entries, entries)
+                per_plan = max(per_plan, 1 + entries + len(transition.writes) + len(transition.preserve)
+                               + len(transition.initialize) + len(transition.source_fragments))
+                max_inputs = max(max_inputs, len(tile.input_pages))
                 for page in tile.input_pages:
+                    max_input = max(max_input, page.byte_length)
                     alignment = max(alignment, np.dtype(page.dtype).alignment)
                     if 4 * page.byte_length > host_window(runtime):
                         raise ResourceBudgetExceeded("protected input exceeds pageable Host window")
             coordinates = (tuple(a // p for a, p in zip(region.starts, spec.target.page_shape))
                            for region in spec.writes)
-            tx.reserve_update_pages(coordinates, _tile_entries=tile_entries)
-            owner = ProtectedWindow(runtime, summary.minimum_pool_bytes, alignment=alignment)
+            tx.reserve_update_pages(coordinates, _tile_entries=per_plan)
+            tx._successor_hint = successor_hint if successor_hint is not None and successor_hint.matches(tx, spec.target) else None
+            owner = _ProtectedExecution(runtime)
             tx._device_tile_cleanup = owner
+            schedule = options.schedule
+            fallback = []
+            depth = 1
+            ready = min(options.ready_window, summary.tile_count)
+            # Account for queued, selected, speculative and in-flight plans.
+            credits = 2 * ready + 32
+            planning_extra = (ready + 3) * per_plan + credits if schedule != "fifo" else 0
+            if planning_extra and not runtime._try_reserve_planning_entries(planning_extra):
+                schedule = "fifo"
+                planning_extra = 0
+                fallback.append("scheduler metadata")
+            owner.extra_entries += planning_extra
             try:
-                for transition, plan in admission.iter_page_plans():
-                    tile = plan.tile(transition.coordinate, _metadata_allowance=tx._completion.tile_entries)
-                    owner.execute(tx, plan, tile, kernel, transition, stream)
+                owner.windows.append(ProtectedWindow(runtime, summary.minimum_pool_bytes, alignment=alignment))
+                if options.pipeline_depth == 2 and summary.tile_count > 1:
+                    if runtime._try_reserve_planning_entries(per_plan):
+                        owner.extra_entries += per_plan
+                        try:
+                            owner.windows.append(ProtectedWindow(runtime, summary.minimum_pool_bytes,
+                                                                 alignment=alignment, optional=True))
+                        except DeviceOutOfMemory:
+                            fallback.append("second slot allocation")
+                        else:
+                            if owner.open_staging(max_input, max_inputs, summary.max_output_bytes, stream):
+                                depth = 2
+                            else:
+                                owner.windows[-1].close()
+                                owner.windows.pop()
+                                fallback.append("Host staging budget/allocation")
+                    else:
+                        fallback.append("second slot metadata")
+                planning = _ProtectedPlanning(tile_entries, credits if planning_extra else 0)
+                pending = []
+                count = 0
+                with closing(iter_update_candidates(admission, schedule=schedule, ready_window=ready,
+                                                     protected=planning)) as candidates:
+                    for candidate in candidates:
+                        window = owner.windows[count % depth]
+                        if window.tile is not None:
+                            assert pending.pop(0) is window
+                            window.finish(tx, transfer=owner if depth == 2 else None)
+                        window.launch(tx, candidate.plan, candidate.physical, kernel, candidate.transition,
+                                      stream, transfer=owner if depth == 2 else None)
+                        count += 1
+                        if depth == 1:
+                            window.finish(tx)
+                        else:
+                            pending.append(window)
+                    for window in pending:
+                        window.finish(tx, transfer=owner)
+                if planning.used:
+                    raise RuntimeError("protected planner leaked local credits")
+                tx._completion.validate_coverage(tx)
+                report = ProtectedExecutionReport(count, summary.max_input_bytes, summary.max_output_bytes,
+                                                   summary.max_workspace_bytes, summary.minimum_pool_bytes, depth, schedule,
+                                                   sum(w.hits for w in owner.windows),
+                                                   sum(w.adoptable for w in owner.windows),
+                                                   "; ".join(fallback) or None)
             finally:
+                # Cleanup owns all active DMA/leases until it succeeds.
                 owner.close()
                 tx._device_tile_cleanup = None
-            tx._completion.validate_coverage(tx)
-            return summary
+            return report
         except BaseException:
             tx._device_candidate_failed = True
             raise

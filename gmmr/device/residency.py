@@ -851,6 +851,38 @@ class PageResidencyManager:
 
     ensure_resident = prefetch
 
+    def try_lease_valid(self, page_version: PageVersion, *, owner="protected-input"):
+        """Acquire an exact ready resident version, never upload or evict on a miss."""
+        with self.runtime._metadata_lock, self._lock:
+            self._ensure_open()
+            if self.runtime.page_version_store.get(page_version.page_version_id) != page_version:
+                raise DataCorruption("PageVersion metadata changed")
+            record = self._records.get(page_version.page_version_id)
+            if record is None or record.state != "VALID" or record.buffer.closed:
+                return None
+            page_lease = self.runtime._lease_page_version(page_version, owner=owner)
+            try:
+                device_lease = record.buffer.lease(owner=owner)
+            except BaseException:
+                page_lease.close()
+                raise
+            record.active_leases += 1
+            self._cache_hit_count += 1
+            self._lru.move_to_end(page_version.page_version_id)
+            return PageDeviceLease(self, record, page_lease, device_lease)
+
+    def try_optional_output(self, size, *, alignment):
+        """Allocate O only from actual free space, with no eviction of hot Pages."""
+        with self._lock:
+            self._ensure_open()
+            retained = sum(r.buffer.byte_length for r in self._backed_candidates.values())
+            if self._resident_bytes + retained + size > self.capacity_bytes:
+                return None
+            try:
+                return self.pool.allocate(size, owner="optional-output", alignment=alignment)
+            except DeviceOutOfMemory:
+                return None
+
     def lease_page(self, page_version: PageVersion, *, owner: str = "device-kernel") -> PageDeviceLease:
         """Acquire a logical + physical lease for an already/potentially resident Page."""
         # The Runtime metadata lock orders this operation with Snapshot roots,

@@ -257,7 +257,169 @@ def test_protected_window_real_cuda_stream_and_rollback():
             np.testing.assert_array_equal(h.read(), DATA)
             result = rt.execute_update(h, operator(rt, []), options=options, stream=stream)
             assert result.commit.committed and not result.commit.cleanup_errors
-            assert rt.device_pool.stats().allocated_bytes == 0
+            assert rt.device_pool.stats().allocated_bytes == DATA.nbytes
+            assert result.execution.retained_outputs == len(COORDS)
             assert rt._planning_metadata_entries == rt.disk_store.reserved_payload_bytes == 0
             np.testing.assert_array_equal(h.read(snapshot=old), DATA)
             np.testing.assert_array_equal(h.read(), DATA + 3)
+
+
+@pytest.mark.parametrize("schedule", ["vabp", "ve-vabp"])
+def test_protected_scheduler_consumes_resident_versions(schedule):
+    with runtime() as rt:
+        h = rt.create_matrix(DESC, DATA)
+        h.prefetch_device_page(COORDS[-1] if schedule == "ve-vabp" else COORDS[1])
+        expected = COORDS[-1] if schedule == "ve-vabp" else COORDS[1]
+        calls = []
+        result = rt.execute_update(h, operator(rt, calls), options=UpdateExecutionOptions(
+            protected_window=True, schedule=schedule, ready_window=2))
+        assert calls[0] == expected
+        assert len(set(calls)) == len(COORDS)
+        assert result.execution.schedule == schedule
+        assert result.execution.resident_hits == 1
+        np.testing.assert_array_equal(h.read(), DATA + 3)
+        assert rt._planning_metadata_entries == 0
+
+
+def test_protected_cot_retains_only_independent_optional_outputs():
+    with runtime() as rt:
+        rt.retain_backed_outputs = True
+        h = rt.create_matrix(DESC, DATA)
+        result = rt.execute_update(h, operator(rt, []), options=UpdateExecutionOptions(protected_window=True))
+        assert result.execution.retained_outputs == len(COORDS)
+        assert result.commit.committed and not result.commit.cleanup_errors
+        assert rt.device_pool.stats().allocated_bytes == DATA.nbytes
+        assert rt.device_residency.stats().adopted_candidate_bytes == DATA.nbytes
+        with h.snapshot() as old:
+            for q in COORDS:
+                with h.lease_device_page(q, snapshot=old) as lease:
+                    assert lease.view().shape == DESC.page_valid_region(q).shape
+            result = rt.execute_update(h, operator(rt, []), options=UpdateExecutionOptions(protected_window=True))
+            assert result.execution.resident_hits == len(COORDS)
+            np.testing.assert_array_equal(h.read(snapshot=old), DATA + 3)
+        np.testing.assert_array_equal(h.read(), DATA + 6)
+        assert rt._planning_metadata_entries == 0
+
+
+def test_optional_output_falls_back_without_stealing_w():
+    with runtime(device_bytes=40) as rt:
+        rt.retain_backed_outputs = True
+        h = rt.create_matrix(DESC, DATA)
+        result = rt.execute_update(h, operator(rt, []), options=UpdateExecutionOptions(protected_window=True))
+        assert result.execution.retained_outputs == 0
+        assert rt.device_pool.stats().allocated_bytes == 0
+        np.testing.assert_array_equal(h.read(), DATA + 3)
+
+
+def test_two_actual_slots_reuse_allocations_and_rollback():
+    with runtime() as rt:
+        h = rt.create_matrix(DESC, DATA)
+        opts = UpdateExecutionOptions(protected_window=True, pipeline_depth=2, schedule="ve-vabp")
+        before = rt.device_pool.stats().total_allocations
+        result = rt.execute_update(h, operator(rt, []), options=opts)
+        assert result.execution.depth == 2
+        assert rt.device_pool.stats().total_allocations - before == 2
+        assert rt.device_pool.stats().allocated_bytes == 0
+        np.testing.assert_array_equal(h.read(), DATA + 3)
+        with pytest.raises(RuntimeError, match="injected protected tile failure"):
+            rt.execute_update(h, operator(rt, [], 2), options=opts)
+        np.testing.assert_array_equal(h.read(), DATA + 3)
+        assert rt.device_pool.stats().allocated_bytes == 0
+        assert rt._planning_metadata_entries == rt.disk_store.reserved_payload_bytes == 0
+        assert rt.pending_update_cleanup_count == 0
+
+
+def test_optional_second_slot_falls_back_before_launch():
+    with runtime(device_bytes=40) as rt:
+        h = rt.create_matrix(DESC, DATA)
+        calls = []
+        result = rt.execute_update(h, operator(rt, calls), options=UpdateExecutionOptions(
+            protected_window=True, pipeline_depth=2))
+        assert result.execution.depth == 1
+        assert "second slot allocation" in result.execution.fallback_reason
+        assert calls == list(COORDS)
+        assert rt.device_pool.stats().allocated_bytes == 0
+        np.testing.assert_array_equal(h.read(), DATA + 3)
+
+
+def test_optional_scheduler_metadata_falls_back_to_fifo():
+    with runtime(cached_metadata_entries=85) as rt:
+        h = rt.create_matrix(DESC, DATA)
+        result = rt.execute_update(h, operator(rt, []), options=UpdateExecutionOptions(
+            protected_window=True, schedule="ve-vabp", ready_window=8))
+        assert result.execution.schedule == "fifo"
+        assert "scheduler metadata" in result.execution.fallback_reason
+        assert rt._planning_metadata_entries == 0
+        np.testing.assert_array_equal(h.read(), DATA + 3)
+
+
+def test_optional_host_staging_failure_falls_back_before_launch(monkeypatch):
+    import gmmr.planning.completion as completion
+
+    def fail(*args, **kwargs):
+        raise MemoryError("injected Host allocation failure")
+
+    monkeypatch.setattr(completion, "PinnedHostStagingPool", fail)
+    with runtime() as rt:
+        h = rt.create_matrix(DESC, DATA)
+        calls = []
+        result = rt.execute_update(h, operator(rt, calls), options=UpdateExecutionOptions(
+            protected_window=True, pipeline_depth=2))
+        assert result.execution.depth == 1
+        assert "Host staging" in result.execution.fallback_reason
+        assert calls == list(COORDS)
+        assert rt.device_pool.stats().allocated_bytes == 0
+        assert rt._planning_metadata_entries == 0
+        np.testing.assert_array_equal(h.read(), DATA + 3)
+
+
+def test_two_slot_cuda_streams_and_cot():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires a real CUDA GPU")
+    budget = ResourceBudget(device_bytes=1 << 20, host_payload_bytes=1 << 20,
+                            pinned_bytes=1 << 16, storage_bytes=1 << 20,
+                            cached_metadata_entries=1024)
+    with Runtime.open(device="cuda:0", budget=budget) as rt:
+        rt.retain_backed_outputs = True
+        h = rt.create_matrix(DESC, DATA)
+        stream = torch.cuda.Stream(device=0)
+        opts = UpdateExecutionOptions(protected_window=True, pipeline_depth=2, schedule="ve-vabp")
+        with h.snapshot() as old:
+            with pytest.raises(RuntimeError, match="injected protected tile failure"):
+                rt.execute_update(h, operator(rt, [], 2), options=opts, stream=stream)
+            assert rt.device_pool.stats().allocated_bytes == 0
+            assert rt._planning_metadata_entries == rt.disk_store.reserved_payload_bytes == 0
+            result = rt.execute_update(h, operator(rt, []), options=opts, stream=stream)
+            assert result.execution.depth == 2
+            assert result.execution.retained_outputs == len(COORDS)
+            assert result.commit.committed and not result.commit.cleanup_errors
+            assert rt.device_pool.stats().allocated_bytes == DATA.nbytes
+            np.testing.assert_array_equal(h.read(snapshot=old), DATA)
+            np.testing.assert_array_equal(h.read(), DATA + 3)
+
+
+def test_optional_planning_credits_retained_until_safe_window_retirement(monkeypatch):
+    from gmmr.planning.completion import _ProtectedExecution
+
+    with runtime() as rt:
+        owner = _ProtectedExecution(rt)
+        assert rt._try_reserve_planning_entries(16)
+        owner.extra_entries = 16
+        slot = ProtectedWindow(rt, 128)
+        owner.windows.append(slot)
+        slot.unknown_transfer = True
+        original = rt.device_pool._synchronize_device_after_event_error
+
+        def fail():
+            raise RuntimeError("fence uncertain")
+
+        monkeypatch.setattr(rt.device_pool, "_synchronize_device_after_event_error", fail)
+        with pytest.raises(RuntimeError, match="fence uncertain"):
+            owner.close()
+        assert rt._planning_metadata_entries == 16
+        assert rt.device_pool.stats().allocated_bytes == 128
+        monkeypatch.setattr(rt.device_pool, "_synchronize_device_after_event_error", original)
+        owner.close()
+        owner.close()
+        assert rt._planning_metadata_entries == rt.device_pool.stats().allocated_bytes == 0

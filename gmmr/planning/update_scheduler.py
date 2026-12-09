@@ -23,22 +23,28 @@ class UpdateCandidate:
 
 
 class _UpdateCandidatePlan:
-    def __init__(self, admission):
+    def __init__(self, admission, protected=None):
         self.admission = admission
+        self.protected = protected
         self.geometry = admission.bound.geometry
         self.sparse_index = self.geometry.sparse_index()
 
     def tile(self, coordinate):
         transition = self.geometry.transition_at(coordinate, sparse_index=self.sparse_index)
         plan = self.admission.page_plan(transition)
-        return UpdateCandidate(transition, plan, plan.tile(coordinate))
+        return UpdateCandidate(transition, plan, self._physical(plan, coordinate))
+
+    def _physical(self, plan, coordinate):
+        if self.protected is None:
+            return plan.tile(coordinate)
+        return plan.tile(coordinate, _metadata_allowance=self.protected.tile_entries)
 
     def iter_tiles(self):
         for coordinate in self.admission.candidate_coordinates():
             transition = self.geometry.transition_at(coordinate, sparse_index=self.sparse_index)
             if transition.kind in ("MERGE", "PRODUCE"):
                 plan = self.admission.page_plan(transition)
-                yield UpdateCandidate(transition, plan, plan.tile(coordinate))
+                yield UpdateCandidate(transition, plan, self._physical(plan, coordinate))
 
 
 def _ownership(admission, enabled):
@@ -58,17 +64,17 @@ def _ownership(admission, enabled):
 
 
 def iter_vabp_candidates(admission, *, ready_window=8, drain=None, scratch_layout=None,
-                         lease_plans=False):
+                         lease_plans=False, protected=None):
     """Choose one candidate per completed serial dispatch, with bounded scans.
 
     No residency discovery outside the canonical window except when the
     entire ready window is blocked. Caller must complete or abort each Tile
     before resuming. Device allocation remains authoritative.
     """
-    plan = _UpdateCandidatePlan(admission)
+    plan = _UpdateCandidatePlan(admission, protected)
     cursor = DeferredReadyWindow(plan, plan.iter_tiles(), window=ready_window,
-                                 reserve=admission.runtime._try_reserve_planning_entries,
-                                 release=admission.runtime._release_planning_entries,
+                                 reserve=(admission.runtime._try_reserve_planning_entries if protected is None else protected.reserve),
+                                 release=(admission.runtime._release_planning_entries if protected is None else protected.release),
                                  **_ownership(admission, lease_plans))
     manager = admission.runtime.device_residency
 
@@ -77,7 +83,7 @@ def iter_vabp_candidates(admission, *, ready_window=8, drain=None, scratch_layou
         observation = observe_resources(manager)
         eligible = []
         for i, candidate in enumerate(candidates):
-            reason = observation.obstruction(candidate.physical, admission.output.dtype, scratch_layout)
+            reason = None if protected is not None else observation.obstruction(candidate.physical, admission.output.dtype, scratch_layout)
             if reason is None:
                 eligible.append((i, candidate))
         if not eligible:
@@ -85,7 +91,7 @@ def iter_vabp_candidates(admission, *, ready_window=8, drain=None, scratch_layou
 
         def missing(item):
             return sum(page.byte_length for page in item[1].physical.input_pages
-                       if page.page_version_id not in observation.available_versions)
+                       if page.page_version_id not in (observation.available_versions if protected is None else observation.valid_versions))
 
         chosen, _ = choose_ready(eligible, cost=missing, tie_break=lambda item: item[0])
         return chosen[1].coordinate
@@ -110,29 +116,29 @@ def iter_vabp_candidates(admission, *, ready_window=8, drain=None, scratch_layou
 
 
 @contextmanager
-def _reserved_ledger(runtime):
+def _reserved_ledger(runtime, protected=None):
     entries = set()
     try:
         yield entries
     finally:
-        runtime._release_planning_entries(len(entries))
+        (runtime._release_planning_entries if protected is None else protected.release)(len(entries))
         entries.clear()
 
 
 def iter_evolution_candidates(admission, *, ready_window=8, discovery_limit=16,
                               ledger_limit=256, anchor_period=8, drain=None, scratch_layout=None,
-                              lease_plans=False):
-    with _reserved_ledger(admission.runtime) as early:
+                              lease_plans=False, protected=None):
+    with _reserved_ledger(admission.runtime, protected) as early:
         yield from _iter_evolution_candidates(
             admission, early, ready_window=ready_window,
             discovery_limit=discovery_limit, ledger_limit=ledger_limit,
             anchor_period=anchor_period, drain=drain, scratch_layout=scratch_layout,
-            lease_plans=lease_plans,
+            lease_plans=lease_plans, protected=protected,
         )
 
 
 def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limit,
-                               ledger_limit, anchor_period, drain, scratch_layout, lease_plans):
+                               ledger_limit, anchor_period, drain, scratch_layout, lease_plans, protected=None):
     """Discover resident consumers beyond the declaration-order window.
 
     Only independent changed Pages are eligible. The bounded early-dispatch
@@ -147,12 +153,14 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
             raise ValueError(f"{name} must be a positive integer")
     if ready_window == 1:
         yield from iter_vabp_candidates(admission, ready_window=1, drain=drain,
-                                        scratch_layout=scratch_layout, lease_plans=lease_plans)
+                                        scratch_layout=scratch_layout, lease_plans=lease_plans, protected=protected)
         return
 
-    plan = _UpdateCandidatePlan(admission)
+    plan = _UpdateCandidatePlan(admission, protected)
     manager = admission.runtime.device_residency
     runtime = admission.runtime
+    reserve = runtime._try_reserve_planning_entries if protected is None else protected.reserve
+    release = runtime._release_planning_entries if protected is None else protected.release
     legal = admission.coordinate_set
     frontier = None
     rotation = 0
@@ -166,7 +174,7 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
         discovery_versions = ()
         discovery_members = frozenset()
         if discovery_charge:
-            runtime._release_planning_entries(discovery_charge)
+            release(discovery_charge)
             discovery_charge = 0
 
     def refresh_discovery(members):
@@ -176,7 +184,7 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
         clear_discovery()
         # Retained membership and sorted index each contain R identities.
         charge = 2 * len(members)
-        if not runtime._try_reserve_planning_entries(charge):
+        if not reserve(charge):
             return ()
         discovery_charge = charge
         try:
@@ -194,7 +202,7 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
             frontier = q
             if q in early:
                 early.remove(q)
-                runtime._release_planning_entries(1)
+                release(1)
                 continue
             transition = plan.geometry.transition_at(q, sparse_index=plan.sparse_index)
             if transition.kind in ("MERGE", "PRODUCE"):
@@ -203,15 +211,15 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
     # One slot is reserved for discovery. The retained canonical candidates
     # and a single resident candidate fit within ready_window.
     cursor = DeferredReadyWindow(plan, canonical(), window=ready_window - 1,
-                                 reserve=runtime._try_reserve_planning_entries,
-                                 release=runtime._release_planning_entries,
+                                 reserve=reserve,
+                                 release=release,
                                  **_ownership(admission, lease_plans))
 
     def score(candidate, observation):
-        if observation.obstruction(candidate.physical, admission.output.dtype, scratch_layout) is not None:
+        if protected is None and observation.obstruction(candidate.physical, admission.output.dtype, scratch_layout) is not None:
             return None
         return sum(p.byte_length for p in candidate.physical.input_pages
-                   if p.page_version_id not in observation.available_versions)
+                   if p.page_version_id not in (observation.available_versions if protected is None else observation.valid_versions))
 
     def select(candidates):
         manager.reap(wait=False)
@@ -295,17 +303,17 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
                 rotation += i + 1 if count else 0
             candidate = None
             if (hint_coordinate is not None and (best is None or hint_cost < best[0])
-                    and runtime._try_reserve_planning_entries(1)):
+                    and reserve(1)):
                 try:
                     early.add(hint_coordinate)
                     candidate = cursor.retain(plan.tile(hint_coordinate))
                 except ResourceBudgetExceeded:
                     early.discard(hint_coordinate)
-                    runtime._release_planning_entries(1)
+                    release(1)
                     clear_discovery()
                 except BaseException:
                     early.discard(hint_coordinate)
-                    runtime._release_planning_entries(1)
+                    release(1)
                     raise
             if candidate is None and best is not None:
                 candidate = cursor.pop_selected(cursor.ready[best[1]].coordinate)
@@ -336,7 +344,7 @@ def _iter_evolution_candidates(admission, early, *, ready_window, discovery_limi
 
 
 def iter_update_candidates(admission, *, schedule="fifo", ready_window=8,
-                           drain=None, scratch_layout=None, lease_plans=False):
+                           drain=None, scratch_layout=None, lease_plans=False, protected=None):
     """Common logical dispatch stream for both device execution depths.
 
     FIFO preserves canonical order. VABP and VE-VABP share the same
@@ -344,7 +352,7 @@ def iter_update_candidates(admission, *, schedule="fifo", ready_window=8,
     """
     if schedule == "fifo":
         ownership = _ownership(admission, lease_plans)
-        for candidate in _UpdateCandidatePlan(admission).iter_tiles():
+        for candidate in _UpdateCandidatePlan(admission, protected).iter_tiles():
             if not lease_plans:
                 yield candidate
                 continue
@@ -362,12 +370,12 @@ def iter_update_candidates(admission, *, schedule="fifo", ready_window=8,
     elif schedule == "vabp":
         yield from iter_vabp_candidates(
             admission, ready_window=ready_window, drain=drain,
-            scratch_layout=scratch_layout, lease_plans=lease_plans,
+            scratch_layout=scratch_layout, lease_plans=lease_plans, protected=protected,
         )
     elif schedule == "ve-vabp":
         yield from iter_evolution_candidates(
             admission, ready_window=ready_window, drain=drain,
-            scratch_layout=scratch_layout, lease_plans=lease_plans,
+            scratch_layout=scratch_layout, lease_plans=lease_plans, protected=protected,
         )
     else:
         raise ValueError("invalid update schedule")
