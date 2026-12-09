@@ -735,16 +735,27 @@ class DiskStore:
             self._check_payload_growth_locked(int(array.nbytes))
             final_path = self.pages_directory / self._filename(page_version.page_version_id)
             temporary_path = final_path.with_suffix(".tmp")
+            replaced = False
             try:
-                array.tofile(temporary_path)
-                if self.durable:
-                    self._fsync_path(temporary_path)
-                temporary_path.replace(final_path)
-                if self.durable:
-                    self._fsync_path(final_path)
-                    _fsync_directory(self.pages_directory)
-            finally:
-                temporary_path.unlink(missing_ok=True)
+                try:
+                    array.tofile(temporary_path)
+                    if self.durable:
+                        self._fsync_path(temporary_path)
+                    temporary_path.replace(final_path)
+                    replaced = True
+                    if self.durable:
+                        self._fsync_path(final_path)
+                        _fsync_directory(self.pages_directory)
+                finally:
+                    temporary_path.unlink(missing_ok=True)
+            except BaseException:
+                # A surviving temporary or unpublished final file is not
+                # included in used_bytes. Do not admit further allocations.
+                if replaced or temporary_path.exists() or (
+                        final_path.exists()
+                        and self._paths.get(page_version.page_version_id) != final_path):
+                    self._capacity_uncertain = True
+                raise
 
             replica = Replica(
                 replica_id=f"disk-replica-{uuid4().hex}",
@@ -754,8 +765,12 @@ class DiskStore:
                 byte_offset=0,
                 byte_length=int(array.nbytes),
             )
-            self.catalog.add(replica)
-            self._paths[page_version.page_version_id] = final_path
+            try:
+                self.catalog.add(replica)
+                self._paths[page_version.page_version_id] = final_path
+            except BaseException:
+                self._capacity_uncertain = True
+                raise
             return replica
 
     def read_page(self, page_version: PageVersion, *, verification=None) -> np.ndarray:
@@ -1098,9 +1113,15 @@ class DiskStore:
                             for page_version_id, extent in new_extents.items()
                         ])
                 except BaseException:
-                    replacement.writer.close()
-                    if not journaled:
-                        destination.unlink(missing_ok=True)
+                    try:
+                        replacement.writer.close()
+                        if not journaled:
+                            destination.unlink(missing_ok=True)
+                        else:
+                            self._capacity_uncertain = True
+                    except BaseException:
+                        self._capacity_uncertain = True
+                        raise
                     raise
 
                 replacement.size = offset
@@ -1138,22 +1159,24 @@ class DiskStore:
             return self._pack_bytes + sum(path.stat().st_size for path in self._paths.values() if path.exists())
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        for pack in self._packs.values():
-            pack.readable = False
-            pack.close_reader()
-            pack.writer.close()
-        self._reader_order.clear()
-        if self._temporary_directory is not None:
-            self._temporary_directory.cleanup()
-        self._paths.clear()
-        self._extents.clear()
-        self._packs.clear()
-        self._pack_bytes = 0
-        self._payload_reservations.clear()
-        self._reserved_payload_bytes = 0
+        with self._pack_lock:
+            if self._closed:
+                return
+            self._closed = True
+            for pack in self._packs.values():
+                pack.readable = False
+                pack.close_reader()
+                pack.writer.close()
+            self._reader_order.clear()
+            if self._temporary_directory is not None:
+                self._temporary_directory.cleanup()
+            self._paths.clear()
+            self._extents.clear()
+            self._packs.clear()
+            self._pack_bytes = 0
+            self._payload_reservations.clear()
+            self._reserved_payload_bytes = 0
+
 
 
 class PageCache:
