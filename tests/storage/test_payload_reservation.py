@@ -185,3 +185,23 @@ def test_unknown_truncation_blocks_further_allocations(store):
         store.append_to_pack(other, payload(1))
     # The true disk size is now unknown to the logical ledger.
     # Do not claim a normal capacity invariant until recovery/reconciliation.
+
+
+def test_compaction_cannot_steal_reserved_bytes(store):
+    old = store.new_pack()
+    extent = store.append_to_pack(old, payload(64))
+    store.append_to_pack(old, payload(64))
+    store.seal_pack(old)
+    page = PageVersion("live", PageKey("object", "segment", (0,)),
+                       0, Region.full((64,)), "uint8", extent.checksum)
+    store.adopt_extent(page, extent)
+    store.release_pack(old)
+    pending = store.new_pack()
+    ticket = store.reserve_payload(pending, "b", 256)
+    counts(store, 128, 256)
+    assert store.compact(min_dead_ratio=0.1, min_dead_bytes=1) == (0, 0, 1)
+    counts(store, 128, 256)
+    assert store.release_payload(ticket) == 256
+    assert store.compact(min_dead_ratio=0.1, min_dead_bytes=1) == (1, 64, 0)
+    counts(store, 64, 0)
+    np.testing.assert_array_equal(store.read_page(page), payload(64))
