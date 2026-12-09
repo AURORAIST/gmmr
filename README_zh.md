@@ -1,226 +1,145 @@
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/MemT-1.0.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/MemT-1.0.png">
-    <img src="assets/MemT-1.0.png" alt="MemT-1.0 — 迈向原生记忆演进" width="100%">
-  </picture>
+# 面向有状态 LLM 会话的记忆管理器
 
-  <p align="center">
-    <a href="https://huggingface.co/collections/MemTensor/memt-1"><img src="https://img.shields.io/static/v1?label=HuggingFace&message=Models&color=yellow" alt="HuggingFace"></a>
-    <a href="https://modelscope.cn/models/MemTensor/MemT-1.0-Pro"><img src="https://img.shields.io/static/v1?label=ModelScope&message=Models&color=blue" alt="ModelScope"></a>
-    <a href="https://arxiv.org/abs/2610.26825">
-      <img src="assets/badges/tech-report.svg" alt="Tech Report: PDF" width="140" height="20">
-    </a>
-  </p>
+**固定显存预算下，长会话服务的容量弹性。**
 
-  <p align="center">
-    <a href="README.md">English</a> | <strong>中文</strong>
-  </p>
-</div>
+本仓库包含我们构建在 SGLang 服务引擎与存储之间的**会话记忆管理层**：它决定会话状态放在哪里、何时写回、如何恢复，以及无法恢复时对客户端承诺什么。它把显存从“上下文长度的约束”变成“常驻会话数的约束”。
 
-> 🚀🚀 **我们很高兴宣布 MemT-1.0-Pro [MemT × NVIDIA] 正式发布！**
+记忆表示本身（有界的潜在会话状态，外加可选的 native KV）继承自 MemT-1.0。本项目不重新定义、也不重新训练记忆模型，而是让这份状态变得**可调度、可持久、可安全共享**。见[归属](#归属)。
 
-<a id="overview"></a>
-## 💡 概述
+## 要解决的问题
 
-**MemT-1.0 是新一代记忆基础模型，能够将持久、动态演化的记忆作为模型计算过程的内在组成部分。**
+服务系统管理的是请求，应用管理的是对话，中间这层是空的，于是出现三个错配：
 
-MemT-1.0 将动态 Local Memory 与可训练的 Hyper Memory 相结合，使模型无需在推理时访问原始上下文，也能保留并利用历史信息。其持久状态的大小保持恒定；当历史长度达到 128K 时，与保存完整上下文的 KV Cache 相比，存储开销可减少约 **66 倍**。
+- **单位错配**：前缀缓存和 KV 缓存假设状态不可变、可丢弃、按 token 寻址；会话状态可变、有归属，丢失它是正确性失败，不是慢路径。
+- **成本错配**：native KV 随上下文线性增长，换出、迁移与恢复的成本恰好在容量压力最大时最高。
+- **层次空缺**：应用侧记忆框架没有容量、SLO、持久性契约；服务引擎又没有“会话”这个资源概念，交接无人负责。
 
-本项目主要包含三项贡献：
+## 本项目的贡献
 
-- **记忆架构。** 提出 MemT-1.0，以改进记忆的存储与利用方式；同时提出 Mixture-of-Storage （MoS）机制，以扩展记忆容量。
-- **训练与评测。** 构建骨干模型准备流程和两阶段训练流程，使用 340 亿 token 的训练数据及专用基础设施，并对记忆能力和通用能力进行评估。
-- **扩展性与应用。** 研究记忆能力的扩展规律，并展示原生记忆在经验引导的智能体编程任务中的应用。
+1. **放置抽象**：为所有状态表示提供统一决策面——常驻、精确恢复、外置、重算。存储后端、模型族、状态种类都位于其下，换实现不换策略。
+2. **带负结果的保留策略**：为被换出的会话保留 KV 并不总是划算。把写回成本、恢复成本与返回概率一起计价后，长上下文会话在容量压力下应只保留有界记忆态；翻转点由实测成本导出，而不是固定 token 阈值。
+3. **恢复协议**：状态决策只发生在已提交边界；续写携带前缀一致性摘要校验，恢复后的会话只收到它错过的 token；状态无法兑现时显式告知客户端，降级绝不静默，且跨进程重启仍然有效。
+4. **O(1) 写回底座**：小的记忆态一次拷贝、异步落盘，O(上下文) 的 KV 写不进入应答路径；读路径本地优先、共享副本回退并回填，保留数量有界。
+5. **生命周期与准入**：请求自带会话身份，注册、完成判定与换出候选选择不需要额外控制往返；容量压力转化为准入与放置决策，而不是延迟悬崖。
 
-### 模型系列
+## 设计一览
 
-| 模型 | 骨干模型 | 总参数量 | 激活参数量 | 可训练记忆参数量 | 动态记忆状态 |
-|---|---|---:|---:|---:|---:|
-| [MemT-1.0-Nano](https://huggingface.co/MemTensor/MemT-1.0-Nano) | Qwen3.6-35B-A3B | 36B | 3B | 451M | 10M |
-| [MemT-1.0-Flash](https://huggingface.co/MemTensor/MemT-1.0-Flash) | DeepSeek-V4-Flash | 288B | 17B | 3.61B | 336M |
-| [MemT-1.0-Pro](https://huggingface.co/MemTensor/MemT-1.0-Pro) | NVIDIA-Nemotron-3-Ultra-550B-A55B | 554B | 59B | 4.23B | 13M |
+| 模块 | 回答的问题 | 契约 |
+| --- | --- | --- |
+| 放置 | 这个会话的状态此刻应以什么形态存在？ | 四条路径，一个成本接口 |
+| 保留 | 被换出的会话值不值得保留 KV？ | 代价感知、按会话、边界安全 |
+| 恢复 | 换出或重启后，如何保证语义等价？ | 提交边界、摘要校验的增量、显式降级 |
+| 写回 | 持久化如何不进入关键路径？ | O(1) 快照、异步写、本地优先读 |
+| 生命周期 | 会话何时存在、结束、可被换出？ | 身份在请求里、惰性注册、代价感知的候选 |
 
-### 架构
+两个控制面模块（放置、保留）共享同一策略面；两个数据面模块（恢复、写回）保证移动状态既不改变答案、也不阻塞答案。完整设计说明见 [inference/docs/DESIGN_zh.md](inference/docs/DESIGN_zh.md)。
 
-**原生记忆模块（Native Memory Block）** 与骨干模型的注意力模块并行运行，包含两个组件：
+## 仓库结构
 
-- **局部记忆模块（Local Memory Block）**：维护一个动态的多通道记忆矩阵，并在连续的交互过程中不断演化。
-- **超记忆模块（Hyper Memory Block）**：包含可训练的记忆 Query、Key 和 Value 投影，以及擦除门、写入门、遗忘门和输出门。
+```
+inference/memt_sglang/        管理器、启动器、客户端、模型适配
+inference/patches/            三个 SGLang 源码补丁及施加工具
+inference/tools/experiments/  E1-E8、容量压力实验、契约验证器
+inference/tests/              单元与协议测试
+inference/docs/               设计、定位、约束、运行手册、基线
+gmmr/                         可选的本地镜像快照后端
+```
 
-在生成过程中，记忆注意力从当前记忆状态中读取信息，对读出结果进行归一化和门控处理，再将其加到骨干模型的注意力输出上。在每轮交互或每个片段结束时，Stable GDN-2 执行 token 级别的记忆更新，从而生成供后续步骤使用的新记忆状态。
+管理层在 SGLang 之外。只有三项能力需要改框架内部（Flash 记忆解码图、stable top-k、严格数值），因此以独立补丁的形式、针对固定的 SGLang 0.5.16 基线施加；导入时不做任何 monkey-patch。
 
-![MemT-1.0 原生记忆架构](assets/memt-arc.jpg)
+## 快速开始
 
-### 评测结果
+环境要求：Linux、NVIDIA CUDA、Python 3.11 及以上；需要补丁能力时准备一份 SGLang 源码；一张能装下所选 checkpoint 的 GPU。0.5B 适配壳在单张 24GB 卡上即可运行。
 
-在 11 个记忆基准上，MemT-1.0-Pro、MemT-1.0-Flash 和 MemT-1.0-Nano 在**已评测的参数化记忆方法**中分别排名第一、第二和第三。总体而言，表现较强的文本记忆系统仍然领先，尤其是在需要从长历史中检索细粒度证据的任务上。
+```bash
+git clone -b memt-main https://github.com/AURORAIST/gmmr.git
+cd gmmr
+python -m venv .venv && . .venv/bin/activate
+pip install -e 'inference[server]'
 
-![MemT-1.0 在代表性记忆基准上的表现](assets/figure_performance.png)
+# 可选：检查或施加三个 SGLang 补丁
+python inference/tools/apply_sglang_patch.py /path/to/sglang
+python inference/tools/apply_sglang_patch.py /path/to/sglang --apply
 
-### 经验引导的智能体编程
+export MEMT_MODEL_ROOT=/models
+python -m memt_sglang.launch \
+  --model-path "$MEMT_MODEL_ROOT/MemT-Qwen2-0.5B-Initial" \
+  --port 30000
+```
 
-MemT-1.0 提出了一种智能体框架，用于在长程编程任务中复用程序性经验。检索到的经验被存入原生记忆，并在执行过程中通过记忆注意力访问，无需将经验文本加入任务上下文，即可提升任务表现。
-
-![经验引导的智能体编程](assets/application.png)
-
-<a id="quick-start"></a>
-## 🚀 快速开始
-
-以下示例通过 SGLang 部署 MemT-1.0-Nano，并使用 `memt_sglang` Python 客户端进行带原生记忆的对话。部署细节和 MemT-1.0-Flash / Pro 配置见[中文推理指南](inference/README_zh.md)或[英文推理指南](inference/README.md)。
-
-### 安装
-
-在配有 NVIDIA CUDA 的 Linux 服务器上，使用 Python 3.11 或更高版本，从仓库的 `inference` 目录安装：
+HTTP 协议、客户端用法与完整参数见 [inference/README_zh.md](inference/README_zh.md)。一条命令验证快照、增量续写、重启恢复与显式降级：
 
 ```bash
 cd inference
-uv pip install '.[server]'
+python -m tools.experiments.verify --model "$MEMT_MODEL_ROOT/MemT-Qwen2-0.5B-Initial"
 ```
 
-如果 Python 客户端运行在独立环境中，请在该环境中从同一目录安装客户端可选依赖：
+模型权重不随仓库分发。checkpoint 格式与适配壳组装方式见 [inference/docs/ADAPTED_CHECKPOINTS.md](inference/docs/ADAPTED_CHECKPOINTS.md)。
 
-```bash
-uv pip install '.[client]'
-```
+## 单张 32GB 显卡上的证据
 
-### 启动服务
+以下数据来自一张与其他任务共享的消费级显卡，应作为同一测量窗口内的相对比较，而不是绝对性能。
 
-使用完整的本地 MemT-1.0-Nano checkpoint，包含匹配的 BF16 权重、配置和 tokenizer 文件：
+**真实 trace 服务，16 会话 x 6 轮，每轮强制换出，32K 窗口**（SGLang 0.5.16；LMCache 0.4.7）：
 
-```bash
-sh start_memt_nano.sh /models/MemT-1.0-Nano
-```
+| 臂 | p50 | p95 | 最大 | 缓存命中 token |
+| --- | --- | --- | --- | --- |
+| memory-only（本工作） | 38.2 ms | 135.8 ms | 192.6 ms | 0 |
+| memory + KV | 60.4 ms | 178.5 ms | 6308.2 ms | 894,125 |
+| HiCache | 55.5 ms | 259.9 ms | 296.9 ms | 894,205 |
+| LMCache | 58.4 ms | 200.4 ms | 283.1 ms | 894,205 |
 
-该示例使用两张 GPU，服务地址为 `http://127.0.0.1:30000`，记忆快照保存在服务端的 `./memt-state`。保持服务运行，并在另一个终端中执行下面的 Python 示例。部署 Flash 时，使用 [start_memt_flash.sh](inference/start_memt_flash.sh) 和[推理指南](inference/README_zh.md#python-客户端)中的 Flash 客户端配置。
+memory-only 只发送新增 token，因此没有可命中的缓存；基线每轮重放历史，所以有命中量。优势在尾延迟和每会话状态大小，而不在中位数。
 
-### 连接客户端
+**容量压力，24K 上下文，16 会话，2 个常驻槽位**：稳态 p50 85-90 ms，p95 115-149 ms，3.7-4.1 turns/s，被换出的会话全部从有界状态恢复。
 
-使用与服务端 checkpoint 匹配的本地 tokenizer 文件。客户端加载 tokenizer；模型推理在 SGLang 服务端执行。
+**已知边界**：把 32 个并发会话钉在 2 个常驻槽位时，无状态批量预填充基线的 goodput 可以更高（24K 约为我们的 1.5 倍，8K 约 1.9 倍）。因此主张被精确限定为：固定显存下的容量弹性延迟与 SLO，而不是任意超订下的吞吐。
 
-```python
-import os
-from transformers import AutoTokenizer
-from memt_sglang.client import MemTSession, NativeClient, load_chat_format
+**本机无法测量的部分**：记忆质量。随仓库提供的适配壳使用未训练的记忆块，其 memory-only 臂在四选一回忆探测上退化为随机（0.25，KV 与全量重放为 1.00），这是失败模式检查，不是质量结论。官方最小模型为 36B BF16（约 72GB），32GB 无法装载。质量分层与 7B 规模的容量扫描属于服务器阶段工作。
 
-model_path = "/models/MemT-1.0-Nano"
-tokenizer = AutoTokenizer.from_pretrained(
-    model_path,
-    local_files_only=True,
-    trust_remote_code=False,
-)
-# chat_format 负责输入模板和编码；parser 负责解析 Thinking 和工具调用。
-chat_format, parser = load_chat_format(
-    model_path,
-    tokenizer=tokenizer,
-    chat_template_kwargs={"enable_thinking": False},
-)
-client = NativeClient(
-    "http://127.0.0.1:30000",
-    api_key=os.environ.get("MEMT_API_KEY"),
-)
-```
+## 状态与边界
 
-### 体验带记忆的对话
+- 协议与机制已在本地通过：96 项单元测试，外加覆盖重启恢复、显式降级、非惰性 prepare 回退的端到端验证器。
+- 不包含权重；不重新训练记忆模型；不支持量化，且量化被视为硬约束而非配置项。
+- 待完成：官方权重质量评测、7B 及以上的容量扫描、多卡 TP、多 seed 复测、规模化 Mooncake/LMCache 基线。
+- 目标是系统类会议。不声称改进记忆模型、不替代前缀缓存，也不声称在原始吞吐上击败无状态批处理。
 
-记忆读取默认开启，已提交的记忆会自动用于回答。设置 `enable_memory=True`，在当前回答完成后，将尚未保存的历史及当前逻辑轮写入潜在局部记忆，并清除这些轮次的推理明文上下文；首轮即可使用。工具链在最终回答完成后保存；截断回答保留供后续提交或保存。`chat()` 默认返回回答文本；传入 `return_dict=True` 可获得结构化结果。下面的输出仅作示意。
+## 文档索引
 
-```python
-session = MemTSession(client, chat_format, parser)
+| 文档 | 内容 |
+| --- | --- |
+| [设计概览](inference/docs/DESIGN_zh.md) | 模块、动机、契约、不变量 |
+| [定位](inference/docs/POSITIONING.md) | 主张、证伪条件、投稿匹配 |
+| [论文叙事](inference/docs/PAPER_STORY.md) | 故事线与证据计划 |
+| [成本模型](inference/docs/COST_MODEL.md) | 保留策略测量与预测什么 |
+| [集成约束](inference/docs/INTEGRATION_CONSTRAINTS.md) | 支持的部署与硬限制 |
+| [运行手册](inference/docs/RUNBOOK.md) | 硬件选择、权重预算、操作流程 |
+| [基线](inference/docs/BASELINES.md) | 真实 trace、HiCache、LMCache、Mooncake |
+| [记忆保留](inference/MEMORY_RETENTION.md) | 保留策略与完整实验矩阵 |
+| [推理包](inference/README_zh.md) | HTTP 契约、客户端、参数、checkpoint 格式 |
 
-answer = session.chat(
-    "I have a three-month-old kitten named memmy who loves eating "
-    "small shrimp and is excellent at remembering things."
-)
-print(answer)
-# Memmy is three months old, loves small shrimp, and has an excellent memory.
+## 归属
 
-# 回答后，将介绍小猫和当前游戏两轮问答保存到潜在局部记忆，并清除其推理明文上下文。
-answer = session.chat(
-    "What is a simple game I can play with my kitten?",
-    enable_memory=True,
-)
-print(answer)
-# Try gently moving a wand toy for your kitten to chase.
+有界记忆表示、MemT-1.0 模型族与全部训练权重均来自 MemTensor，见 *MemT-1.0: Towards Memory-Native Evolution*（[arXiv:2610.26825](https://arxiv.org/abs/2610.26825)）。记忆质量方面的结论属于原工作。本仓库的贡献是服务侧的管理层：放置、保留、恢复契约、写回与生命周期，以及评估它们的实验体系。
 
-# 使用潜在局部记忆中保存的小猫信息回答。
-answer = session.chat(
-    "What are my kitten's name, age, favorite food, and special trait?",
-    enable_memory=True,
-)
-print(answer)
-# Based on the information you provided earlier:
-#
-# *   **Name:** Memmy
-# *   **Age:** Three months old
-# *   **Favorite Food:** Small shrimp
-# *   **Special Trait:** An excellent memory
-```
+E8 基线使用公开的 coding-agent trace（TraceLab，CC BY 4.0），运行时下载，不在仓库中再分发。LMCache 与 Mooncake 遵循各自许可证。
 
-### 保存与恢复
+## 许可证
 
-`save_state(path)` 会先提交剩余问答，再保存快照。返回的 `path` 标识服务端快照目录中的文件；恢复会话时将其传给 `state`。
+仓库软件采用 [PolyForm Noncommercial License 1.0.0](LICENSE)；论文材料采用 [CC BY-NC-SA 4.0](LICENSE-PAPER)。随附第三方组件保留各自许可证，见 [inference/README_zh.md](inference/README_zh.md) 的组件表。模型权重、数据集与基准资产不在上述许可证覆盖范围内，遵循各自的条款。
 
-```python
-# 保存局部记忆，包括所有尚未保存的对话轮次。
-snapshot = session.save_state("memmy_memory.safetensors")
-session.close()
+## 引用
 
-# 恢复记忆，不恢复此前的对话记录。
-with MemTSession(client, chat_format, parser, state=snapshot["path"]) as restored:
-    print(len(restored.messages))
-    # 0
-
-    answer = restored.chat("How old is my kitten?")
-    print(answer)
-    # Your kitten is **3 months old**.
-```
-
-### 标准对话
-
-新建独立会话，不加载快照，并关闭记忆读取。使用 `enable_memory=False` 保持自动历史写入关闭；此前轮次仍保留在对话记录中。
-
-```python
-with MemTSession(client, chat_format, parser) as chat:
-    chat.set_memory_read(False)
-    answer = chat.chat(
-        "Type 'I love MemT' exactly.",
-        enable_memory=False,
-    )
-    print(answer)
-    # I love MemT
-```
-
-<a id="citation"></a>
-## 📝 引用
-
-如需引用 MemT-1.0 技术报告，请使用以下 BibTeX：
+使用记忆模型或其权重时，请引用原工作：
 
 ```bibtex
-@misc{memtensor2026memt1,
-  title         = {MemT-1.0: Towards Memory-Native Evolution},
-  author        = {{MemTensor Team}},
-  year          = {2026},
-  eprint        = {2610.26825},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.CL},
-  url           = {https://arxiv.org/abs/2610.26825}
+@article{memt2026,
+  title   = {MemT-1.0: Towards Memory-Native Evolution},
+  author  = {MemTensor},
+  journal = {arXiv preprint arXiv:2610.26825},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2610.26825}
 }
 ```
 
-## ⚖️ 许可证
-
-本文档所涉及的论文与仓库软件采用不同的许可证：
-
-- **论文：** 技术报告及原始论文材料采用 [知识共享署名—非商业性使用—相同方式共享 4.0 国际许可协议（CC BY-NC-SA 4.0）](LICENSE-PAPER)。
-- **仓库软件：** 本仓库中的原创源代码（包括 SGLang 集成）采用 [PolyForm 非商业许可证 1.0.0](LICENSE)。
-
-随包提供的第三方组件保留各自的许可证。SGLang 集成包含采用 MIT 许可证的 flash-linear-attention 代码，详见[组件许可证表](inference/README_zh.md#许可证)。
-
-根据 PolyForm 非商业许可证，禁止将本仓库软件用于商业用途。如需商业授权，请联系作者。
-
-除非另有明确说明，上述许可证不涵盖模型权重、数据集、基准测试资源、商标及第三方材料。相关材料的适用条款将在对应版本发布时另行说明。
-
-## 📬 联系方式
-
-学术交流与研究联系： [lizy@memtensor.cn](mailto:lizy@memtensor.cn)。
+引用管理层时，请引用本仓库；技术报告在准备中。

@@ -1,227 +1,145 @@
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/MemT-1.0.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/MemT-1.0.png">
-    <img src="assets/MemT-1.0.png" alt="MemT-1.0 — Towards Memory-Native Evolution" width="100%">
-  </picture>
+# A Memory Manager for Stateful LLM Sessions
 
-  <p align="center">
-    <a href="https://huggingface.co/collections/MemTensor/memt-1"><img src="https://img.shields.io/static/v1?label=HuggingFace&message=Models&color=yellow" alt="HuggingFace"></a>
-    <a href="https://modelscope.cn/models/MemTensor/MemT-1.0-Pro"><img src="https://img.shields.io/static/v1?label=ModelScope&message=Models&color=blue" alt="ModelScope"></a>
-    <a href="https://arxiv.org/abs/2610.26825">
-      <img src="assets/badges/tech-report.svg" alt="Tech Report: PDF" width="140" height="20">
-    </a>
-  </p>
+**Capacity-elastic serving for long-lived conversations on a fixed GPU budget.**
 
-  <p align="center">
-    <strong>English</strong> | <a href="README_zh.md">简体中文</a>
-  </p>
-</div>
+This repository contains the session memory management layer we built between an SGLang serving engine and its storage. It decides where a session's state lives, when it is written back, how it is restored, and what the client is promised when a state cannot be restored. The effect is to turn GPU memory from a constraint on *context length* into a constraint on *resident sessions*.
 
-> 🚀🚀 **We are happy to announce the release of MemT-1.0-Pro [MemT × NVIDIA]!**
+The memory representation itself, a bounded latent session state plus optional native KV, is inherited from MemT-1.0. This project does not re-define or re-train that memory. It makes the state schedulable, persistent, and safely shareable. See [Attribution](#attribution).
 
-## **Overview**
+## The problem
 
-**MemT-1.0 is a new generation of memory foundation models that makes persistent, dynamically evolving memory an intrinsic part of model computation.**
+Serving systems manage requests; applications manage conversations. The layer in between is missing, and three mismatches follow:
 
-MemT-1.0 integrates dynamic local memory and trainable hyper memory to retain and leverage historical information without accessing original context at inference. Its persistent state remains constant in size, reducing storage by approximately 66× versus full-context KV cache at 128K history length.
+- **Unit mismatch.** Prefix and KV caches assume state is immutable, disposable and addressed by tokens. A session is mutable, owned, and its state is part of the answer: losing it is a correctness failure, not a slow path.
+- **Cost mismatch.** Native KV grows with context. Placement, migration and restore therefore become most expensive exactly when capacity pressure is highest.
+- **Layer gap.** Application-side memory frameworks expose no capacity, SLO or durability contract; serving engines have no notion of a session as a resource. Nothing owns the handoff.
 
-The project makes three main contributions:
+## What this project contributes
 
-* **Memory architecture**. Introduce MemT-1.0 with improved memory storage and utilization, and Mixture-of-Storage (MoS) for scalable memory capacity.
+1. **A placement abstraction.** One decision surface for every state representation: resident, exact restore, offload, recompute. Storage backends, model families and state kinds sit below it and can change without changing the policy.
+2. **A retention policy with a negative result.** Keeping KV for a spilled session is not always worth it. Once write-back, restore and return probability are priced together, long-context sessions under capacity pressure are better served by keeping only the bounded memory state. The crossover is derived from measured costs rather than a fixed token threshold.
+3. **A restore protocol.** State decisions happen only at committed boundaries. Continuations carry a prefix-consistency digest, so a restored session receives exactly the tokens it missed. When a state cannot be honored, the client is told explicitly; degradation is never silent, and it survives process restarts.
+4. **An O(1) write-back substrate.** The small memory state is copied once and written asynchronously, while the O(context) KV write stays off the response path. Reads are local-first with a shared-store fallback and backfill, and retention is bounded.
+5. **Lifecycle and admission.** The request carries its session identity, so registration, completion detection and eviction candidacy need no extra control round trips. Capacity pressure becomes an admission and placement decision instead of a latency cliff.
 
-* **Training and evaluation**. Develop backbone preparation and a two-stage training pipeline, supported by 34B tokens of data and dedicated infrastructure. Evaluate memory and general capabilities.
+## Design at a glance
 
-* **Scaling and applications**. Study memory scaling and demonstrate native memory for experience-guided agentic coding.
+| Module | Question it answers | Contract |
+| --- | --- | --- |
+| Placement | What form should this session's state take right now? | Four paths, one cost interface |
+| Retention | Is KV worth keeping for a spilled session? | Cost-aware, per-session, boundary-safe |
+| Restore | How is semantic equivalence guaranteed after eviction or restart? | Commit boundary, digest-checked delta, explicit degradation |
+| Write-back | How does persistence stay off the critical path? | O(1) snapshot, async write, local-first read |
+| Lifecycle | When does a session exist, end, or become evictable? | Identity in the request, lazy registration, cost-aware candidacy |
 
-### Model Family
+The two control-plane modules (placement, retention) share one policy surface. The two data-plane modules (restore, write-back) guarantee that moving state neither changes the answer nor stalls it. A full design overview is in [inference/docs/DESIGN_zh.md](inference/docs/DESIGN_zh.md) (Chinese; an English version is in preparation).
 
-| Model                                                             | Backbone                   | Total Parameters | Activated Parameters | Trainable Memory Parameters | Dynamic Memory State |
-| ----------------------------------------------------------------- | -------------------------- | ---------------- | -------------------- | --------------------------- | -------------------- |
-| [MemT-1.0-Nano](https://huggingface.co/MemTensor/MemT-1.0-Nano)   | Qwen3.6-35B-A3B            | 36B              | 3B                   | 451M                        | 10M                  |
-| [MemT-1.0-Flash](https://huggingface.co/MemTensor/MemT-1.0-Flash) | DeepSeek-V4-Flash          | 288B             | 17B                  | 3.61B                       | 336M                 |
-| [MemT-1.0-Pro](https://huggingface.co/MemTensor/MemT-1.0-Pro)     | NVIDIA-Nemotron-3-Ultra-550B-A55B | 554B     | 59B                  | 4.23B                       | 13M                  |
+## Repository layout
 
-### Architecture
+```
+inference/memt_sglang/        manager, launcher, client, model adapters
+inference/patches/            three SGLang source patches and an applier
+inference/tools/experiments/  E1-E8, capacity-pressure runs, contract verifier
+inference/tests/              unit and protocol tests
+inference/docs/               design, positioning, constraints, runbook, baselines
+gmmr/                         optional local-mirror snapshot backend
+```
 
-A **Native Memory Block** runs alongside the backbone attention and contains two components:
+The management layer is out-of-tree. SGLang needs code changes for exactly three capabilities (Flash memory decode graphs, stable top-k, strict numerics); those live as separately applied patches against a pinned SGLang 0.5.16 baseline. Nothing is monkey-patched at import time.
 
-* The **Local Memory Block** maintains a dynamic, multi-channel memory matrix and evolves across interaction steps.
+## Quick start
 
-* The **Hyper Memory Block** contains trainable memory query, key, and value projections, erase, write, and forget gates, as well as an output gate.
+Requirements: Linux, NVIDIA CUDA, Python 3.11 or newer, an SGLang checkout when patched features are needed, and one GPU large enough for the chosen checkpoint. The adapted 0.5B shell runs on a single 24 GB card.
 
-During generation, memory attention reads from the current memory state, normalizes and gates the readout, and adds it to the backbone attention output. At the end of each turn or segment, stable GDN-2 performs token-level memory updates for subsequent steps.
+```bash
+git clone -b memt-main https://github.com/AURORAIST/gmmr.git
+cd gmmr
+python -m venv .venv && . .venv/bin/activate
+pip install -e 'inference[server]'
 
-![MemT-1.0 native memory architecture](assets/memt-arc.jpg)
+# Optional: inspect or apply the three SGLang patches
+python inference/tools/apply_sglang_patch.py /path/to/sglang
+python inference/tools/apply_sglang_patch.py /path/to/sglang --apply
 
-### Evaluation Results
+export MEMT_MODEL_ROOT=/models
+python -m memt_sglang.launch \
+  --model-path "$MEMT_MODEL_ROOT/MemT-Qwen2-0.5B-Initial" \
+  --port 30000
+```
 
-Across 11 memory benchmarks, MemT-1.0-Pro, MemT-1.0-Flash, and MemT-1.0-Nano rank first, second, and third among the **evaluated parametric-memory methods**, respectively. Strong textual-memory systems remain ahead overall, particularly on long histories that require detailed evidence retrieval.
-
-![MemT-1.0 memory benchmark results](assets/figure_performance.png)
-
-### Experience-Guided Agentic Coding
-
-MemT-1.0 introduces an agentic framework for reusing procedural experience in long-horizon coding tasks. Retrieved experience is stored in native memory and accessed through memory attention during execution, improving task performance without adding experience text to the task context.
-
-![Experience-guided coding agents](assets/application.png)
-
-## **Quick Start**
-
-The examples below serve MemT-1.0-Nano with SGLang and use the `memt_sglang` Python client for conversations with native memory. For deployment details and MemT-1.0-Flash / Pro setup, see the inference guide in [English](inference/README.md) or [简体中文](inference/README_zh.md).
-
-### Installation
-
-On a Linux server with NVIDIA CUDA and Python 3.11 or newer, install from the repository's `inference` directory:
+The HTTP contract, client usage and the full flag list are in [inference/README.md](inference/README.md). A single command exercises snapshots, delta continuation, restart recovery and the explicit prepare fallback:
 
 ```bash
 cd inference
-uv pip install '.[server]'
+python -m tools.experiments.verify --model "$MEMT_MODEL_ROOT/MemT-Qwen2-0.5B-Initial"
 ```
 
-If the Python client runs in a separate environment, install the client extra from the same directory in that environment:
+Model weights are not distributed here. Checkpoint formats and how to assemble an adapted shell are documented in [inference/docs/ADAPTED_CHECKPOINTS.md](inference/docs/ADAPTED_CHECKPOINTS.md).
 
-```bash
-uv pip install '.[client]'
-```
+## Evidence on a single 32 GB GPU
 
-### Start the Server
+All numbers below come from one consumer card shared with unrelated workloads. Read them as relative comparisons inside one measurement window, not as absolute performance.
 
-Use a complete local MemT-1.0-Nano checkpoint with matching BF16 weights, configuration and tokenizer assets:
+**Real-trace serving, 16 sessions x 6 turns, forced eviction every turn, 32K window** (SGLang 0.5.16; LMCache 0.4.7):
 
-```bash
-sh start_memt_nano.sh /models/MemT-1.0-Nano
-```
+| Arm | p50 | p95 | Max | Cached tokens |
+| --- | --- | --- | --- | --- |
+| Memory-only (this work) | 38.2 ms | 135.8 ms | 192.6 ms | 0 |
+| Memory + KV | 60.4 ms | 178.5 ms | 6308.2 ms | 894,125 |
+| HiCache | 55.5 ms | 259.9 ms | 296.9 ms | 894,205 |
+| LMCache | 58.4 ms | 200.4 ms | 283.1 ms | 894,205 |
 
-This example uses two GPUs and serves at `http://127.0.0.1:30000`, with memory snapshots stored in `./memt-state` on the server. Keep the server running and run the Python examples below in another terminal. For Flash, use [start_memt_flash.sh](inference/start_memt_flash.sh) and the Flash client setup described in the [inference guide](inference/README.md#python-client).
+Memory-only sends only new tokens, so it has nothing to cache-hit; the baselines replay history and therefore report cached tokens. The advantage is in the tail and in the per-session footprint, not in the median.
 
-### Connect the Client
+**Capacity pressure, 24K context, 16 sessions, 2 resident slots:** steady-state p50 85-90 ms, p95 115-149 ms, 3.7-4.1 turns/s, with every spilled session restored from its bounded state.
 
-Use local tokenizer assets matching the served checkpoint. The client loads the tokenizer; model inference runs on the SGLang server.
+**Known boundary.** With 32 concurrent sessions pinned to 2 resident slots, a stateless batch-prefill baseline can reach higher goodput (about 1.5x ours at 24K, 1.9x at 8K). The claim is therefore stated precisely: capacity-elastic latency and SLO under fixed memory, not throughput at arbitrary oversubscription.
 
-```python
-import os
-from transformers import AutoTokenizer
-from memt_sglang.client import MemTSession, NativeClient, load_chat_format
+**What is not measured here.** The memory-quality question cannot be answered on this card. The bundled adapted shells ship an untrained memory block, so their memory-only arm answers at chance (0.25 on a 4-way recall probe, against 1.00 for KV and replay); that is a failure-mode check, not a quality result. Official weights are 36B at BF16 (about 72 GB) and do not fit in 32 GB. Quality stratification and a capacity sweep at 7B scale are server-stage work.
 
-model_path = "/models/MemT-1.0-Nano"
-tokenizer = AutoTokenizer.from_pretrained(
-    model_path,
-    local_files_only=True,
-    trust_remote_code=False,
-)
-# chat_format builds inputs; parser extracts reasoning and tool calls.
-chat_format, parser = load_chat_format(
-    model_path,
-    tokenizer=tokenizer,
-    chat_template_kwargs={"enable_thinking": False},
-)
-client = NativeClient(
-    "http://127.0.0.1:30000",
-    api_key=os.environ.get("MEMT_API_KEY"),
-)
-```
+## Status and scope
 
-### A Conversation with Memory
+- Protocol and mechanism checks pass locally: 96 unit tests, plus an end-to-end verifier covering restart recovery, explicit degradation, and the non-lazy prepare fallback.
+- Weights are not included; the memory model is not retrained here; quantization is not supported and is treated as a hard constraint, not a configuration option.
+- Pending: official-weight quality evaluation, capacity sweep at 7B and above, multi-card TP, multi-seed repeats, and the Mooncake/LMCache baselines at scale.
+- The project targets a systems venue. It does not claim to improve the memory model, to replace prefix caching, or to beat stateless batching on raw throughput.
 
-Memory reading is enabled by default, so committed memory is used automatically. Set `enable_memory=True` to save unsaved past and current turns to latent local memory after the reply completes, then clear their plaintext conversation context. This also works on the first turn. Tool chains are saved after the final answer; truncated replies remain available for a later commit or save. `chat()` returns answer text by default. Use `return_dict=True` for a structured result. Responses shown below are illustrative.
+## Documentation
 
-```python
-session = MemTSession(client, chat_format, parser)
+| Document | Content |
+| --- | --- |
+| [Design overview](inference/docs/DESIGN_zh.md) | Modules, motivation, contracts, invariants (Chinese) |
+| [Positioning](inference/docs/POSITIONING.md) | Claims, falsification criteria, venue fit |
+| [Paper story](inference/docs/PAPER_STORY.md) | Narrative and evidence plan |
+| [Cost model](inference/docs/COST_MODEL.md) | What the retention policy measures and predicts |
+| [Integration constraints](inference/docs/INTEGRATION_CONSTRAINTS.md) | Supported deployments and hard limits |
+| [Runbook](inference/docs/RUNBOOK.md) | Hardware choices, weight budget, operating procedure |
+| [Baselines](inference/docs/BASELINES.md) | Real traces, HiCache, LMCache, Mooncake |
+| [Memory retention](inference/MEMORY_RETENTION.md) | Retention policy and the full experiment matrix |
+| [Inference package](inference/README.md) | HTTP contract, client, flags, checkpoint formats |
 
-answer = session.chat(
-    "I have a three-month-old kitten named memmy who loves eating "
-    "small shrimp and is excellent at remembering things."
-)
-print(answer)
-# Memmy is three months old, loves small shrimp, and has an excellent memory.
+## Attribution
 
-# After replying, save the kitten-description and current game Q&As to latent
-# local memory and clear their plaintext conversation context.
-answer = session.chat(
-    "What is a simple game I can play with my kitten?",
-    enable_memory=True,
-)
-print(answer)
-# Try gently moving a wand toy for your kitten to chase.
+The bounded memory representation, the MemT-1.0 model family and all trained weights are the work of MemTensor and are described in *MemT-1.0: Towards Memory-Native Evolution* ([arXiv:2610.26825](https://arxiv.org/abs/2610.26825)). The memory-quality conclusions belong to that work. This repository contributes the serving-side management layer: placement, retention, restore contract, write-back and lifecycle, together with the experiments that evaluate them.
 
-# Answer using the latent local memory of the kitten-description Q&A.
-answer = session.chat(
-    "What are my kitten's name, age, favorite food, and special trait?",
-    enable_memory=True,
-)
-print(answer)
-# Based on the information you provided earlier:
-#
-# *   **Name:** Memmy
-# *   **Age:** Three months old
-# *   **Favorite Food:** Small shrimp
-# *   **Special Trait:** An excellent memory
-```
+The E8 baseline uses a public coding-agent trace (TraceLab, CC BY 4.0). The trace is downloaded at run time and is not redistributed here. LMCache and Mooncake remain under their own licenses.
 
-### Save and Resume
+## License
 
-`save_state(path)` commits remaining turns before saving. The returned `path` identifies the snapshot in the server's configured state directory; pass it as `state` when restoring a session.
+The repository software is distributed under the [PolyForm Noncommercial License 1.0.0](LICENSE); paper materials are under [CC BY-NC-SA 4.0](LICENSE-PAPER). Bundled third-party components retain their own licenses; see the component table in [inference/README.md](inference/README.md#licensing). Model weights, datasets and benchmark assets are not covered by these licenses and follow their own terms.
 
-```python
-# Save local memory, including any unsaved conversation turns.
-snapshot = session.save_state("memmy_memory.safetensors")
-session.close()
+## Citation
 
-# Restore memory without the previous conversation transcript.
-with MemTSession(client, chat_format, parser, state=snapshot["path"]) as restored:
-    print(len(restored.messages))
-    # 0
-
-    answer = restored.chat("How old is my kitten?")
-    print(answer)
-    # Your kitten is **3 months old**.
-```
-
-### Standard Chat
-
-Create a fresh session without a snapshot and disable memory reading. Keep automatic history writes off with `enable_memory=False`; previous turns remain in the conversation transcript.
-
-```python
-with MemTSession(client, chat_format, parser) as chat:
-    chat.set_memory_read(False)
-    answer = chat.chat(
-        "Type 'I love MemT' exactly.",
-        enable_memory=False,
-    )
-    print(answer)
-    # I love MemT
-```
-
-## **Citation**
-
-For the MemT-1.0 technical report:
+If you use the memory model or its weights, cite the original work:
 
 ```bibtex
-@misc{memtensor2026memt1,
-  title         = {MemT-1.0: Towards Memory-Native Evolution},
-  author        = {{MemTensor Team}},
-  year          = {2026},
-  eprint        = {2610.26825},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.CL},
-  url           = {https://arxiv.org/abs/2610.26825}
+@article{memt2026,
+  title   = {MemT-1.0: Towards Memory-Native Evolution},
+  author  = {MemTensor},
+  journal = {arXiv preprint arXiv:2610.26825},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2610.26825}
 }
 ```
 
-## ⚖️ License
-
-This project uses separate licenses for the paper and the repository software:
-
-- **Paper:** The technical report and original paper materials are licensed under the [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License](LICENSE-PAPER).
-- **Repository software:** Original source code in this repository, including the SGLang integration, is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
-
-Bundled third-party components retain their own licenses. The SGLang integration includes flash-linear-attention code under MIT; see the [component license table](inference/README.md#licensing).
-
-Commercial use of the repository software is not permitted under the PolyForm Noncommercial License. For commercial licensing inquiries, please contact the authors.
-
-Unless explicitly stated otherwise, model weights, datasets, benchmark assets, trademarks, and third-party materials are not covered by the licenses above. Their applicable terms will be provided with the corresponding releases.
-
-## 📬 Contact
-
-Research correspondence: [lizy@memtensor.cn](mailto:lizy@memtensor.cn).
+If you reference the management layer, cite this repository; a technical report is in preparation.
