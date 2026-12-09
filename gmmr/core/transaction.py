@@ -40,6 +40,7 @@ class PreparedCommit:
     changed_pages: int
     reused_pages: int
     published_payload_bytes: int
+    base_segment_version_id: str | None = None
 
     @property
     def manifest_id(self) -> str:
@@ -65,6 +66,9 @@ class Transaction:
         self.runtime = runtime
         self.handle = handle
         self.object_id = handle.object_id
+        self.transaction_id = f"transaction-{uuid4().hex}"
+        self._retained_candidate_keys = {}
+        self._candidate_cleanup_errors = []
         self.base_snapshot = handle.snapshot()
         try:
             self.base_manifest = runtime.manifest_store.get_manifest(
@@ -86,13 +90,59 @@ class Transaction:
             raise
         self.descriptor = self.base_descriptor
         self._closed = False
+        self._published = False
         self._relayout_applied = False
+        self._device_candidate = None
+        self._device_candidate_failed = False
+        self._device_tile_cleanup = None
+        self._device_pipeline = None
 
-    def _ensure_open(self):
+    def _ensure_open(self, *, for_rollback=False):
         if self._closed:
             raise RuntimeError("Transaction is closed")
-        if self.base_snapshot.closed:
+        if self.base_snapshot.closed and not for_rollback:
             raise SnapshotClosed("Transaction base Snapshot is closed")
+        if self._published and not for_rollback:
+            raise RuntimeError("Transaction already published; only cleanup is allowed")
+        if not for_rollback:
+            if self._device_pipeline is not None:
+                raise RuntimeError("Transaction has an active device pipeline")
+            if self._device_candidate is not None:
+                raise RuntimeError("Transaction has an active device candidate")
+            if self._device_candidate_failed:
+                raise RuntimeError("Device candidate failed; transaction must roll back")
+
+    def stage_update(self, spec, policy, kernel, *, sources=(), options=None,
+                     coordinates=None, stream=None):
+        """Stage a fixed-geometry, independent full-Page update subset.
+
+        Experimental Adapter SPI. No publication occurs here. The caller
+        owns this transaction and every additional BoundSource Snapshot
+        until execution and any failure cleanup have completed. Repeated
+        calls may stage different subsets before one explicit commit.
+
+        Source zero is the immutable transaction base; sources supplied
+        here start at index one. Reading earlier private staged output is
+        not supported. The kernel must initialize every output element.
+        """
+        from ..planning.update_runtime import stage_bound_pages
+        return stage_bound_pages(
+            self, spec, policy, kernel, sources=sources, options=options,
+            coordinates=coordinates, stream=stream,
+        )
+
+    def device_candidate(self, coordinate, *, stream=None):
+        """Experimental R2a: write one entire logical Page on the device.
+
+        The context returns a writable typed output view. Fully initialize it
+        on the selected stream; never retain or use the view after exit.
+        Successful exit stages the page, not a published version.
+        """
+        self._ensure_open()
+        if type(self) is not Transaction:
+            raise NotImplementedError("Device candidates currently require an ordinary Transaction")
+        from ..device.candidate import DeviceCandidate
+        return DeviceCandidate(self, coordinate, stream=stream)
 
     @staticmethod
     def _copy_overlap(source, source_region, target, target_region):
@@ -113,6 +163,52 @@ class Transaction:
             for start, stop, base in zip(starts, stops, target_region.starts)
         )
         target[target_slices] = source[source_slices]
+
+    def _put_staged_page(self, coordinate, payload):
+        receipt = self._staged_pages.put(
+            coordinate, payload,
+            layout_epoch=self.descriptor.layout.layout_epoch,
+        )
+        if self.runtime.retain_backed_outputs and self.runtime.device_residency is not None:
+            self._candidate_cleanup_errors.extend(
+                self.runtime.device_residency._invalidate_backed_candidate(
+                    self.transaction_id, coordinate, wait=True
+                )
+            )
+        return receipt
+
+    def _retain_backed_output(self, coordinate, buffer, receipt):
+        """Transfer one fenced, fully staged producer allocation to the manager.
+
+        The caller must retire every DeviceLease for the buffer before calling.
+        A false result leaves the producer as the sole owner; a true result
+        moves ownership to PageResidencyManager without allocating or copying.
+        """
+        manager = self.runtime.device_residency
+        if not self.runtime.retain_backed_outputs or manager is None:
+            return False
+        from ..device.residency import _BackedCandidateKey
+
+        coordinate = tuple(coordinate)
+        key = _BackedCandidateKey(
+            self.transaction_id, coordinate, receipt.revision
+        )
+        # Allocate transaction bookkeeping before the physical ownership move.
+        # If the move succeeds, later rollback can always find the candidate.
+        self._retained_candidate_keys[coordinate] = key
+        try:
+            hint = getattr(self, "_successor_hint", None)
+            preferred = (hint is not None and hint.matches(self, self.descriptor)
+                         and hint.prefers(coordinate))
+            retained = manager._try_retain_backed(
+                key, buffer, receipt=receipt, successor_preferred=preferred,
+            )
+        except BaseException:
+            self._retained_candidate_keys.pop(coordinate, None)
+            raise
+        if not retained:
+            self._retained_candidate_keys.pop(coordinate, None)
+        return retained
 
     def _read_base_page(self, coordinate):
         key = PageKey(self.object_id, self.base_segment.segment_id, tuple(coordinate))
@@ -193,7 +289,7 @@ class Transaction:
                 )
             )
             if covers_full_page and packed:
-                self._staged_pages.put(fragment.page_key.coordinate, np.asarray(array[source_slices], dtype=dtype))
+                self._put_staged_page(fragment.page_key.coordinate, np.asarray(array[source_slices], dtype=dtype))
                 continue
             page = self._get_mutable_page(
                 fragment.page_key.coordinate, full_overwrite=covers_full_page
@@ -206,7 +302,7 @@ class Transaction:
                 )
             )
             page[target_slices] = array[source_slices]
-            self._staged_pages.put(fragment.page_key.coordinate, page)
+            self._put_staged_page(fragment.page_key.coordinate, page)
         return self
 
 
@@ -262,7 +358,7 @@ class Transaction:
             page = self._get_mutable_page(page_coordinate)
             for page_local, value in updates:
                 page[page_local] = value
-            self._staged_pages.put(page_coordinate, page)
+            self._put_staged_page(page_coordinate, page)
         return self
 
     def overwrite(self, data):
@@ -286,7 +382,7 @@ class Transaction:
                 new_region.shape, dtype=np.dtype(new_descriptor.dtype)
             )
             self._copy_overlap(old_payload, old_region, new_payload, new_region)
-            self._staged_pages.put(coordinate, new_payload)
+            self._put_staged_page(coordinate, new_payload)
 
     def append(self, axis: int, data):
         """Append along one axis; all other dimensions must remain unchanged."""
@@ -362,7 +458,7 @@ class Transaction:
             if previous is not None:
                 old_payload = self._get_mutable_page(coordinate)
                 self._copy_overlap(old_payload, previous, payload, info.valid_region)
-            self._staged_pages.put(coordinate, payload)
+            self._put_staged_page(coordinate, payload)
         for coordinate in self._staged_pages.keys():
             if any(index >= limit for index, limit in zip(coordinate, new.page_grid)):
                 self._staged_pages.discard(coordinate)
@@ -404,7 +500,7 @@ class Transaction:
             self.object_id, self.base_segment.segment_id, descriptor
         ):
             payload = self.handle.read(info.valid_region, snapshot=self.base_snapshot)
-            self._staged_pages.put(info.page_key.coordinate, payload)
+            self._put_staged_page(info.page_key.coordinate, payload)
         for coordinate in self._staged_pages.keys():
             if any(index >= limit for index, limit in zip(coordinate, descriptor.page_grid)):
                 self._staged_pages.discard(coordinate)
@@ -498,14 +594,27 @@ class Transaction:
         reused_pages = 0
         packed = isinstance(self._staged_pages, PackedStagingStore)
         published_payload_bytes = 0
+        staged_keys = self._staged_pages.keys()
+        incremental = (self.descriptor == self.base_descriptor
+                       and len(self.base_segment.page_map) == self.descriptor.page_count)
 
         try:
-            check_metadata_room(self.runtime, self.descriptor.page_count + len(self._staged_pages.keys()) + 2)
+            # A balanced tree has at most bit_length(N) nodes per path.
+            # Charge a conservative bound before constructing any new nodes.
+            n = self.descriptor.page_count
+            nodes = min(n, len(staged_keys) * n.bit_length()) if incremental else n
+            check_metadata_room(self.runtime, nodes + len(staged_keys) + 2
+                                + int(self.object_id in self.runtime._unpublished_roots))
             if packed:
                 self._staged_pages.seal()
-            for page_info in PageResolver.enumerate_pages(
-                self.object_id, new_segment_id, self.descriptor
-            ):
+            if incremental:
+                from .page_resolver import PageInfo
+                from .metadata import PageKey
+                pages = (PageInfo(PageKey(self.object_id, new_segment_id, q),
+                                  self.descriptor.page_valid_region(q)) for q in staged_keys)
+            else:
+                pages = PageResolver.enumerate_pages(self.object_id, new_segment_id, self.descriptor)
+            for page_info in pages:
                 coordinate = page_info.page_key.coordinate
                 if self._staged_pages.contains(coordinate):
                     staged = (self._staged_pages.extent(coordinate) if packed
@@ -534,6 +643,10 @@ class Transaction:
                     changed_pages += 1
                     continue
 
+                if (self.descriptor.page_shape != self.base_descriptor.page_shape
+                        or self.descriptor.layout != self.base_descriptor.layout):
+                    raise RuntimeError("Relayout Page must have a staged payload")
+
                 old_page_version_id = self.base_segment.page_map.get(page_info.page_key)
                 if old_page_version_id is None:
                     raise RuntimeError(
@@ -552,7 +665,11 @@ class Transaction:
                 page_entries.append((page_info.page_key, old_page_version_id))
                 reused_pages += 1
 
-            new_page_map = PageMap(tuple(page_entries))
+            if incremental:
+                new_page_map = self.base_segment.page_map.replace_existing(dict(page_entries))
+                reused_pages = len(new_page_map) - changed_pages
+            else:
+                new_page_map = PageMap(tuple(page_entries))
             new_segment = SegmentVersion(
                 segment_version_id=f"segment-version-{uuid4().hex}",
                 shape=self.descriptor.shape,
@@ -584,6 +701,7 @@ class Transaction:
             changed_pages=changed_pages,
             reused_pages=reused_pages,
             published_payload_bytes=published_payload_bytes,
+            base_segment_version_id=(self.base_segment.segment_version_id if incremental else None),
         )
 
     def _discard_versions(self, page_versions, segment_version_id, manifest_id) -> None:
@@ -627,6 +745,7 @@ class Transaction:
             )
 
         prepared = None
+        journal_committed = False
         try:
             prepared = self._prepare_versions()
             # Durable commit protocol, in this order:
@@ -641,17 +760,31 @@ class Transaction:
                 self.object_id, self.base_manifest.manifest_id, new_object=new_object,
             )
             self.runtime._record_durable_commit(prepared, self.object_id)
+            journal_committed = self.runtime._durability is not None
             self.runtime._publish_prepared_root(
                 self.object_id, self.base_manifest.manifest_id,
                 prepared.manifest_id, new_object=new_object,
             )
-        except Exception:
-            if self.runtime._durability_crashed():
+        except BaseException as error:
+            if journal_committed or self.runtime._durability_crashed():
+                # Never discard backing data after the durable decision or an
+                # ambiguous append. A reopen is required before another write.
+                self._published = True
+                if journal_committed:
+                    self.runtime._durability.crashed = True
+                    add_note = getattr(error, "add_note", None)
+                    if add_note is not None:
+                        add_note("Durable commit recorded; reopen before retrying")
                 # A simulated crash leaves on-disk state exactly as it was.
                 # Pending flags are process-local, so releasing them is safe.
                 if prepared is not None:
                     self._release_pending_best_effort(prepared.page_versions)
-                self._close()
+                try:
+                    self._close()
+                except BaseException as cleanup:
+                    add_note = getattr(error, "add_note", None)
+                    if add_note is not None:
+                        add_note(f"Transaction cleanup remains incomplete: {cleanup}")
                 raise
             try:
                 self._discard_prepared(prepared)
@@ -661,7 +794,25 @@ class Transaction:
 
         # The root switch is the commit point. Cleanup errors must not make
         # callers retry a write that has already published.
-        self.runtime._maybe_durable_checkpoint()
+        self._published = True
+        adoption_errors = []
+        checkpoint_error = self.runtime._maybe_durable_checkpoint()
+        if checkpoint_error is not None:
+            adoption_errors.append(f"post-publication checkpoint: {checkpoint_error}")
+        if self.runtime.retain_backed_outputs and self.runtime.device_residency is not None:
+            try:
+                adoption_errors.extend(self.runtime.device_residency._adopt_backed_candidates(
+                    self.transaction_id,
+                    prepared.page_versions,
+                    layout_epoch=prepared.segment.layout_epoch,
+                    stage_receipts={
+                        coordinate: self._staged_pages.receipt(coordinate)
+                        for coordinate in self._staged_pages.keys()
+                        if hasattr(self._staged_pages, "receipt")
+                    },
+                ))
+            except Exception as exc:
+                adoption_errors.append(f"candidate adoption: {type(exc).__name__}: {exc}")
         return CommitResult(
             manifest_id=prepared.manifest_id,
             generation=prepared.manifest.generation,
@@ -671,17 +822,28 @@ class Transaction:
             candidate_payload_bytes_written=getattr(self._staged_pages, "payload_bytes_written", 0),
             published_payload_bytes=prepared.published_payload_bytes,
             cleanup_errors=self._finish_commit(
-                [page.page_version_id for page in prepared.page_versions]
+                [page.page_version_id for page in prepared.page_versions],
+                initial_errors=adoption_errors,
             ),
         )
 
-    def _finish_commit(self, page_version_ids=()) -> tuple[str, ...]:
-        errors = []
+    def _finish_commit(self, page_version_ids=(), *, initial_errors=()) -> tuple[str, ...]:
+        errors = list(self._candidate_cleanup_errors)
+        errors.extend(initial_errors)
         for page_version_id in page_version_ids:
             try:
                 self.runtime.lifecycle.release_pending(page_version_id)
             except Exception as exc:
                 errors.append(f"release pending Page {page_version_id}: {type(exc).__name__}: {exc}")
+        if self.runtime.device_residency is not None:
+            try:
+                self.runtime.device_residency._discard_transaction_candidates(
+                    self.transaction_id, wait=True
+                )
+            except Exception as exc:
+                errors.append(
+                    f"discard transaction candidates: {type(exc).__name__}: {exc}"
+                )
         try:
             self._close()
         except Exception as exc:
@@ -689,17 +851,58 @@ class Transaction:
         return tuple(errors)
 
     def rollback(self):
-        self._ensure_open()
-        self._staged_pages.clear()
+        self._ensure_open(for_rollback=True)
+        if self._device_pipeline is not None:
+            self._device_pipeline.close()
+            self._device_pipeline = None
+        if self._device_candidate is not None:
+            self._device_candidate.discard()
+        if self._device_tile_cleanup is not None:
+            self._device_tile_cleanup.close()
+            self._device_tile_cleanup = None
+        if not self._published:
+            self._staged_pages.clear()
+        if self.runtime.device_residency is not None:
+            self.runtime.device_residency._discard_transaction_candidates(
+                self.transaction_id, wait=True
+            )
         self._close()
 
     def _close(self):
-        if not self._closed:
-            self._closed = True
+        if self._closed:
+            return
+        # Cleanup steps are independent: a staging-directory failure must not
+        # leave the base Snapshot pinned after the visibility root has committed.
+        errors = []
+        residency_clean = True
+        if self.runtime.device_residency is not None:
             try:
-                self.base_snapshot.close()
-            finally:
-                self._staged_pages.close()
+                self.runtime.device_residency._discard_transaction_candidates(
+                    self.transaction_id, wait=True
+                )
+            except BaseException as exc:
+                residency_clean = False
+                errors.append(exc)
+        try:
+            self._staged_pages.close()
+        except BaseException as exc:
+            errors.append(exc)
+        try:
+            self.base_snapshot.close()
+        except BaseException as exc:
+            errors.append(exc)
+        staging_closed = bool(getattr(
+            self._staged_pages, "closed", getattr(self._staged_pages, "_closed", False)
+        ))
+        if residency_clean and staging_closed and self.base_snapshot.closed:
+            self._closed = True
+        if errors:
+            primary = errors[0]
+            for extra in errors[1:]:
+                add_note = getattr(primary, "add_note", None)
+                if add_note is not None:
+                    add_note(f"Additional transaction cleanup failure: {extra}")
+            raise primary
 
     @property
     def staging_disk_bytes(self) -> int:
@@ -715,5 +918,12 @@ class Transaction:
 
     def __exit__(self, exc_type, exc, tb):
         if not self._closed:
-            self.rollback()
+            try:
+                self.rollback()
+            except BaseException as cleanup:
+                if exc is None:
+                    raise
+                add_note = getattr(exc, "add_note", None)
+                if add_note is not None:
+                    add_note(f"Transaction rollback remains incomplete: {cleanup}")
         return False

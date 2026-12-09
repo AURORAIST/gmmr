@@ -53,7 +53,7 @@ def create_matrix(runtime, descriptor, initial_data, chunks):
         raise ValueError("supply either initial_data or chunks")
     if 3 * _page_bytes(descriptor) > host_window(runtime):
         raise ResourceBudgetExceeded("one logical Page does not fit the Host assembly window")
-    check_metadata_room(runtime, 2 * descriptor.page_count + 4)
+    check_metadata_room(runtime, 2 * descriptor.page_count + 5)
     check_storage_room(runtime, descriptor.logical_nbytes)
 
     handle = runtime.create_empty_matrix(descriptor)
@@ -130,7 +130,7 @@ def create_grouped_matrices(runtime, items):
     total_logical = sum(descriptor.logical_nbytes for descriptor, _ in normalized)
     check_storage_room(runtime, total_logical)
     check_metadata_room(
-        runtime, 2 * sum(descriptor.page_count for descriptor, _ in normalized) + 4
+        runtime, 2 * sum(descriptor.page_count for descriptor, _ in normalized) + 5 * len(normalized)
     )
 
     with runtime._execution_lock, runtime._metadata_lock:
@@ -254,6 +254,12 @@ def create_grouped_matrices(runtime, items):
 
         # 4. One durable journal append covers every Page, root and the group.
         published = False
+        durable_committed = False
+        created_object_ids = []
+        shell_manifest_ids = {
+            object_id: runtime._unpublished_roots[object_id]
+            for _handle, object_id, _segment_id, _descriptor, _array in shells
+        }
         try:
             if runtime._durability is not None:
                 runtime._durability.record(
@@ -270,26 +276,42 @@ def create_grouped_matrices(runtime, items):
                     roots=tuple(roots),
                     groups=(group_record,),
                 )
+                # record() returned only after the journal append and fsync.
+                # From this point onward the candidate set is committed and
+                # must never be reclaimed by an in-memory publication failure.
+                durable_committed = True
             # 5. Switch the in-memory visibility roots, then bind the group.
             for object_id, manifest_id in roots:
                 runtime.object_store.create(ObjectRecord(object_id, manifest_id))
+                created_object_ids.append(object_id)
                 runtime._unpublished_roots.pop(object_id, None)
             for object_id, _ in roots:
                 runtime.object_store.bind_group(object_id, group_id)
             published = True
-        except BaseException:
+        except BaseException as exc:
+            if durable_committed:
+                # The durable Group/Root records are authoritative. Fail closed
+                # and preserve every candidate so reopening can replay them.
+                for page_version_id in pending_page_ids:
+                    runtime.lifecycle.release_pending(page_version_id)
+                raise runtime._fail_closed_after_journal(
+                    "grouped matrix creation"
+                ) from exc
             if runtime._durability is not None and runtime._durability.crashed:
                 # The journal tail is unknown: keep the candidate data so a
                 # reopen can recover what is actually durable.
                 for page_version_id in pending_page_ids:
-                    try:
-                        runtime.lifecycle.release_pending(page_version_id)
-                    except RuntimeError:
-                        pass
+                    runtime.lifecycle.release_pending(page_version_id)
                 raise
             if published:
-                # Roots already switched: leave the committed state in place.
+                # Non-durable Runtime: roots already switched; do not undo them.
                 raise
+            # A non-durable publication can still fail after creating one or
+            # more ObjectRecords. Remove those partial roots and restore the
+            # unpublished shell roots before ordinary candidate rollback.
+            for object_id in reversed(created_object_ids):
+                runtime.object_store.delete(object_id)
+                runtime._unpublished_roots[object_id] = shell_manifest_ids[object_id]
             _rollback_metadata(
                 runtime, created_segments, created_manifests, group_id
             )
@@ -311,10 +333,13 @@ def _discard_shell(runtime, handle) -> None:
     object_id = handle.object_id
     manifest_id = runtime._unpublished_roots.pop(object_id, None)
     if manifest_id is not None:
-        try:
-            manifest = runtime.manifest_store.get_manifest(manifest_id)
-        except Exception:
-            manifest = None
+        manifest = next(
+            (
+                item for item in runtime.manifest_store.all_manifests()
+                if item.manifest_id == manifest_id
+            ),
+            None,
+        )
         if manifest is not None:
             runtime.manifest_store.delete_manifest(manifest.manifest_id)
             runtime.manifest_store.delete_segment(manifest.segment_version_id)
@@ -322,26 +347,19 @@ def _discard_shell(runtime, handle) -> None:
 
 
 def _rollback_candidates(runtime, pending_page_ids, shells, *, pack):
-    """Delete candidate Pages, extents and shells that never reached the journal."""
+    """Delete candidate Pages, extents and shells that never reached the journal.
+
+    Every operation below is idempotent for an unpublished candidate. Cleanup
+    failures are deliberately allowed to propagate: hiding one would make the
+    caller believe rollback completed while resources may still be retained.
+    """
     for page_version_id in reversed(pending_page_ids):
-        try:
-            runtime.page_store.discard_page_version(page_version_id)
-        except Exception:
-            pass
-        try:
-            runtime.page_version_store.delete(page_version_id)
-        except Exception:
-            pass
-        try:
-            runtime.lifecycle.forget_unpublished(page_version_id)
-        except Exception:
-            pass
+        runtime.page_store.discard_page_version(page_version_id)
+        runtime.page_version_store.delete(page_version_id)
+        runtime.lifecycle.forget_unpublished(page_version_id)
     if pack is not None:
-        try:
-            runtime.disk_store.release_pack(pack)
-        except Exception:
-            pass
-    for handle in shells:
+        runtime.disk_store.abort_pack(pack)
+    for handle, _object_id, _segment_id, _descriptor, _array in shells:
         _discard_shell(runtime, handle)
 
 
@@ -351,14 +369,16 @@ def _rollback_metadata(runtime, segment_ids, manifest_ids, group_id):
         runtime.manifest_store.delete_manifest(manifest_id)
     for segment_id in segment_ids:
         runtime.manifest_store.delete_segment(segment_id)
-    if group_id is not None:
-        try:
-            runtime.group_store.delete(group_id)
-        except Exception:
-            pass
+    if group_id is not None and any(
+        item.group_id == group_id for item in runtime.group_store.all()
+    ):
+        runtime.group_store.delete(group_id)
 
 
-def _descriptors(runtime, sources, destination, output):
+def _descriptors(
+    runtime, sources, destination, output, *,
+    bound_snapshots=None, destination_snapshot=None,
+):
     if not sources:
         raise ValueError("at least one source matrix is required")
     if any(source._runtime is not runtime for source in sources):
@@ -366,9 +386,42 @@ def _descriptors(runtime, sources, destination, output):
     if destination is not None and destination._runtime is not runtime:
         raise ValueError("destination must belong to the executor Runtime")
     with runtime._metadata_lock:
-        descriptors = tuple(source.descriptor() for source in sources)
+        if bound_snapshots is None:
+            descriptors = tuple(source.descriptor() for source in sources)
+            actual = None if destination is None else destination.descriptor()
+        else:
+            bound_snapshots = tuple(bound_snapshots)
+            if len(bound_snapshots) != len(sources):
+                raise ValueError("bound_snapshots must contain one Snapshot per source")
+            descriptors = tuple(
+                source.descriptor(snapshot)
+                for source, snapshot in zip(sources, bound_snapshots)
+            )
+            actual = None
+            if destination is not None:
+                matching = [
+                    snapshot
+                    for source, snapshot in zip(sources, bound_snapshots)
+                    if source.object_id == destination.object_id
+                ]
+                if destination_snapshot is None:
+                    if not matching:
+                        raise ValueError(
+                            "bound map requires a destination_snapshot when destination "
+                            "is not one of its sources"
+                        )
+                    destination_snapshot = matching[0]
+                if matching and any(
+                    snapshot.manifest_id != destination_snapshot.manifest_id
+                    for snapshot in matching
+                ):
+                    raise StreamingPlanError(
+                        "in-place destination must use the same Snapshot as its source"
+                    )
+                actual = destination.descriptor(destination_snapshot)
+            elif destination_snapshot is not None:
+                raise ValueError("destination_snapshot requires a destination")
         if destination is not None:
-            actual = destination.descriptor()
             if output is not None and output != actual:
                 raise StreamingPlanError("output_descriptor must match the destination descriptor")
             output = actual
@@ -409,16 +462,43 @@ def _native_plan(executor, descriptors, output, operation, depth):
     )
 
 
-def execute_map(runtime, operation, sources, destination, output, execution, tile_shape):
+def execute_map(
+    runtime, operation, sources, destination, output, execution, tile_shape, *,
+    bound_snapshots=None, destination_snapshot=None,
+):
     from .region_execution import map_regions
 
     if execution not in ("auto", "sequential", "overlapped"):
         raise ValueError("execution must be 'auto', 'sequential', or 'overlapped'")
-    descriptors, output = _descriptors(runtime, sources, destination, output)
+    descriptors, output = _descriptors(
+        runtime, sources, destination, output,
+        bound_snapshots=bound_snapshots,
+        destination_snapshot=destination_snapshot,
+    )
     native_layout = all(item.page_shape == output.page_shape for item in descriptors)
     if runtime.budget is not None:
         check_storage_room(runtime, output.logical_nbytes)
-        check_metadata_room(runtime, 2 * output.page_count + 4)
+        check_metadata_room(runtime, 2 * output.page_count + 5)
+    if bound_snapshots is not None:
+        if tile_shape is not None or not native_layout:
+            raise StreamingPlanError(
+                "VABP bound execution currently requires aligned complete Page Tiles"
+            )
+        # Batch-bound execution starts with the sequential executor. This keeps
+        # task-level Snapshot ownership explicit; per-task H2D/compute overlap
+        # can be enabled later without changing the batch dependency contract.
+        with StreamingExecutor(runtime) as executor:
+            _native_plan(executor, descriptors, output, operation, 1)
+            return executor._transform_bound(
+                sources,
+                operation,
+                source_snapshots=bound_snapshots,
+                destination=destination,
+                destination_snapshot=destination_snapshot,
+                output_descriptor=output,
+                reverse_scan=False,
+            )
+
     if tile_shape is not None or not native_layout:
         if execution == "overlapped":
             raise StreamingPlanError("overlapped execution requires aligned complete Page Tiles")
@@ -445,22 +525,33 @@ def execute_map(runtime, operation, sources, destination, output, execution, til
     return map_regions(runtime, operation, sources, destination, output, tile_shape)
 
 
-def execute_reduce(runtime, source, reducer):
+def execute_reduce(runtime, source, reducer, *, bound_snapshot=None):
     from .region_execution import reduce_regions
 
     reducer = SumReducer() if reducer is None else reducer
     if source._runtime is not runtime:
         raise ValueError("source must belong to the executor Runtime")
-    descriptor = source.descriptor()
+    descriptor = (
+        source.descriptor()
+        if bound_snapshot is None
+        else source.descriptor(bound_snapshot)
+    )
     with StreamingExecutor(runtime) as executor:
         try:
             build_reduce_plan(executor, descriptor, reducer)
             if runtime.budget is not None and 3 * _page_bytes(descriptor) > host_window(runtime):
                 raise StreamingPlanError("native reduction Page exceeds the pageable Host window")
         except StreamingPlanError:
-            pass
+            if bound_snapshot is not None:
+                raise
         else:
-            return executor.reduce(source, reducer)
+            if bound_snapshot is None:
+                return executor.reduce(source, reducer)
+            return executor._reduce_bound(source, reducer, snapshot=bound_snapshot)
+    if bound_snapshot is not None:
+        raise StreamingPlanError(
+            "VABP bound reduction requires a native complete-Page plan"
+        )
     if type(reducer) is not SumReducer:
         raise StreamingPlanError("a custom reducer requires complete Page Tiles")
     return reduce_regions(runtime, source, reducer)

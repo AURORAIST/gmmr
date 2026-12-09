@@ -102,7 +102,7 @@ class DeviceLease:
             self._ensure_open()
             try:
                 return self._pool._record_stream_event(self.lease_id, stream)
-            except Exception:
+            except BaseException:
                 # If event creation/recording fails after work may have been queued,
                 # close() performs a conservative device synchronization before it
                 # permits the allocation to be released.
@@ -117,7 +117,7 @@ class DeviceLease:
                 return self._pool._copy_from_host_async(
                     self.lease_id, host_buffer, length, relative_offset, stream
                 )
-            except Exception:
+            except BaseException:
                 self._unsafe_after_event_error = True
                 raise
 
@@ -129,7 +129,7 @@ class DeviceLease:
                 return self._pool._copy_to_host_async(
                     self.lease_id, host_buffer, length, relative_offset, stream
                 )
-            except Exception:
+            except BaseException:
                 self._unsafe_after_event_error = True
                 raise
 

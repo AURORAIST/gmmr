@@ -12,6 +12,25 @@ the CHANGELOG records every change.
 
 ## Runtime
 
+The installed package is an embedded Python runtime, not an HTTP inference server.
+`python -m gmmr --device cpu` runs its standalone smoke example; use
+`Runtime.open(device=..., budget=..., storage=...)` to embed it in a model.
+
+The existing Stable export list is unchanged. `Runtime.execute_update` and the
+experimental update SPI are the supported research integration entry points,
+not a promise of minor-release compatibility. Source zero is the frozen
+transaction base; extra sources are explicitly ordered. Use
+`UpdateExecutionOptions` to select FIFO, VABP or VE-VABP and depth one or two.
+A kernel writes the entire candidate output, respects the declared dependency
+and workspace contracts, and returns None. It must not mutate input views,
+retain borrowed views, or submit work on an unrelated stream.
+
+PlanningLease, ready queues, candidate registries and journal encoders are
+private implementation details. Entry budgets cover accounted runtime metadata,
+not arbitrary Python heap allocation inside adapter callbacks. A successful
+CPU conformance run does not certify CUDA overlap or physical crash durability.
+
+
 ::: gmmr.Runtime
 
 ::: gmmr.MemoryHandle
@@ -83,6 +102,17 @@ reduction returns a host scalar, so overlapping it would change the accumulation
 order. See the specification §6.7.
 
 ## Durability
+
+Storage schema 2 writes an explicit checksummed schema in each transaction body
+and in checkpoints. The reader accepts schema 1 checkpoints, legacy individual
+records and historical unversioned transaction frames. Unknown schemas are
+rejected before journal repair or orphan removal. A successful checkpoint
+rewrites the directory's checkpoint in the current schema. Older builds are
+not supported for opening or downgrading schema 2 directories; back up a closed
+store before upgrading. This is a logical format contract, not a claim of
+physical power-loss validation. On Windows, fsync-enabled checkpoint reset
+remains disabled.
+
 
 ::: gmmr.StorageConfig
 
@@ -183,6 +213,31 @@ never imports an adapter module.
 ::: gmmr.adapters.run_conformance
 
 ## Experimental
+
+### Adapter update execution
+
+::: gmmr.adapters.UpdateOperator
+
+::: gmmr.adapters.UpdateExecutionOptions
+
+::: gmmr.planning.update_runtime.UpdateResult
+
+::: gmmr.adapters.build_update_operator
+
+::: gmmr.adapters.UpdateSpec
+
+::: gmmr.adapters.PageTransition
+
+::: gmmr.adapters.BoundSource
+
+::: gmmr.adapters.ReadRegion
+
+::: gmmr.adapters.PageOutputDecomposition
+
+::: gmmr.adapters.PageTilePlan
+
+::: gmmr.adapters.TileScratch
+
 
 The names below are usable for kernel development and debugging. They may change
 in a minor release; changes are announced in `CHANGELOG.md`.

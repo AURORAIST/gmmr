@@ -9,7 +9,7 @@ import numpy as np
 
 from .descriptor import MatrixDescriptor
 from ..errors import (
-    DataCorruption, GroupBoundObjectError, GroupNotFound, ObjectNotFound,
+    DataCorruption, GroupBoundObjectError, ObjectNotFound,
     PageVersionNotFound, RuntimeCloseError, RuntimeClosed, SnapshotClosed,
     SnapshotObjectMismatch, StorageFailure, TransactionConflict,
 )
@@ -21,7 +21,7 @@ from ..storage.metadata_store import (
 from .lifecycle import PageLifecycleManager
 from .page_resolver import PageResolver
 from .region import Region
-from .snapshot import SnapshotManager
+from .snapshot import Snapshot, SnapshotManager
 from ..storage.storage import DiskStore, HostStore, PageStore, content_checksum
 from ..device.residency import (
     DeviceResidencyStats, PageDeviceLease, PageResidencyManager,
@@ -132,12 +132,16 @@ class Runtime:
             if working_set_bytes < 0:
                 raise ValueError("working_set_bytes must be non-negative")
         self.runtime_id = f"runtime-{uuid4().hex}"
+        # Experimental version-continuous residency remains opt-in until CUDA
+        # validation and the full producer pipeline have passed.
+        self.retain_backed_outputs = False
         self.budget = budget
         self._host_window = (
             budget.host_payload_bytes - budget.pinned_bytes - working_set_bytes
             if budget is not None else None
         )
         self._execution_lock = RLock()
+        self._compute_scope = None
         self._unpublished_roots = {}
         self.object_store = ObjectStore()
         self.manifest_store = ManifestStore()
@@ -146,6 +150,7 @@ class Runtime:
         self.lifecycle = PageLifecycleManager()
         self.host_store = HostStore()
         self._durability = None
+        self._durability_error = None
         self._storage_config = None
         self.recovery_report = None
         pages_directory = None
@@ -199,6 +204,8 @@ class Runtime:
         )
         self.snapshot_manager = SnapshotManager(self.runtime_id)
         self._metadata_lock = RLock()
+        self._planning_metadata_entries = 0
+        self._pending_update_cleanup = {}
         self._scan_directions: dict = {}
         self._closed = False
         self._gc_run_count = 0
@@ -291,6 +298,11 @@ class Runtime:
             self.disk_store,
             pages=prepared.page_versions,
             segments=(prepared.segment,),
+            segment_delta_bases=(
+                {prepared.segment.segment_version_id: prepared.base_segment_version_id}
+                if prepared.base_segment_version_id is not None
+                and object_id not in self._unpublished_roots else None
+            ),
             manifests=(prepared.manifest,),
             roots=((object_id, prepared.manifest_id),),
         )
@@ -389,20 +401,34 @@ class Runtime:
             fsync_data=False,
         )
 
-    def _maybe_durable_checkpoint(self) -> None:
-        """Compact the journal after a commit without failing the commit itself.
-
-        The root is already published and journaled, so a checkpoint error must
-        not reach the caller as a commit failure. The storage is marked unusable
-        so the next write reports the degraded durable state instead of silently
-        retrying forever.
-        """
-        if self._durability is None or self._durability.crashed:
-            return
+    def _maybe_durable_checkpoint(self) -> str | None:
+        """Checkpoint after publication and return, rather than hide, degradation."""
+        if self._durability is None:
+            return None
+        if self._durability.crashed:
+            return self._durability_error or "durable storage is already marked crashed"
         try:
             self._durability.maybe_checkpoint(self)
-        except Exception:
+        except Exception as exc:
             self._durability.crashed = True
+            self._durability_error = f"{type(exc).__name__}: {exc}"
+            return self._durability_error
+        return None
+
+    @property
+    def durability_status(self) -> dict:
+        """Observable durability health; an error never implies commit rollback."""
+        if self._durability is None:
+            return {"enabled": False, "healthy": True, "error": None}
+        return {
+            "enabled": True,
+            "healthy": not self._durability.crashed,
+            "error": (self._durability_error or
+                      ("durable storage is marked crashed; reopen before writes"
+                       if self._durability.crashed else None)),
+            "journal_bytes": self._durability.journal_bytes,
+            "last_sequence": self._durability.last_seq,
+        }
 
     # -- groups ----------------------------------------------------------- #
 
@@ -446,7 +472,7 @@ class Runtime:
             self.group_store.put(record)
             bound = []
             try:
-                if self._durability is not None and not self._durability.crashed:
+                if self._durability is not None:
                     # Journal before the in-memory binding: recovery derives the
                     # object -> group mapping from the Group record itself.
                     self._durability.record(
@@ -545,22 +571,76 @@ class Runtime:
         with self._execution_lock:
             return execute_reduce(self, source, reducer)
 
+    def execute_update(self, handle, operator, *, sources=(), options=None,
+                       successor_regions=None, stream=None):
+        """Execute an independent-page adapter update and publish on success.
+
+        The destination base is input zero. Additional managed handles are
+        captured atomically with that base. The Runtime owns the ordinary
+        transaction and its snapshots; no automatic retry is performed.
+        """
+        from ..planning.update_runtime import execute_update
+        return execute_update(
+            self, handle, operator, sources=sources, options=options,
+            successor_regions=successor_regions, stream=stream,
+        )
+
+    def retry_update_cleanup(self):
+        """Retry resource cleanup only; never replay an update or commit."""
+        errors = []
+        with self._execution_lock:
+            for key, owner in tuple(self._pending_update_cleanup.items()):
+                try:
+                    owner.close()
+                except Exception as exc:
+                    errors.append(f"{key}: {type(exc).__name__}: {exc}")
+                else:
+                    with self._metadata_lock:
+                        del self._pending_update_cleanup[key]
+        return tuple(errors)
+
+    @property
+    def pending_update_cleanup_count(self):
+        with self._execution_lock:
+            return len(self._pending_update_cleanup)
+
     def _metadata_entry_count(self) -> int:
-        """Count each metadata identity once; PageMap entries are references."""
+        """Count registered metadata identities and unique physical map nodes."""
         return (
             self.page_version_store.count()
             + self.manifest_store.manifest_count()
-            + len(self.manifest_store.all_segments())
+            + self.manifest_store.segment_count()
+            + self.manifest_store.page_map_node_count()
             + self.object_store.count()
+            + self._planning_metadata_entries
+            + (self.device_residency._candidate_metadata_count
+               if self.device_residency is not None else 0)
         )
+
+    def _try_reserve_planning_entries(self, count):
+        """Reserve transient planner identities without triggering GC."""
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid planning metadata count")
+        with self._metadata_lock:
+            self._ensure_open()
+            if (self.budget is not None
+                    and self._metadata_entry_count() + count > self.budget.cached_metadata_entries):
+                return False
+            self._planning_metadata_entries += count
+            return True
+
+    def _release_planning_entries(self, count):
+        with self._metadata_lock:
+            if type(count) is not int or not 0 <= count <= self._planning_metadata_entries:
+                raise RuntimeError("planning metadata reservation mismatch")
+            self._planning_metadata_entries -= count
 
     def _check_metadata_room(self, requested):
         if self.budget is not None:
             from ..errors import ResourceBudgetExceeded
 
             def fits():
-                # Count each identity once. PageMap entries are references to
-                # PageVersions and must not be counted a second time.
+                # Physical map nodes and PageVersion records are distinct.
                 return (
                     self._metadata_entry_count() + requested
                     <= self.budget.cached_metadata_entries
@@ -812,7 +892,17 @@ class Runtime:
             if group_id is not None:
                 group_record = self.group_store.get(group_id)
             for object_id in object_ids:
-                self.object_store.get(object_id)
+                record = self.object_store.get(object_id)
+                if record.group_id != group_id or (
+                    group_record is not None and object_id not in group_record.members
+                ):
+                    raise GroupBoundObjectError(
+                        f"object {object_id} does not belong to deletion group {group_id}"
+                    )
+            if group_record is not None:
+                for member_id in group_record.members:
+                    if self.object_store.get(member_id).group_id != group_id:
+                        raise DataCorruption("inconsistent group membership before deletion")
 
             if self._durability is not None:
                 self._durability.record(
@@ -972,7 +1062,7 @@ class Runtime:
                     manifest.segment_version_id
                 )
                 reachable_segment_ids.add(segment.segment_version_id)
-                for _, page_version_id in segment.page_map.entries:
+                for _, page_version_id in segment.page_map.iter_entries():
                     # Fail closed: a reachable manifest must never silently lose a Page.
                     self.page_version_store.get(page_version_id)
                     reachable_page_version_ids.add(page_version_id)
@@ -1068,6 +1158,10 @@ class Runtime:
                 # leases remain explicit ownership and are never auto-closed.
                 self.device_residency.reap(wait=wait)
             blockers = []
+            if self._pending_update_cleanup:
+                blockers.append("managed update cleanup pending; call retry_update_cleanup()")
+            if self._compute_scope is not None:
+                blockers.append("active managed compute scope")
             if self.snapshot_manager.active_count:
                 blockers.append(f"{self.snapshot_manager.active_count} active Snapshot(s)")
             if self._unpublished_roots:
@@ -1126,15 +1220,23 @@ class MemoryHandle:
         if self._closed:
             raise RuntimeClosed("MemoryHandle is closed")
 
+    def _validate_snapshot(self, snapshot):
+        if not isinstance(snapshot, Snapshot):
+            raise TypeError("snapshot must be a Snapshot created by this Runtime")
+        if snapshot.closed:
+            raise SnapshotClosed("Snapshot has been closed")
+        if (snapshot.runtime_id != self._runtime.runtime_id
+                or snapshot.object_id != self.object_id):
+            raise SnapshotObjectMismatch("Snapshot does not belong to this MemoryObject")
+        if not self._runtime.snapshot_manager.is_active(snapshot):
+            raise SnapshotClosed("Snapshot is not registered as active in this Runtime")
+
     def descriptor(self, snapshot=None) -> MatrixDescriptor:
         self._ensure_open()
         owns_snapshot = snapshot is None
         snap = self.snapshot() if owns_snapshot else snapshot
         try:
-            if snap.closed:
-                raise SnapshotClosed("Snapshot has been closed")
-            if snap.runtime_id != self._runtime.runtime_id or snap.object_id != self.object_id:
-                raise SnapshotObjectMismatch("Snapshot does not belong to this MemoryObject")
+            self._validate_snapshot(snap)
             manifest = self._runtime.manifest_store.get_manifest(snap.manifest_id)
             segment = self._runtime.manifest_store.get_segment(manifest.segment_version_id)
             return segment.require_descriptor()
@@ -1170,11 +1272,7 @@ class MemoryHandle:
     def _resolve_page_version(self, coordinate, snapshot):
         if snapshot.closed:
             raise SnapshotClosed("Snapshot has been closed")
-        if (
-            snapshot.runtime_id != self._runtime.runtime_id
-            or snapshot.object_id != self.object_id
-        ):
-            raise SnapshotObjectMismatch("Snapshot does not belong to this MemoryObject")
+        self._validate_snapshot(snapshot)
         manifest = self._runtime.manifest_store.get_manifest(snapshot.manifest_id)
         segment = self._runtime.manifest_store.get_segment(manifest.segment_version_id)
         descriptor = segment.require_descriptor()

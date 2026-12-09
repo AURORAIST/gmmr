@@ -19,7 +19,8 @@ from ..core.metadata import Manifest, PageKey, PageMap, PageVersion, SegmentVers
 from .metadata_store import GroupRecord, ObjectRecord
 from ..core.region import Region
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+READABLE_CHECKPOINT_SCHEMAS = frozenset({1, SCHEMA_VERSION})
 CHECKPOINT_NAME = "state.json"
 
 # Checkpoint classification. "missing" and "damaged" are different states: a
@@ -180,6 +181,42 @@ def segment_body(segment: SegmentVersion) -> dict:
     }
 
 
+def _segment_delta_body(segment, base_id, pages):
+    return {
+        "segment_version_id": segment.segment_version_id,
+        "base_segment_version_id": base_id,
+        "updates": [[_key_to_json(page.page_key), page.page_version_id]
+                    for page in pages if page.page_key.segment_id == segment.segment_id],
+    }
+
+
+def _segment_from_delta(payload, segments, pages):
+    try:
+        base = segments[payload["base_segment_version_id"]]
+        version_id = payload["segment_version_id"]
+        if version_id in segments:
+            raise ValueError("duplicate segment version")
+        updates = {}
+        for raw_key, page_id in payload["updates"]:
+            key = _key_from_json(raw_key)
+            page = pages[page_id][0]
+            if key in updates or page.page_key != key:
+                raise ValueError("invalid delta page identity")
+            if page.valid_region != base.require_descriptor().page_valid_region(key.coordinate):
+                raise ValueError("invalid delta page geometry")
+            if page.dtype != base.require_descriptor().dtype:
+                raise ValueError("invalid delta page dtype")
+            updates[key] = page_id
+        return SegmentVersion(
+            segment_version_id=version_id, shape=base.shape,
+            layout_epoch=base.layout_epoch, segment_id=base.segment_id,
+            descriptor=base.require_descriptor(),
+            page_map=base.page_map.replace_existing(updates),
+        )
+    except (KeyError, ValueError, TypeError, IndexError) as exc:
+        raise DataCorruption("invalid segment delta") from exc
+
+
 def _segment_from_json(payload: dict) -> SegmentVersion:
     return SegmentVersion(
         segment_version_id=payload["segment_version_id"],
@@ -246,7 +283,7 @@ def _group_from_json(payload: dict) -> GroupRecord:
 
 
 class Journal:
-    """Append-only JSON Lines log; one record per line with a CRC."""
+    """Append-only JSON Lines log; one checksummed transaction per new line."""
 
     def __init__(self, path: Path, *, fsync: bool = True):
         self.path = Path(path)
@@ -256,19 +293,15 @@ class Journal:
         self._stream = open(self.path, "ab", buffering=0)
 
     def append(self, records: Iterable[tuple[str, dict]]) -> int:
-        lines = []
+        entries = [{"type": kind, "body": body} for kind, body in records]
         seq = self.last_seq
-        for record_type, body in records:
+        payload = b""
+        if entries:
             seq += 1
-            lines.append(
-                {
-                    "seq": seq,
-                    "type": record_type,
-                    "crc": _record_crc(seq, record_type, body),
-                    "body": body,
-                }
-            )
-        payload = b"".join(_canonical(line) + b"\n" for line in lines)
+            body = {"schema": SCHEMA_VERSION, "records": entries}
+            frame = {"seq": seq, "type": "transaction", "body": body,
+                     "crc": _record_crc(seq, "transaction", body)}
+            payload = _canonical(frame) + b"\n"
         if payload:
             written = self._stream.write(payload)
             if written != len(payload):
@@ -419,7 +452,7 @@ def _read_checkpoint(root: Path) -> tuple[str, Optional[dict]]:
     if expected != sha256(_canonical(payload)).hexdigest():
         return CHECKPOINT_CORRUPTED, None
     payload["crc"] = expected
-    if schema != SCHEMA_VERSION:
+    if schema not in READABLE_CHECKPOINT_SCHEMAS:
         # Checksum-valid but written by an incompatible build.
         return CHECKPOINT_UNSUPPORTED_VERSION, payload
     return CHECKPOINT_VALID, payload
@@ -458,40 +491,47 @@ def _read_journal(path: Path, *, start_seq: int) -> _JournalScan:
         for raw in stream:
             offset += len(raw)
             if not raw.endswith(b"\n"):
+                # Only an unterminated final frame is a recoverable torn write.
                 discarded += 1
                 break
             try:
                 payload = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                discarded += 1
-                break
-            if not isinstance(payload, dict):
-                discarded += 1
-                break
-            seq = payload.get("seq")
-            record_type = payload.get("type")
-            body = payload.get("body")
-            crc = payload.get("crc")
-            if (
-                not isinstance(seq, int)
-                or not isinstance(record_type, str)
-                or not isinstance(body, dict)
-            ):
-                discarded += 1
-                break
-            if crc != _record_crc(seq, record_type, body):
-                discarded += 1
-                break
-            if expected_seq is not None and seq != expected_seq:
-                discarded += 1
-                break
+                seq = payload["seq"]
+                record_type = payload["type"]
+                body = payload["body"]
+                crc = payload["crc"]
+                if (type(seq) is not int or seq <= 0
+                        or not isinstance(record_type, str)
+                        or not isinstance(body, dict)
+                        or crc != _record_crc(seq, record_type, body)):
+                    raise ValueError("invalid frame")
+                if expected_seq is not None and seq != expected_seq:
+                    raise ValueError("non-contiguous sequence")
+                if record_type == "transaction":
+                    # Historical transaction frames had no explicit version.
+                    # The schema is inside the checksummed body.
+                    schema = body.get("schema", 1)
+                    if type(schema) is not int or schema not in READABLE_CHECKPOINT_SCHEMAS:
+                        raise DataCorruption(f"unsupported journal schema {schema!r}")
+                    entries = body["records"]
+                    if not isinstance(entries, list) or not entries:
+                        raise ValueError("empty or invalid transaction")
+                    for entry in entries:
+                        if (not isinstance(entry, dict)
+                                or entry.get("type") not in
+                                ("page", "segment", "segment_delta", "manifest", "root", "group", "drop")
+                                or not isinstance(entry.get("body"), dict)):
+                            raise ValueError("invalid transaction entry")
+                elif record_type not in ("page", "segment", "manifest", "root", "group", "drop"):
+                    raise ValueError("unknown legacy record")
+            except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+                # A complete but invalid line is corruption, even at EOF.
+                raise DataCorruption(f"invalid journal frame ending at byte {offset}") from exc
             expected_seq = seq + 1
             valid_bytes = offset
             if seq > start_seq:
                 records.append((seq, record_type, body))
     if records and records[0][0] != start_seq + 1:
-        # The journal must continue the checkpoint exactly. A gap means records
-        # were lost, so replaying the remainder would silently drop commits.
         raise DataCorruption(
             f"journal does not continue from sequence {start_seq}: "
             f"first replayed record is {records[0][0]}"
@@ -510,11 +550,17 @@ class _StateBuilder:
 
     def apply(self, seq: int, record_type: str, body: dict) -> None:
         self.last_seq = max(self.last_seq, seq)
-        if record_type == "page":
+        if record_type == "transaction":
+            for entry in body["records"]:
+                self.apply(seq, entry["type"], entry["body"])
+        elif record_type == "page":
             page_version, storage = _page_from_json(body)
             self.pages[page_version.page_version_id] = (page_version, storage)
         elif record_type == "segment":
             segment = _segment_from_json(body)
+            self.segments[segment.segment_version_id] = segment
+        elif record_type == "segment_delta":
+            segment = _segment_from_delta(body, self.segments, self.pages)
             self.segments[segment.segment_version_id] = segment
         elif record_type == "manifest":
             manifest = _manifest_from_json(body)
@@ -594,19 +640,62 @@ def _fsync_file(path: Path) -> None:
 
 
 def _fsync_directory(path: Path) -> None:
+    """Require directory durability on POSIX; never hide an I/O failure."""
+    if os.name == "nt":
+        # Python's POSIX directory-fsync interface is not available here.
+        # Keep the journal rather than claiming a durable checkpoint reset.
+        raise StorageFailure("durable directory checkpoint sync is unsupported on Windows")
     try:
-        descriptor = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(descriptor)
-    except OSError:
-        pass
-    finally:
-        os.close(descriptor)
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        raise StorageFailure(f"cannot fsync checkpoint directory {path}: {exc}") from exc
 
 
 def _validate_references(root: Path, builder: _StateBuilder) -> None:
+    # Historical segment maps are needed during delta replay, but their
+    # replaced payloads may already have been reclaimed. Validate only roots
+    # that remain visible after the complete replay.
+    roots = []
+    for object_id, entry in builder.objects.items():
+        roots.append((object_id, entry["manifest_id"]))
+        group_id = entry["group_id"]
+        if group_id is not None:
+            group = builder.groups.get(group_id)
+            if group is None or object_id not in group.members:
+                raise DataCorruption("inconsistent recovered object/group binding")
+    for group_id, group in builder.groups.items():
+        for object_id, manifest_id in group.members.items():
+            entry = builder.objects.get(object_id)
+            if entry is None or entry["group_id"] != group_id:
+                raise DataCorruption("inconsistent recovered group membership")
+            roots.append((object_id, manifest_id))
+    for object_id, manifest_id in roots:
+        manifest = builder.manifests.get(manifest_id)
+        if manifest is None or manifest.object_id != object_id:
+            raise DataCorruption("missing or foreign recovered root Manifest")
+        segment = builder.segments.get(manifest.segment_version_id)
+        if segment is None:
+            raise DataCorruption("missing recovered root SegmentVersion")
+        descriptor = segment.require_descriptor()
+        if len(segment.page_map) != descriptor.page_count:
+            raise DataCorruption("incomplete recovered root PageMap")
+        for key, version_id in segment.page_map.iter_entries():
+            item = builder.pages.get(version_id)
+            if item is None:
+                raise DataCorruption("missing recovered root PageVersion")
+            page = item[0]
+            try:
+                valid = (key.object_id == object_id and key == page.page_key
+                         and page.dtype == descriptor.dtype
+                         and page.valid_region == descriptor.page_valid_region(key.coordinate))
+            except (ValueError, IndexError, TypeError) as exc:
+                raise DataCorruption("invalid recovered root Page geometry") from exc
+            if not valid:
+                raise DataCorruption("invalid recovered root Page identity")
     missing = []
     for page_version, storage in builder.pages.values():
         if storage.get("kind") == "pack":
@@ -705,6 +794,7 @@ class DurabilityManager:
         *,
         pages=(),
         segments=(),
+        segment_delta_bases=None,
         manifests=(),
         roots=(),
         groups=(),
@@ -720,6 +810,7 @@ class DurabilityManager:
             disk_store.flush_durable()
         self._fire("before_journal_write")
         records = []
+        pages = tuple(pages)
         for page_version in pages:
             storage = disk_store.storage_info(page_version.page_version_id)
             if storage is None:
@@ -732,7 +823,11 @@ class DurabilityManager:
             # old pack is deleted.
             records.append(("page", page_body(page_version, storage)))
         for segment in segments:
-            records.append(("segment", segment_body(segment)))
+            base_id = (segment_delta_bases or {}).get(segment.segment_version_id)
+            if base_id is None:
+                records.append(("segment", segment_body(segment)))
+            else:
+                records.append(("segment_delta", _segment_delta_body(segment, base_id, pages)))
         for manifest in manifests:
             records.append(("manifest", manifest_body(manifest)))
         for object_id, manifest_id in roots:
@@ -757,8 +852,6 @@ class DurabilityManager:
     # -- recovery --------------------------------------------------------- #
 
     def recover(self) -> tuple[RecoveredState, RecoveryReport]:
-        for stale in (self.root / (CHECKPOINT_NAME + ".tmp"),):
-            stale.unlink(missing_ok=True)
         builder = _StateBuilder()
         status, checkpoint = _read_checkpoint(self.root)
         if status == CHECKPOINT_CORRUPTED:
@@ -771,13 +864,11 @@ class DurabilityManager:
             self.crashed = True
             raise DataCorruption(
                 f"durable checkpoint schema {checkpoint.get('schema')} is not "
-                f"supported by this build (expected {SCHEMA_VERSION})"
+                f"supported by this build (readable: {sorted(READABLE_CHECKPOINT_SCHEMAS)})"
             )
         if status == CHECKPOINT_VALID:
             builder.load_checkpoint(checkpoint)
         scan = _read_journal(self.journal.path, start_seq=builder.last_seq)
-        if scan.valid_bytes < scan.total_bytes:
-            self._repair_journal(scan.valid_bytes, scan.total_bytes)
         records = scan.records
         for seq, record_type, body in records:
             builder.apply(seq, record_type, body)
@@ -789,6 +880,10 @@ class DurabilityManager:
         else:
             builder.last_seq = max(builder.last_seq, records[-1][0])
         _validate_references(self.root, builder)
+        # Only modify stale files or the journal after successful validation.
+        (self.root / (CHECKPOINT_NAME + ".tmp")).unlink(missing_ok=True)
+        if scan.valid_bytes < scan.total_bytes:
+            self._repair_journal(scan.valid_bytes, scan.total_bytes)
         orphans = 0
         if self.config.remove_orphans:
             orphans = _remove_orphans(self.root, builder)
@@ -817,6 +912,9 @@ class DurabilityManager:
 
     def checkpoint(self, runtime) -> None:
         if self.crashed:
+            return
+        if self.config.fsync and os.name == "nt":
+            # Retain the authoritative journal; no unsafe checkpoint reset.
             return
         payload = {
             "schema": SCHEMA_VERSION,
@@ -853,7 +951,7 @@ class DurabilityManager:
         self.journal.reset()
 
     def maybe_checkpoint(self, runtime) -> bool:
-        if self.crashed:
+        if self.crashed or (self.config.fsync and os.name == "nt"):
             return False
         if self.journal.size <= self.config.checkpoint_bytes:
             return False

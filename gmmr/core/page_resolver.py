@@ -1,12 +1,30 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import product
 from typing import Iterator, Tuple
 
 from .descriptor import MatrixDescriptor
 from .metadata import PageKey
 from .region import Region
+
+
+def iter_coordinates(*axes: range):
+    """Lexicographic Cartesian product of ranges using O(rank) state."""
+    if not axes:
+        yield ()
+        return
+    if any(len(axis) == 0 for axis in axes):
+        return
+    indices = [0] * len(axes)
+    while True:
+        yield tuple(axis[i] for axis, i in zip(axes, indices))
+        for dim in range(len(axes) - 1, -1, -1):
+            indices[dim] += 1
+            if indices[dim] < len(axes[dim]):
+                break
+            indices[dim] = 0
+        else:
+            return
 
 
 @dataclass(frozen=True)
@@ -39,7 +57,7 @@ class PageResolver:
         if any(dim == 0 for dim in grid):
             return
 
-        for coordinate in product(*(range(dim) for dim in grid)):
+        for coordinate in iter_coordinates(*(range(dim) for dim in grid)):
             key = PageKey(object_id, segment_id, tuple(coordinate))
             yield PageInfo(key, descriptor.page_valid_region(tuple(coordinate)))
 
@@ -65,7 +83,7 @@ class PageResolver:
             last_exclusive = ((stop - 1) // page_dim) + 1
             page_ranges.append(range(first, last_exclusive))
 
-        for coordinate in product(*page_ranges):
+        for coordinate in iter_coordinates(*page_ranges):
             page_starts = tuple(
                 coord * page_dim
                 for coord, page_dim in zip(coordinate, descriptor.page_shape)

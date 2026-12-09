@@ -12,6 +12,7 @@
 | `create_matrix(descriptor, chunks=...)` | 每项为 `(Region, array)` 且恰好覆盖一个逻辑 Page。支持任意到达顺序，检查重复和缺页后一次发布 |
 | `map(op, *sources, destination=None)` | 默认生成一个新矩阵。指定 `destination` 时提交一次 COW 更新 |
 | `map(..., execution="auto", tile_shape=...)` | 对齐页可自动使用双槽。内置仿射和加法的区域路径支持分割大 Page、合并多个 Page、对不同分页布局的输入计算 |
+| `execute_update(handle, operator, sources=(), options=...)` | 实验性动态更新 SPI，Runtime 管理事务和版本；支持 FIFO/VABP/VE-VABP 与单/双槽 |
 | `reduce(source)` | 返回值和报告。整数求和精确，浮点采用 float64 部分和。改变归约分块时应使用浮点误差标准比较 |
 | `handle.begin_transaction()` | 在同一事务中执行 `overwrite`、`append`、`resize`、`write` 或 `write_sparse`，通过 `commit()` 发布 |
 | `handle.snapshot()` | 固定一个已发布版本。旧版本通过 `read(region=..., snapshot=...)` 或 `iter_pages(snapshot=...)` 读取 |
@@ -42,12 +43,13 @@ with Runtime.open(device="cpu") as runtime:
 
 ## 与参考设计的关系
 
-执行规范和原型规范用于落实 Region 绑定、显式预算、Lease、事务和 A/B/C 验收。完整需求备份用于核对独立库边界与访问合同。MemT、ANMR、多用户工作记录和存储综述用于区分矩阵版本管理、物理驻留和具体记忆算法。当前接口通过内置矩阵操作独立使用，任意依赖图、跨进程持久化和多租户部署属于后续扩展。
+执行规范和原型规范用于落实 Region 绑定、显式预算、Lease、事务和 A/B/C 验收。完整需求备份用于核对独立库边界与访问合同。MemT、ANMR、多用户工作记录和存储综述用于区分矩阵版本管理、物理驻留和具体记忆算法。当前接口通过内置矩阵操作独立使用，任意依赖图和多租户部署属于后续扩展。可选持久化支持单写者目录的关闭后重启恢复，不支持多个进程同时写入。
 
 ## 复验
 
 ```powershell
-python -m unittest discover -s tests -v
+python -m pip install -e '.[dev]'
+python -m pytest -q tests
 python -m tests.execution.examples.standalone_cuda_4gib
 python -m tests.storage.examples.benchmark_packed_publish --repeats 5
 ```

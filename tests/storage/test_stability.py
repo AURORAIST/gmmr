@@ -100,19 +100,43 @@ class DiskCapacityTests(unittest.TestCase):
 class MetadataBudgetTests(unittest.TestCase):
     def test_metadata_budget_counts_each_identity_once(self):
         source = np.arange(16, dtype=np.float32).reshape(4, 4)
-        # 4 PageVersions + 1 Manifest + 1 SegmentVersion + 1 ObjectRecord = 7.
-        # The preflight reserves 2 * page_count + 4 = 12 entries.
-        budget = ResourceBudget(cached_metadata_entries=12)
+        # 4 PageVersions + 4 unique map nodes + 2 Manifests + 2 Segments + 1 Object.
+        # The creation peak is 13, including the provisional shell.
+        budget = ResourceBudget(cached_metadata_entries=13)
         runtime = Runtime.open(device="cpu", budget=budget)
         try:
             handle = runtime.create_matrix(descriptor((4, 4), (2, 2)), source)
             self.assertEqual(handle.descriptor().shape, (4, 4))
-            # 4 PageVersions + 2 Manifests (empty + published) + 2 Segments + 1 Object.
-            self.assertEqual(runtime._metadata_entry_count(), 9)
+            self.assertEqual(runtime.manifest_store.page_map_node_count(), 4)
+            self.assertEqual(runtime._metadata_entry_count(), 13)
             with self.assertRaises(ResourceBudgetExceeded):
                 runtime.create_matrix(descriptor((4, 4), (2, 2)), source)
         finally:
             runtime.close()
+
+
+    def test_shared_nodes_released_after_snapshot_gc(self):
+        source = np.arange(16, dtype=np.float32)
+        with Runtime.open(device="cpu", budget=ResourceBudget(cached_metadata_entries=64)) as rt:
+            h = rt.create_matrix(descriptor((16,), (2,)), source)
+            rt.collect_garbage()
+            self.assertEqual(rt.manifest_store.page_map_node_count(), 8)
+            with h.snapshot() as old:
+                with h.begin_transaction() as tx:
+                    tx.write(Region((0,), (2,)), np.array([99, 99], dtype=np.float32))
+                    tx.commit()
+                self.assertGreater(rt.manifest_store.page_map_node_count(), 8)
+                self.assertLess(rt.manifest_store.page_map_node_count(), 16)
+                rt.collect_garbage()
+                np.testing.assert_array_equal(h.read(snapshot=old), source)
+            rt.collect_garbage()
+            self.assertEqual(rt.manifest_store.page_map_node_count(), 8)
+
+    def test_creation_budget_rejects_one_entry_below_peak(self):
+        with Runtime.open(device="cpu", budget=ResourceBudget(cached_metadata_entries=12)) as rt:
+            with self.assertRaises(ResourceBudgetExceeded):
+                rt.create_matrix(descriptor((4, 4), (2, 2)))
+            self.assertEqual(rt._metadata_entry_count(), 0)
 
 
 class StagingAccountingTests(unittest.TestCase):

@@ -95,3 +95,14 @@ gmmr.adapters.ReferenceAdapter	stable
 gmmr.adapters.registry	stable
 gmmr.adapters.ResourceProfile	stable
 gmmr.adapters.run_conformance	stable
+gmmr.adapters.BoundSource	experimental
+gmmr.adapters.PageOutputDecomposition	experimental
+gmmr.adapters.PageTilePlan	experimental
+gmmr.adapters.PageTransition	experimental
+gmmr.adapters.ReadRegion	experimental
+gmmr.adapters.TileScratch	experimental
+gmmr.adapters.UpdateExecutionOptions	experimental
+gmmr.adapters.UpdateOperator	experimental
+gmmr.adapters.UpdateResult	experimental
+gmmr.adapters.UpdateSpec	experimental
+gmmr.adapters.build_update_operator	experimental

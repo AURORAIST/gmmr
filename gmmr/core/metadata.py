@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from bisect import bisect_left
 from dataclasses import dataclass
 from typing import Dict, Iterable, Optional, Tuple
 
@@ -42,29 +41,86 @@ class PageVersion:
             raise ValueError("valid_region rank must match PageKey rank")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class _MapNode:
+    key: PageKey
+    value: str
+    left: Optional[_MapNode] = None
+    right: Optional[_MapNode] = None
+
+
+def _build_map(items, start, stop):
+    if start >= stop:
+        return None
+    mid = (start + stop) // 2
+    key, value = items[mid]
+    return _MapNode(key, value, _build_map(items, start, mid),
+                    _build_map(items, mid + 1, stop))
+
+
+def _map_replace(node, key, value):
+    if node is None:
+        raise KeyError(key)
+    if key == node.key:
+        return node if value == node.value else _MapNode(key, value, node.left, node.right)
+    if key < node.key:
+        left = _map_replace(node.left, key, value)
+        return node if left is node.left else _MapNode(node.key, node.value, left, node.right)
+    right = _map_replace(node.right, key, value)
+    return node if right is node.right else _MapNode(node.key, node.value, node.left, right)
+
+
+def _map_entries(node):
+    stack = []
+    while stack or node is not None:
+        while node is not None:
+            stack.append(node)
+            node = node.left
+        node = stack.pop()
+        yield node.key, node.value
+        node = node.right
+
+
+@dataclass(frozen=True, init=False, eq=False)
 class PageMap:
-    """Small immutable reference PageMap for V0.
+    """Immutable balanced PageMap with path-copy replacement of existing keys.
 
-    A tuple representation is intentionally used in the reference model.
-    It can later be replaced by a persistent tree without changing callers.
+    Geometry-changing updates rebuild the tree. The entries property preserves
+    the previous flat serialization interface; internal readers can stream
+    iter_entries without materializing the tuple.
     """
+    _root: Optional[_MapNode]
+    _size: int
+    _segment_ids: frozenset
 
-    entries: Tuple[Tuple[PageKey, str], ...] = ()
+    def __init__(self, entries=()):
+        items = sorted(entries, key=lambda item: item[0])
+        for i, (key, value) in enumerate(items):
+            if not value:
+                raise ValueError("PageVersionId must be non-empty")
+            if i and items[i - 1][0] == key:
+                raise ValueError("PageMap contains duplicate PageKey entries")
+        object.__setattr__(self, "_root", _build_map(items, 0, len(items)))
+        object.__setattr__(self, "_size", len(items))
+        object.__setattr__(self, "_segment_ids", frozenset(key.segment_id for key, _ in items))
 
-    def __post_init__(self):
-        keys = [key for key, _ in self.entries]
-        if len(keys) != len(set(keys)):
-            raise ValueError("PageMap contains duplicate PageKey entries")
-        if any(not version_id for _, version_id in self.entries):
-            raise ValueError("PageVersionId must be non-empty")
-        normalized = tuple(sorted(self.entries, key=lambda item: item[0]))
-        object.__setattr__(self, "entries", normalized)
+    @property
+    def entries(self):
+        return tuple(self.iter_entries())
+
+    def iter_entries(self):
+        return _map_entries(self._root)
+
+    @property
+    def segment_ids(self):
+        return self._segment_ids
 
     def get(self, key: PageKey) -> Optional[str]:
-        index = bisect_left(self.entries, (key, ""))
-        if index < len(self.entries) and self.entries[index][0] == key:
-            return self.entries[index][1]
+        node = self._root
+        while node is not None:
+            if key == node.key:
+                return node.value
+            node = node.left if key < node.key else node.right
         return None
 
     def require(self, key: PageKey) -> str:
@@ -73,20 +129,41 @@ class PageMap:
             raise KeyError(key)
         return value
 
-    def with_updates(self, updates: Dict[PageKey, str]) -> "PageMap":
-        merged = dict(self.entries)
-        for key, version_id in updates.items():
-            if not version_id:
+    def replace_existing(self, updates: Dict[PageKey, str]) -> "PageMap":
+        root = self._root
+        for key, value in updates.items():
+            if not value:
                 raise ValueError("PageVersionId must be non-empty")
-            merged[key] = version_id
-        return PageMap(tuple(merged.items()))
+            root = _map_replace(root, key, value)
+        result = object.__new__(PageMap)
+        object.__setattr__(result, "_root", root)
+        object.__setattr__(result, "_size", self._size)
+        object.__setattr__(result, "_segment_ids", self._segment_ids)
+        return result
+
+    def with_updates(self, updates: Dict[PageKey, str]) -> "PageMap":
+        if all(self.get(key) is not None for key in updates):
+            return self.replace_existing(updates)
+        merged = dict(self.iter_entries())
+        merged.update(updates)
+        return PageMap(merged.items())
 
     def without(self, keys: Iterable[PageKey]) -> "PageMap":
         removed = set(keys)
-        return PageMap(tuple((key, value) for key, value in self.entries if key not in removed))
+        return PageMap((key, value) for key, value in self.iter_entries() if key not in removed)
 
     def __len__(self) -> int:
-        return len(self.entries)
+        return self._size
+
+    def __eq__(self, other):
+        if not isinstance(other, PageMap):
+            return NotImplemented
+        return (self._root is other._root or
+                (len(self) == len(other) and all(a == b for a, b in
+                 zip(self.iter_entries(), other.iter_entries()))))
+
+    def __hash__(self):
+        return hash(self.entries)
 
 
 @dataclass(frozen=True)
@@ -108,7 +185,7 @@ class SegmentVersion:
 
         # segment_id is the stable logical identity used by PageKey.
         # segment_version_id identifies one immutable version of that segment.
-        key_segment_ids = {key.segment_id for key, _ in self.page_map.entries}
+        key_segment_ids = self.page_map.segment_ids
         if self.segment_id is None:
             if len(key_segment_ids) != 1:
                 raise ValueError(

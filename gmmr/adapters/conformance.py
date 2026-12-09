@@ -231,6 +231,42 @@ def _run_checks(runtime, contract, data, matrix_shape, base):
             exercised += 1
         return f"{exercised} update mode(s)"
 
+    def check_dynamic_update():
+        from .update import UpdateExecutionOptions
+
+        checked = 0
+        for operator in contract.operators():
+            if operator.kind != "update":
+                continue
+            if operator.reference is None:
+                raise ValueError(f"update operator {operator.name!r} declares no NumPy reference")
+            if operator.input_count < 1:
+                raise ValueError("update operator must include the destination base")
+            memory = contract.describe(base)
+            concrete = memory.matrix_descriptor()
+            initial = np.asarray(data, dtype=concrete.dtype)
+            operands = tuple(initial.copy() for _ in range(operator.input_count))
+            expected = np.asarray(operator.reference(tuple(x.copy() for x in operands)))
+            for schedule in ("fifo", "vabp", "ve-vabp"):
+                for depth in (1, 2):
+                    handle = runtime.create_matrix(concrete, operands[0])
+                    sources = tuple(runtime.create_matrix(concrete, x) for x in operands[1:])
+                    with handle.snapshot() as old:
+                        result = runtime.execute_update(
+                            handle, operator, sources=sources,
+                            options=UpdateExecutionOptions(schedule=schedule, pipeline_depth=depth),
+                        )
+                        actual = handle.read()
+                        if actual.shape != expected.shape or actual.dtype != expected.dtype:
+                            raise ValueError("update output shape or dtype differs from reference")
+                        np.testing.assert_allclose(actual, expected,
+                            rtol=operator.numerical.rtol, atol=operator.numerical.atol)
+                        np.testing.assert_array_equal(handle.read(snapshot=old), operands[0])
+                        if result.commit.cleanup_errors:
+                            raise ValueError(f"update cleanup errors: {result.commit.cleanup_errors}")
+                    checked += 1
+        return f"{checked} dynamic update schedule/depth case(s)"
+
     def check_snapshot_stability():
         memory = contract.describe(base)
         handle = runtime.create_matrix(memory.matrix_descriptor(), data)
@@ -338,6 +374,8 @@ def _run_checks(runtime, contract, data, matrix_shape, base):
         _check("reduce", check_reduce),
         _check("decomposition", check_decomposition),
         _check("update_modes", check_update_modes),
+        *([_check("dynamic_update", check_dynamic_update)]
+          if any(op.kind == "update" for op in contract.operators()) else []),
         _check("snapshot_stability", check_snapshot_stability),
         _check("budget", check_budget),
         _check("failure_rollback", check_failure_rollback),
