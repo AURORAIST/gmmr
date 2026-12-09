@@ -414,6 +414,17 @@ class PackExtent:
     checksum: str
 
 
+@dataclass(frozen=True, eq=False)
+class PayloadReservation:
+    """Opaque, process-local capacity entitlement for one staging pack.
+
+    This protects the managed payload-byte budget, not filesystem free space.
+    """
+    transaction_id: str
+    _store_id: object = field(repr=False)
+    _pack_path: Path = field(repr=False)
+
+
 class DiskStore:
     """File-backed immutable page tier used as the complete backing store.
 
@@ -452,6 +463,10 @@ class DiskStore:
         self._extents = {}
         self._packs = {}
         self._pack_bytes = 0
+        self._reservation_store_id = object()
+        self._payload_reservations = {}
+        self._reserved_payload_bytes = 0
+        self._capacity_uncertain = False
         self._capacity_bytes = capacity_bytes
         self._pack_lock = RLock()
         self._reader_order: "OrderedDict[Path, None]" = OrderedDict()
@@ -474,31 +489,95 @@ class DiskStore:
 
     def new_pack(self):
         with self._pack_lock:
-            if self._closed:
-                raise RuntimeError("DiskStore is closed")
+            if self._closed or self._capacity_uncertain:
+                raise RuntimeError("DiskStore capacity is unavailable")
             path = self.packs_directory / f"{uuid4().hex}.pack"
             pack = _PagePack(path, path.open("x+b", buffering=0))
             self._packs[path] = pack
             return pack
 
-    def append_to_pack(self, pack, array):
+    @property
+    def reserved_payload_bytes(self):
+        with self._pack_lock:
+            return self._reserved_payload_bytes
+
+    def _check_payload_growth_locked(self, length):
+        if self._closed or self._capacity_uncertain:
+            raise RuntimeError("DiskStore capacity is unavailable")
+        if (self._capacity_bytes is not None
+                and self.used_bytes + self._reserved_payload_bytes + length > self._capacity_bytes):
+            raise ResourceBudgetExceeded("payload exceeds uncommitted storage budget")
+
+    def reserve_payload(self, pack, transaction_id: str, upper_bytes: int):
+        """Reserve additional payload bytes atomically for an open owned pack."""
+        if type(upper_bytes) is not int or upper_bytes < 0:
+            raise ValueError("upper_bytes must be a nonnegative integer")
+        if not isinstance(transaction_id, str) or not transaction_id:
+            raise ValueError("transaction identity is required")
+        with self._pack_lock:
+            if (self._packs.get(pack.path) is not pack or not pack.owned
+                    or pack.writer.closed or pack.path in self._payload_reservations):
+                raise ValueError("pack is not eligible for a payload reservation")
+            self._check_payload_growth_locked(upper_bytes)
+            token = PayloadReservation(transaction_id, self._reservation_store_id, pack.path)
+            self._payload_reservations[pack.path] = (token, upper_bytes)
+            self._reserved_payload_bytes += upper_bytes
+            return token
+
+    def _release_pack_reservation_locked(self, pack):
+        entry = self._payload_reservations.pop(pack.path, None)
+        if entry is not None:
+            self._reserved_payload_bytes -= entry[1]
+
+    def release_payload(self, reservation):
+        """Return unconsumed bytes; repeated release of the same token is harmless."""
+        with self._pack_lock:
+            if (not isinstance(reservation, PayloadReservation)
+                    or reservation._store_id is not self._reservation_store_id):
+                raise ValueError("foreign payload reservation")
+            entry = self._payload_reservations.get(reservation._pack_path)
+            if entry is None or entry[0] is not reservation:
+                return 0
+            del self._payload_reservations[reservation._pack_path]
+            self._reserved_payload_bytes -= entry[1]
+            return entry[1]
+
+    def append_to_pack(self, pack, array, *, reservation=None):
         array = np.ascontiguousarray(array)
         checksum = content_checksum(array)
         length = int(array.nbytes)
         with self._pack_lock:
-            if not pack.owned or pack.writer.closed:
-                raise RuntimeError("page pack is sealed")
-            if self._capacity_bytes is not None and self.used_bytes + length > self._capacity_bytes:
-                raise ResourceBudgetExceeded("candidate Page exceeds the runtime storage budget")
+            if self._packs.get(pack.path) is not pack or not pack.owned or pack.writer.closed:
+                raise RuntimeError("page pack is sealed or foreign")
+            entry = self._payload_reservations.get(pack.path)
+            if entry is None:
+                if reservation is not None:
+                    raise ValueError("inactive payload reservation")
+                self._check_payload_growth_locked(length)
+            else:
+                if reservation is not entry[0]:
+                    raise ValueError("pack requires its own payload reservation")
+                self._check_payload_growth_locked(0)
+                if length > entry[1]:
+                    raise ResourceBudgetExceeded("candidate exceeds its payload reservation")
             offset = pack.size
             try:
                 written = pack.writer.write(memoryview(array).cast("B"))
                 if written != length:
                     raise OSError(f"short write in page pack: {written} of {length} bytes")
             except BaseException:
-                pack.writer.seek(offset)
-                pack.writer.truncate()
+                try:
+                    pack.writer.seek(offset)
+                    pack.writer.truncate()
+                    if pack.path.stat().st_size != offset:
+                        raise OSError("could not verify truncated pack size")
+                except BaseException:
+                    self._capacity_uncertain = True
+                    raise
                 raise
+            if entry is not None:
+                self._payload_reservations[pack.path] = (entry[0], entry[1] - length)
+                self._reserved_payload_bytes -= length
             pack.size += length
             if pack.reader is not None:
                 # A staging pack can be appended after a reader was opened;
@@ -520,6 +599,7 @@ class DiskStore:
                 # The journal may reference this pack immediately after seal.
                 # Persist the directory entry as well as the payload bytes.
                 _fsync_directory(self.packs_directory)
+            self._release_pack_reservation_locked(pack)
 
     def release_pack(self, pack):
         with self._pack_lock:
@@ -549,6 +629,7 @@ class DiskStore:
             pack.path.unlink(missing_ok=True)
             del self._packs[pack.path]
             self._pack_bytes -= pack.size
+            self._release_pack_reservation_locked(pack)
 
     def _reclaim_pack(self, pack):
         if not pack.owned and pack.published_refs == 0 and pack.path in self._packs:
@@ -648,39 +729,34 @@ class DiskStore:
                 f"payload checksum does not match PageVersion {page_version.page_version_id}"
             )
 
+        # Keep the capacity check and file publication under the same lock.
+        # A concurrent reservation must not slip in between them.
         with self._pack_lock:
-            if (
-                self._capacity_bytes is not None
-                and self.used_bytes + int(array.nbytes) > self._capacity_bytes
-            ):
-                raise ResourceBudgetExceeded(
-                    f"PageVersion {page_version.page_version_id} exceeds the storage budget"
-                )
+            self._check_payload_growth_locked(int(array.nbytes))
+            final_path = self.pages_directory / self._filename(page_version.page_version_id)
+            temporary_path = final_path.with_suffix(".tmp")
+            try:
+                array.tofile(temporary_path)
+                if self.durable:
+                    self._fsync_path(temporary_path)
+                temporary_path.replace(final_path)
+                if self.durable:
+                    self._fsync_path(final_path)
+                    _fsync_directory(self.pages_directory)
+            finally:
+                temporary_path.unlink(missing_ok=True)
 
-        final_path = self.pages_directory / self._filename(page_version.page_version_id)
-        temporary_path = final_path.with_suffix(".tmp")
-        try:
-            array.tofile(temporary_path)
-            if self.durable:
-                self._fsync_path(temporary_path)
-            temporary_path.replace(final_path)
-            if self.durable:
-                self._fsync_path(final_path)
-                _fsync_directory(self.pages_directory)
-        finally:
-            temporary_path.unlink(missing_ok=True)
-
-        replica = Replica(
-            replica_id=f"disk-replica-{uuid4().hex}",
-            page_version_id=page_version.page_version_id,
-            tier="SSD",
-            allocation_id=f"disk-allocation-{uuid4().hex}",
-            byte_offset=0,
-            byte_length=int(array.nbytes),
-        )
-        self.catalog.add(replica)
-        self._paths[page_version.page_version_id] = final_path
-        return replica
+            replica = Replica(
+                replica_id=f"disk-replica-{uuid4().hex}",
+                page_version_id=page_version.page_version_id,
+                tier="SSD",
+                allocation_id=f"disk-allocation-{uuid4().hex}",
+                byte_offset=0,
+                byte_length=int(array.nbytes),
+            )
+            self.catalog.add(replica)
+            self._paths[page_version.page_version_id] = final_path
+            return replica
 
     def read_page(self, page_version: PageVersion, *, verification=None) -> np.ndarray:
         if self._closed:
@@ -968,8 +1044,9 @@ class DiskStore:
                 if pack.size == 0 or dead / pack.size <= min_dead_ratio:
                     continue
                 if (
-                    self._capacity_bytes is not None
-                    and self.used_bytes + live_bytes > self._capacity_bytes
+                    self._capacity_uncertain
+                    or (self._capacity_bytes is not None
+                        and self.used_bytes + self._reserved_payload_bytes + live_bytes > self._capacity_bytes)
                 ):
                     self.compaction_skipped_count += 1
                     skipped += 1
@@ -1075,6 +1152,8 @@ class DiskStore:
         self._extents.clear()
         self._packs.clear()
         self._pack_bytes = 0
+        self._payload_reservations.clear()
+        self._reserved_payload_bytes = 0
 
 
 class PageCache:
