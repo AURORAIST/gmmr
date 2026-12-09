@@ -96,6 +96,7 @@ class Transaction:
         self._device_candidate_failed = False
         self._device_tile_cleanup = None
         self._device_pipeline = None
+        self._completion = None
 
     def _ensure_open(self, *, for_rollback=False):
         if self._closed:
@@ -111,6 +112,15 @@ class Transaction:
                 raise RuntimeError("Transaction has an active device candidate")
             if self._device_candidate_failed:
                 raise RuntimeError("Device candidate failed; transaction must roll back")
+
+    def reserve_update_pages(self, coordinates, *, _tile_entries=0):
+        """Experimental: reserve a fixed, once-written set of output Pages."""
+        self._ensure_open()
+        if type(self) is not Transaction:
+            raise ValueError("completion reservations require an ordinary Transaction")
+        from ..planning.completion import CompletionReservation
+        self._completion = CompletionReservation(self, coordinates, tile_entries=_tile_entries)
+        return self
 
     def stage_update(self, spec, policy, kernel, *, sources=(), options=None,
                      coordinates=None, stream=None):
@@ -139,6 +149,8 @@ class Transaction:
         Successful exit stages the page, not a published version.
         """
         self._ensure_open()
+        if self._completion is not None:
+            raise ValueError("reserved updates require the protected window or CPU write path")
         if type(self) is not Transaction:
             raise NotImplementedError("Device candidates currently require an ordinary Transaction")
         from ..device.candidate import DeviceCandidate
@@ -165,6 +177,8 @@ class Transaction:
         target[target_slices] = source[source_slices]
 
     def _put_staged_page(self, coordinate, payload):
+        if self._completion is not None:
+            self._completion.validate_page(self, coordinate, payload)
         receipt = self._staged_pages.put(
             coordinate, payload,
             layout_epoch=self.descriptor.layout.layout_epoch,
@@ -431,6 +445,8 @@ class Transaction:
         return self
 
     def _check_shape_budget(self, descriptor):
+        if self._completion is not None and descriptor != self.base_descriptor:
+            raise ValueError("reserved update cannot change geometry")
         if self.runtime.budget is not None:
             from .managed import _page_bytes
 
@@ -473,6 +489,8 @@ class Transaction:
         one at a time, so peak Host usage stays at one new Page.
         """
         self._ensure_open()
+        if self._completion is not None:
+            raise ValueError("reserved update cannot change layout")
         if not isinstance(descriptor, MatrixDescriptor):
             raise TypeError("descriptor must be a MatrixDescriptor")
         old = self.descriptor
@@ -603,8 +621,10 @@ class Transaction:
             # Charge a conservative bound before constructing any new nodes.
             n = self.descriptor.page_count
             nodes = min(n, len(staged_keys) * n.bit_length()) if incremental else n
-            check_metadata_room(self.runtime, nodes + len(staged_keys) + 2
-                                + int(self.object_id in self.runtime._unpublished_roots))
+            requested = nodes + len(staged_keys) + 2 + int(self.object_id in self.runtime._unpublished_roots)
+            if self._completion is not None:
+                self._completion.consume_publish(requested)
+            check_metadata_room(self.runtime, requested)
             if packed:
                 self._staged_pages.seal()
             if incremental:
@@ -733,6 +753,8 @@ class Transaction:
 
     def _commit_locked(self) -> CommitResult:
         self._ensure_open()
+        if self._completion is not None:
+            self._completion.validate_coverage(self)
         new_object = self.object_id in self.runtime._unpublished_roots
         if not new_object and not self._staged_pages and self.descriptor == self.base_descriptor:
             return CommitResult(
@@ -895,6 +917,9 @@ class Transaction:
             self._staged_pages, "closed", getattr(self._staged_pages, "_closed", False)
         ))
         if residency_clean and staging_closed and self.base_snapshot.closed:
+            if self._completion is not None:
+                self._completion.close()
+                self._completion = None
             self._closed = True
         if errors:
             primary = errors[0]

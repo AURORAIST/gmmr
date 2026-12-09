@@ -653,11 +653,11 @@ class Runtime:
                         raise ResourceBudgetExceeded("matrix Page metadata exceeds the runtime entry budget")
 
     def _check_storage_room(self, requested):
-        if self.budget is not None and self.disk_store.used_bytes + requested > self.budget.storage_bytes:
+        if self.budget is not None and self.disk_store.used_bytes + self.disk_store.reserved_payload_bytes + requested > self.budget.storage_bytes:
             from ..errors import ResourceBudgetExceeded
 
             self.collect_garbage()
-            if self.disk_store.used_bytes + requested > self.budget.storage_bytes:
+            if self.disk_store.used_bytes + self.disk_store.reserved_payload_bytes + requested > self.budget.storage_bytes:
                 raise ResourceBudgetExceeded("candidate data exceeds available runtime storage budget")
 
     def _create_matrix_locked(self, descriptor: MatrixDescriptor, initial_data=None):
@@ -1162,6 +1162,8 @@ class Runtime:
                 blockers.append("managed update cleanup pending; call retry_update_cleanup()")
             if self._compute_scope is not None:
                 blockers.append("active managed compute scope")
+            if self._planning_metadata_entries:
+                blockers.append("active metadata reservation(s)")
             if self.snapshot_manager.active_count:
                 blockers.append(f"{self.snapshot_manager.active_count} active Snapshot(s)")
             if self._unpublished_roots:

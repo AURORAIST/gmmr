@@ -119,7 +119,7 @@ class PageOutputPlan:
             )
         policy.validate_output(output)
 
-    def tile(self, coordinate):
+    def tile(self, coordinate, *, _metadata_allowance=None):
         runtime = self.runtime
         runtime._ensure_open()
         coordinate = tuple(coordinate)
@@ -127,8 +127,15 @@ class PageOutputPlan:
         # Bound each individual plan before extending its retained lists.
         # This is an admission ceiling, not a lifetime reservation.
         with runtime._metadata_lock:
-            metadata_limit = max(0, runtime.budget.cached_metadata_entries
-                                 - runtime._metadata_entry_count())
+            if _metadata_allowance is None:
+                metadata_limit = max(0, runtime.budget.cached_metadata_entries
+                                     - runtime._metadata_entry_count())
+            else:
+                # Internal protected path owns this entry reservation for the
+                # entire lifetime of the Tile; do not charge it twice.
+                if type(_metadata_allowance) is not int or _metadata_allowance < 0:
+                    raise ValueError("invalid reserved Tile metadata allowance")
+                metadata_limit = _metadata_allowance
         def check_entries(count):
             if count > metadata_limit:
                 raise ResourceBudgetExceeded("Tile dependency metadata exceeds available entry budget")

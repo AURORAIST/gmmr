@@ -155,12 +155,24 @@ class PackedStagingStore:
     def __init__(self, disk_store):
         self._disk = disk_store
         self._pack = None
+        self._reservation = None
         self._items = {}
         self.max_materialized_page_bytes = 0
         self.payload_bytes_written = 0
         self.closed = False
         self._revision = 0
         self._receipts = {}
+
+    def reserve_payload(self, transaction_id, upper_bytes):
+        if self.closed or self._pack is not None:
+            raise ValueError("payload reservation requires pristine staging")
+        self._pack = self._disk.new_pack()
+        try:
+            self._reservation = self._disk.reserve_payload(self._pack, transaction_id, upper_bytes)
+        except BaseException:
+            self._disk.abort_pack(self._pack)
+            self._pack = None
+            raise
 
     def put(self, coordinate, payload, *, layout_epoch: int = 0) -> StageReceipt:
         if self.closed:
@@ -169,7 +181,7 @@ class PackedStagingStore:
         array = np.ascontiguousarray(payload)
         if self._pack is None:
             self._pack = self._disk.new_pack()
-        extent = self._disk.append_to_pack(self._pack, array)
+        extent = self._disk.append_to_pack(self._pack, array, reservation=self._reservation)
         self._items[key] = extent
         self.payload_bytes_written += extent.length
         self.max_materialized_page_bytes = max(self.max_materialized_page_bytes, extent.length)

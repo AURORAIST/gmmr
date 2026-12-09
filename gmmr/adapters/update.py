@@ -36,8 +36,13 @@ class UpdateExecutionOptions:
     ready_window: int = 8
     pipeline_depth: int = 1
     scratch: TileScratch | None = None
+    protected_window: bool = False
 
     def __post_init__(self):
+        if type(self.protected_window) is not bool:
+            raise ValueError("protected_window must be bool")
+        if self.protected_window and (self.pipeline_depth != 1 or self.schedule != "fifo" or self.scratch is not None):
+            raise ValueError("protected window requires single-slot FIFO without named scratch")
         if self.schedule not in ("fifo", "vabp", "ve-vabp"):
             raise ValueError("invalid update schedule")
         if type(self.ready_window) is not int or self.ready_window <= 0:

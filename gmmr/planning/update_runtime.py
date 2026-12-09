@@ -124,11 +124,15 @@ def execute_update(runtime, handle, operator, *, sources=(), options=None,
             admission = UpdateAdmission(bound, policy, extra)
             hint = (None if successor_regions is None else
                     SuccessorHint.for_update(bound, successor_regions))
-            report = stage_update(
-                tx, admission, kernel, stream=stream, schedule=options.schedule,
-                ready_window=options.ready_window, pipeline_depth=options.pipeline_depth,
-                scratch=options.scratch, successor_hint=hint,
-            )
+            if options.protected_window:
+                from .completion import stage_protected_update
+                report = stage_protected_update(tx, admission, kernel, stream=stream)
+            else:
+                report = stage_update(
+                    tx, admission, kernel, stream=stream, schedule=options.schedule,
+                    ready_window=options.ready_window, pipeline_depth=options.pipeline_depth,
+                    scratch=options.scratch, successor_hint=hint,
+                )
         commit = tx.commit()
         # Never report an already published update as an execution failure
         # solely because cleanup failed. Keep the remaining owners registered.
@@ -155,6 +159,8 @@ def stage_bound_pages(tx, spec, policy, kernel, *, sources=(), options=None, str
 
     if type(tx) is not Transaction:
         raise TypeError("expected ordinary Transaction")
+    if tx._completion is not None:
+        raise ValueError("reserved updates do not support the legacy subset pipeline")
     options = UpdateExecutionOptions(pipeline_depth=2) if options is None else options
     if not isinstance(options, UpdateExecutionOptions) or options.pipeline_depth != 2:
         raise ValueError("bound page staging requires depth 2")
