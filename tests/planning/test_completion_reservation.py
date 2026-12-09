@@ -142,7 +142,11 @@ class Operation:
         assert self.rt.device_pool.stats().allocated_bytes > 0
         with pytest.raises(DeviceOutOfMemory):
             self.rt.device_pool.allocate(self.rt.device_pool.capacity_bytes)
-        output[...] = inputs.pages[0] + 3
+        if isinstance(output, np.ndarray):
+            output[...] = inputs.pages[0] + 3
+        else:
+            import torch
+            torch.add(inputs.pages[0], 3, out=output)
         if len(self.calls) == self.fail_at:
             raise RuntimeError("injected protected tile failure")
 
@@ -229,3 +233,31 @@ def test_window_aligns_typed_views_after_unaligned_allocation():
             rt.execute_update(h, operator(rt, []), options=UpdateExecutionOptions(protected_window=True))
         assert rt.device_pool.stats().allocated_bytes == 0
         np.testing.assert_array_equal(h.read(), DATA + 3)
+
+
+def test_protected_window_real_cuda_stream_and_rollback():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA-enabled PyTorch and a real GPU")
+    budget = ResourceBudget(device_bytes=1 << 20, host_payload_bytes=1 << 20,
+                            pinned_bytes=0, storage_bytes=1 << 20,
+                            cached_metadata_entries=1024)
+    with Runtime.open(device="cuda:0", budget=budget) as rt:
+        rt.retain_backed_outputs = True
+        h = rt.create_matrix(DESC, DATA)
+        stream = torch.cuda.Stream(device=0)
+        options = UpdateExecutionOptions(protected_window=True)
+        calls = []
+        with h.snapshot() as old:
+            with pytest.raises(RuntimeError, match="injected protected tile failure"):
+                rt.execute_update(h, operator(rt, calls, 2), options=options, stream=stream)
+            assert len(calls) == 2
+            assert rt.device_pool.stats().allocated_bytes == 0
+            assert rt._planning_metadata_entries == rt.disk_store.reserved_payload_bytes == 0
+            np.testing.assert_array_equal(h.read(), DATA)
+            result = rt.execute_update(h, operator(rt, []), options=options, stream=stream)
+            assert result.commit.committed and not result.commit.cleanup_errors
+            assert rt.device_pool.stats().allocated_bytes == 0
+            assert rt._planning_metadata_entries == rt.disk_store.reserved_payload_bytes == 0
+            np.testing.assert_array_equal(h.read(snapshot=old), DATA)
+            np.testing.assert_array_equal(h.read(), DATA + 3)
